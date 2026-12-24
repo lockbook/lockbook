@@ -180,7 +180,7 @@ fn paint_pin_row(
         .iter()
         .map(|(u, editing)| ds::kit::file_row::PresenceAvatar { username: u.as_str(), editing: *editing })
         .collect();
-    let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &row.name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.el(), ds.file, icon, &row.name)
         .ground(ds.sidebar_ground())
         .thread_badge(row.thread_badge)
         .presence_peers(&avatars)

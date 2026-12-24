@@ -22,7 +22,7 @@ use lb_ui::tokens::{
 
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 
-use super::button::{AnimChannel, ButtonStyle};
+use super::chrome::AnimChannel;
 use super::elements::{
     DesignElements, FolderIconStyle, PressFeel, SelectionBorder, SelectionSurface,
     paint_icon_centered,
@@ -688,7 +688,7 @@ impl SidebarNav {
     }
 }
 
-/// File-representation & tree design tokens composed alongside [`ButtonStyle`] / [`DesignElements`].
+/// File-representation & tree design tokens composed alongside [`DesignElements`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct FileStyle {
@@ -798,7 +798,7 @@ pub struct FileRowResponse {
 /// two-line with subtitle (Recents, Search, Link Completions, Static header).
 pub struct FileRow<'a> {
     cs: &'a ColorSystem,
-    btn_style: ButtonStyle,
+    el: DesignElements,
     file_style: FileStyle,
     ground: SurfaceGround,
     icon: FileIcon,
@@ -850,12 +850,12 @@ pub struct FileRow<'a> {
 
 impl<'a> FileRow<'a> {
     pub fn new(
-        cs: &'a ColorSystem, btn_style: ButtonStyle, file_style: FileStyle, icon: FileIcon,
+        cs: &'a ColorSystem, el: DesignElements, file_style: FileStyle, icon: FileIcon,
         name: &'a str,
     ) -> Self {
         Self {
             cs,
-            btn_style,
+            el,
             file_style,
             ground: SurfaceGround::Chrome,
             icon,
@@ -1041,7 +1041,7 @@ impl<'a> FileRow<'a> {
     /// headers paint continuously while never stealing hover or clicks).
     pub fn paint_at(self, ui: &mut Ui, rect: Rect, hit_rect: Rect) -> FileRowResponse {
         let cs = self.cs;
-        let el = self.btn_style.elements;
+        let el = self.el;
         let h = rect.height();
         let radius = el.corner.control_radius(h.min(32.0));
         let interactive = self.interactive && self.state != FileRowState::Disabled;
@@ -1627,7 +1627,7 @@ impl<'a> FileRow<'a> {
 /// Compact Pinned file chip (2-column sidebar pin strip, matching `pins.rs`).
 pub struct FileChip<'a> {
     cs: &'a ColorSystem,
-    btn_style: ButtonStyle,
+    el: DesignElements,
     file_style: FileStyle,
     icon: FileIcon,
     name: &'a str,
@@ -1638,10 +1638,10 @@ pub struct FileChip<'a> {
 
 impl<'a> FileChip<'a> {
     pub fn new(
-        cs: &'a ColorSystem, btn_style: ButtonStyle, file_style: FileStyle, icon: FileIcon,
+        cs: &'a ColorSystem, el: DesignElements, file_style: FileStyle, icon: FileIcon,
         name: &'a str,
     ) -> Self {
-        Self { cs, btn_style, file_style, icon, name, folder: None, selected: false, id_salt: None }
+        Self { cs, el, file_style, icon, name, folder: None, selected: false, id_salt: None }
     }
 
     pub fn folder(mut self, folder: &'a str) -> Self {
@@ -1661,7 +1661,7 @@ impl<'a> FileChip<'a> {
 
     pub fn show(self, ui: &mut Ui, width: f32) -> Response {
         let cs = self.cs;
-        let el = self.btn_style.elements;
+        let el = self.el;
         let h: f32 = if self.folder.is_some() { 44.0 } else { 34.0 };
         let radius = el.corner.control_radius(h.min(34.0));
         let id = self
@@ -1867,7 +1867,7 @@ impl<'a> FileChip<'a> {
 /// Folder Home / Embedded file card representation on Canvas ground.
 pub struct FileCard<'a> {
     cs: &'a ColorSystem,
-    btn_style: ButtonStyle,
+    el: DesignElements,
     file_style: FileStyle,
     icon: FileIcon,
     name: &'a str,
@@ -1880,12 +1880,12 @@ pub struct FileCard<'a> {
 
 impl<'a> FileCard<'a> {
     pub fn new(
-        cs: &'a ColorSystem, btn_style: ButtonStyle, file_style: FileStyle, icon: FileIcon,
+        cs: &'a ColorSystem, el: DesignElements, file_style: FileStyle, icon: FileIcon,
         name: &'a str, excerpt: &'a str, footer_meta: &'a str,
     ) -> Self {
         Self {
             cs,
-            btn_style,
+            el,
             file_style,
             icon,
             name,
@@ -1914,7 +1914,7 @@ impl<'a> FileCard<'a> {
 
     pub fn show(self, ui: &mut Ui, width: f32, height: f32) -> Response {
         let cs = self.cs;
-        let el = self.btn_style.elements;
+        let el = self.el;
         let radius = el.corner.surface_radius();
         let id = self
             .id_salt

@@ -38,6 +38,7 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::SearchState;
 use crate::shell::ws_compat::BrowseMode;
 
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
 use lb_ui::tokens::{
     Contrast, Ink, Space as DsSpace, SurfaceGround, TextRole, Weight, stable_centered_column_x,
     stable_content_center_x,
@@ -47,7 +48,6 @@ use workspace_rs::widgets::image_cache::{ImageKey, ImageState};
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SecondaryStyle, activated},
     kit::controls::MenuEntry,
     kit::elements::{SelectionBorder, SurfaceShadow, SurfaceStyle, paint_icon_centered},
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
@@ -56,6 +56,9 @@ use crate::components::ds::{
     kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
+use crate::components::foundation::ui_host::{
+    activated, measure_button, show_button, show_button_at, show_icon_button,
+};
 use crate::components::{STROKE_HAIRLINE, ThemeExt, claim, display_file_name, phosphor, place_at};
 use crate::shell::{
     ShellApp,
@@ -578,7 +581,7 @@ fn paint_split_new_button(
             ds.cs.neutral.fill_hover,
         );
     }
-    if ds.btn.secondary != SecondaryStyle::Plate {
+    if ds.cs.contrast == Contrast::High {
         ui.painter().rect_stroke(
             full_r,
             corners,
@@ -760,14 +763,17 @@ fn paint_single_horizon_header(
             more_r,
             Layout::centered_and_justified(egui::Direction::TopDown),
             |ui| {
-                Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::DOTS_THREE)
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Canvas)
-                    .selected(menu_open)
-                    .disabled(!has_archived)
-                    .id(ui.make_persistent_id("l2_archive_more_btn"))
-                    .show(ui)
+                show_icon_button(
+                    ui,
+                    ui.make_persistent_id("l2_archive_more_btn"),
+                    BtnVariant::Ghost,
+                    phosphor::DOTS_THREE,
+                    ButtonSize::Compact,
+                    menu_open,
+                    false,
+                    !has_archived,
+                    &ds.cs,
+                )
             },
         );
         ds::show_tooltip(
@@ -808,20 +814,21 @@ fn paint_single_horizon_header(
     let btn_h = ButtonSize::Compact.height();
     let lay_r = Rect::from_center_size(pos2(right_edge - btn_h * 0.5, cy), vec2(btn_h, btn_h));
     let (lay_resp, _) = place_at(ui, lay_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-        Button::icon_only(
-            &ds.cs,
-            Emphasis::Ghost,
+        show_icon_button(
+            ui,
+            ui.make_persistent_id(("l2_layout_btn", state_browse as u8)),
+            BtnVariant::Ghost,
             if active_layout == FolderLayout::Grid {
                 SQUARES_FOUR
             } else {
                 phosphor::LIST_BULLETS
             },
+            ButtonSize::Compact,
+            false,
+            false,
+            false,
+            &ds.cs,
         )
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(SurfaceGround::Canvas)
-        .id(ui.make_persistent_id(("l2_layout_btn", state_browse as u8)))
-        .show(ui)
     });
     ds::show_tooltip(
         ui.ctx(),
@@ -859,14 +866,11 @@ fn paint_single_horizon_header(
             let sort_w = 72.0;
             let sort_r = Rect::from_center_size(pos2(right_edge - sort_w * 0.5, cy), vec2(sort_w, btn_h));
             let (sort_resp, _) = place_at(ui, sort_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                Button::ghost(&ds.cs, sort_lbl)
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Canvas)
+                let props = BtnProps::ghost(sort_lbl)
+                    .compact()
                     .trailing_icon(phosphor::CARET_DOWN)
-                    .selected(sort_open)
-                    .id(ui.make_persistent_id("l2_sort_btn"))
-                    .show(ui)
+                    .selected(sort_open);
+                show_button(ui, ui.make_persistent_id("l2_sort_btn"), &props, &ds.cs)
             });
             if activated(&sort_resp) {
                 ds::toggle_popup(ui.ctx(), sort_menu_id, pos2(sort_r.left(), sort_r.bottom() + 4.0), sort_r);
@@ -908,14 +912,11 @@ fn paint_single_horizon_header(
                 let grp_w = 94.0;
                 let grp_r = Rect::from_center_size(pos2(right_edge - grp_w * 0.5, cy), vec2(grp_w, btn_h));
                 let (grp_resp, _) = place_at(ui, grp_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                    Button::ghost(&ds.cs, grp_lbl)
-                        .style(ds.btn)
-                        .size(ButtonSize::Compact)
-                        .ground(SurfaceGround::Canvas)
+                    let props = BtnProps::ghost(grp_lbl)
+                        .compact()
                         .trailing_icon(phosphor::CARET_DOWN)
-                        .selected(grp_open)
-                        .id(ui.make_persistent_id("l2_shared_grp_btn"))
-                        .show(ui)
+                        .selected(grp_open);
+                    show_button(ui, ui.make_persistent_id("l2_shared_grp_btn"), &props, &ds.cs)
                 });
                 if activated(&grp_resp) {
                     ds::toggle_popup(ui.ctx(), grp_menu_id, pos2(grp_r.left(), grp_r.bottom() + 4.0), grp_r);
@@ -955,14 +956,11 @@ fn paint_single_horizon_header(
             let dir_w = 88.0;
             let dir_r = Rect::from_center_size(pos2(right_edge - dir_w * 0.5, cy), vec2(dir_w, btn_h));
             let (dir_resp, _) = place_at(ui, dir_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                Button::ghost(&ds.cs, dir_lbl)
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Canvas)
+                let props = BtnProps::ghost(dir_lbl)
+                    .compact()
                     .trailing_icon(phosphor::CARET_DOWN)
-                    .selected(dir_open)
-                    .id(ui.make_persistent_id("l2_shared_dir_btn"))
-                    .show(ui)
+                    .selected(dir_open);
+                show_button(ui, ui.make_persistent_id("l2_shared_dir_btn"), &props, &ds.cs)
             });
             if activated(&dir_resp) {
                 ds::toggle_popup(ui.ctx(), dir_menu_id, pos2(dir_r.left(), dir_r.bottom() + 4.0), dir_r);
@@ -4128,12 +4126,13 @@ fn paint_empty_folder(
         ui.add_space(4.0);
         paint_role(ui, &ds.cs, TextRole::Body, Ink::Tertiary, None, &sub, width, 2);
         ui.add_space(14.0);
-        let resp = Button::secondary(&ds.cs, "+ New Note")
-            .style(ds.btn)
-            .size(ButtonSize::Default)
-            .ground(SurfaceGround::Canvas)
-            .id(ui.make_persistent_id(("empty_folder_new_note", folder_id)))
-            .show(ui);
+        let props = BtnProps::secondary("+ New Note");
+        let resp = show_button(
+            ui,
+            ui.make_persistent_id(("empty_folder_new_note", folder_id)),
+            &props,
+            &ds.cs,
+        );
         if activated(&resp) {
             queue.push(A::OpenCreate { folder: Some(folder_id), alongside: None, is_folder: false });
         }
@@ -5296,28 +5295,17 @@ fn paint_archive_triage_pill(
         1,
         false,
     );
-    let restore_btn = Button::ghost(&ds.cs, "Restore")
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(SurfaceGround::Chrome)
-        .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
-        .id(ui.make_persistent_id("arch_triage_restore"));
-    let del_btn = Button::ghost(&ds.cs, "Delete permanently")
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(SurfaceGround::Chrome)
-        .danger()
-        .icon(phosphor::TRASH)
-        .id(ui.make_persistent_id("arch_triage_delete"));
-    let clear_btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(SurfaceGround::Chrome)
-        .id(ui.make_persistent_id("arch_triage_clear"));
+    let restore_props = BtnProps::ghost("Restore")
+        .compact()
+        .icon(phosphor::ARROW_COUNTER_CLOCKWISE);
+    let del_props = BtnProps::ghost_danger("Delete permanently")
+        .compact()
+        .icon(phosphor::TRASH);
+    let clear_props = BtnProps::icon_only(BtnVariant::Ghost, phosphor::X).compact();
 
-    let r_sz = restore_btn.measure_size(ui);
-    let d_sz = del_btn.measure_size(ui);
-    let c_sz = clear_btn.measure_size(ui);
+    let r_sz = measure_button(ui.ctx(), &restore_props);
+    let d_sz = measure_button(ui.ctx(), &del_props);
+    let c_sz = measure_button(ui.ctx(), &clear_props);
     let btn_h = ButtonSize::Compact.height();
     let pill_h = 40.0;
     let pad_x = 14.0;
@@ -5363,7 +5351,13 @@ fn paint_archive_triage_pill(
     x += sep_space * 0.5;
 
     let res_r = Rect::from_center_size(pos2(x + r_sz.x * 0.5, cy), vec2(r_sz.x, btn_h));
-    if activated(&restore_btn.show_in(ui, res_r)) {
+    if activated(&show_button_at(
+        ui,
+        ui.make_persistent_id("arch_triage_restore"),
+        res_r,
+        &restore_props,
+        &ds.cs,
+    )) {
         if let Some(ready) = app.session.ready() {
             let files = ready.workspace.files.read().unwrap();
             let (in_place, to_home) = partition_archive_restore_batch(
@@ -5383,13 +5377,25 @@ fn paint_archive_triage_pill(
     x = res_r.right() + gap;
 
     let del_r = Rect::from_center_size(pos2(x + d_sz.x * 0.5, cy), vec2(d_sz.x, btn_h));
-    if activated(&del_btn.show_in(ui, del_r)) {
+    if activated(&show_button_at(
+        ui,
+        ui.make_persistent_id("arch_triage_delete"),
+        del_r,
+        &del_props,
+        &ds.cs,
+    )) {
         queue.push(A::OpenDelete(selected_ids));
     }
     x = del_r.right() + gap;
 
     let clr_r = Rect::from_center_size(pos2(x + c_sz.x * 0.5, cy), vec2(c_sz.x, btn_h));
-    let clr_resp = clear_btn.show_in(ui, clr_r);
+    let clr_resp = show_button_at(
+        ui,
+        ui.make_persistent_id("arch_triage_clear"),
+        clr_r,
+        &clear_props,
+        &ds.cs,
+    );
     ds::show_tooltip(ui.ctx(), ds, &clr_resp, "Clear selection", Some("Esc"));
     if activated(&clr_resp) {
         app.folder_view.clear_archive_selection();
@@ -5963,19 +5969,21 @@ fn show_mixed_search_stage(
                         head_r.center().y + sh.metrics.ascender_h * 0.5,
                         ds.cs.neutral.text_muted,
                     );
-                    let open_btn = Button::secondary(&ds.cs, "Open ⏎")
-                        .style(ds.btn)
-                        .size(ButtonSize::Compact)
-                        .ground(SurfaceGround::Chrome)
-                        .id(ui.make_persistent_id("search_preview_open_btn"));
-                    let open_sz = open_btn.measure_size(ui);
+                    let open_props = BtnProps::secondary("Open ⏎").compact();
+                    let open_sz = measure_button(ui.ctx(), &open_props);
                     let open_w = open_sz.x.max(72.0);
                     let open_h = open_sz.y.max(24.0);
                     let open_r = Rect::from_center_size(
                         pos2(head_r.right() - 10.0 - open_w * 0.5, head_r.center().y),
                         vec2(open_w, open_h),
                     );
-                    let oresp = open_btn.show_in(ui, open_r);
+                    let oresp = show_button_at(
+                        ui,
+                        ui.make_persistent_id("search_preview_open_btn"),
+                        open_r,
+                        &open_props,
+                        &ds.cs,
+                    );
                     if activated(&oresp) {
                         activate_now = Some((FlatSearchTarget::File { id, range }, false));
                     }
@@ -6058,12 +6066,13 @@ fn paint_folder_mini_preview(
         ui.horizontal(|ui| {
             paint_role(ui, &ds.cs, TextRole::Heading, Ink::Primary, None, &name, inner.width() - 96.0, 1);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let resp = Button::secondary(&ds.cs, "Open ⏎")
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .id(ui.make_persistent_id(("preview_open_folder", fid)))
-                    .show(ui);
+                let props = BtnProps::secondary("Open ⏎").compact();
+                let resp = show_button(
+                    ui,
+                    ui.make_persistent_id(("preview_open_folder", fid)),
+                    &props,
+                    &ds.cs,
+                );
                 if activated(&resp) {
                     *activate_now = Some((FlatSearchTarget::Folder(fid), false));
                 }

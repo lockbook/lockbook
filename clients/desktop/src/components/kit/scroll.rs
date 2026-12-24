@@ -25,7 +25,7 @@ use workspace_rs::theme::palette_v2::Mode;
 
 use lb_ui::tokens::ColorSystem;
 
-use super::button::AnimChannel;
+use super::chrome::AnimChannel;
 use super::elements::DesignElements;
 
 // ---------------------------------------------------------------------------

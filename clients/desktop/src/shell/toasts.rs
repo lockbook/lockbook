@@ -12,15 +12,16 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use crate::components::Theme;
-use lb_ui::tokens::{Ink, Space as DsSpace, SurfaceGround, TextRole};
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize};
+use lb_ui::tokens::{Ink, Space as DsSpace, TextRole};
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, Emphasis, activated},
     kit::elements::paint_icon_centered,
     kit::feedback::StatusTone,
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{activated, show_button};
 use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
@@ -355,13 +356,13 @@ impl ToastHost {
                                     msg_sh.paint_at(&mut p, pos2(msg_r.left(), top), msg_col);
                                 }
                                 if let Some(act) = &it.action {
-                                    let btn = DsButton::new(&ds.cs, Emphasis::Secondary)
-                                        .label(&act.label)
-                                        .style(ds.btn)
-                                        .size(ButtonSize::Compact)
-                                        .ground(SurfaceGround::Chrome)
-                                        .id(ui.make_persistent_id(("toast_act", it.id)))
-                                        .show(ui);
+                                    let props = BtnProps::secondary(&act.label).compact();
+                                    let btn = show_button(
+                                        ui,
+                                        ui.make_persistent_id(("toast_act", it.id)),
+                                        &props,
+                                        &ds.cs,
+                                    );
                                     if activated(&btn) {
                                         queue.push(act.action.clone());
                                         dismiss_ids.push(it.id);

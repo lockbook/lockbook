@@ -1,19 +1,14 @@
-//! Desktop button adapter backed by Lockbook's Design System
-//! (`design_lab::kit::button::Button` via [`DesktopDs`]).
-//!
-//! Preserves the ergonomic desktop sheet / settings / onboarding builder API
-//! while rendering every button through the unified `DesktopDs` button grammar
-//! (OKLCH 12-step ramps, tactile press feel, focus rings, copy feedback, and
-//! overflow-safe slot clamping).
+//! Thin desktop sheet / settings / onboarding button adapter backed 100% by
+//! `lb_ui::primitives::button` via [`crate::components::foundation::ui_host`].
 
-use egui::{Color32, Id, Rect, Response, Ui, pos2, vec2};
-use lb_ui::tokens::SurfaceGround;
+use egui::{Color32, Id, Response, Ui, vec2};
+use lb_ui::primitives::button::{Props, Size, Variant};
 use workspace_rs::style::chrome::{KbdPart, Shortcut, control_height, phosphor};
 use workspace_rs::style::color::Theme;
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, Emphasis},
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::ui_host::{
+    measure_button, show_button, show_button_exact, show_icon_button_at,
 };
 
 #[derive(Clone, Copy)]
@@ -37,7 +32,6 @@ pub struct Button<'a> {
     tone: Tone,
     enabled: bool,
     height: Option<f32>,
-    min_width: Option<f32>,
     max_width: Option<f32>,
     shortcut: Option<Shortcut>,
     icon: Option<&'static str>,
@@ -65,7 +59,6 @@ impl<'a> Button<'a> {
             tone: Tone::Brand,
             enabled: true,
             height: None,
-            min_width: None,
             max_width: None,
             shortcut: None,
             icon: None,
@@ -113,57 +106,40 @@ impl<'a> Button<'a> {
         self
     }
 
-    fn resolve_size(&self) -> ButtonSize {
-        match self.height {
-            Some(h) if h >= 36.0 => ButtonSize::Large,
-            Some(h) if h <= 30.0 => ButtonSize::Compact,
-            _ => ButtonSize::Default,
-        }
-    }
-
-    fn build<'b>(
-        &'b self, ds: &'b DesktopDs, shortcut_str: &'b Option<String>,
-    ) -> DsButton<'b> {
-        let emphasis = match self.treatment {
-            Treatment::Primary => Emphasis::Primary,
-            Treatment::Secondary => Emphasis::Secondary,
-            Treatment::Quiet => Emphasis::Ghost,
+    fn build_props<'b>(&'b self, shortcut_str: &'b Option<String>) -> Props<'b> {
+        let variant = match (self.treatment, self.tone) {
+            (Treatment::Primary, Tone::Brand) => Variant::Primary,
+            (Treatment::Primary, Tone::Accent) => Variant::PrimaryAccent,
+            (Treatment::Primary, Tone::Danger) => Variant::PrimaryDanger,
+            (Treatment::Secondary, Tone::Danger) | (Treatment::Quiet, Tone::Danger) => {
+                Variant::GhostDanger
+            }
+            (Treatment::Secondary, _) => Variant::Secondary,
+            (Treatment::Quiet, _) => Variant::Ghost,
         };
-        let mut b = DsButton::new(&ds.cs, emphasis)
-            .style(ds.btn)
-            .size(self.resolve_size())
-            .ground(SurfaceGround::Canvas)
-            .disabled(!self.enabled);
-
+        let size = match self.height {
+            Some(h) if h <= 30.0 => Size::Compact,
+            _ => Size::Default,
+        };
+        let mut p = Props::new(variant)
+            .size(size)
+            .disabled(!self.enabled)
+            .copy_feedback(self.copy_feedback.is_some());
         if !self.label.is_empty() {
-            b = b.label(&self.label);
+            p = p.label(&self.label);
         }
         if let Some(ic) = self.icon {
-            b = b.icon(ic);
+            p = p.icon(ic);
         }
-        b = match self.tone {
-            Tone::Brand => b,
-            Tone::Danger => b.danger(),
-            Tone::Accent => b.accent(),
-        };
-        if let Some(min_w) = self.min_width {
-            b = b.min_width(min_w);
+        if let Some(sc) = shortcut_str.as_deref().filter(|s| !s.is_empty()) {
+            p = p.shortcut(sc);
         }
-        if let Some(sc) = shortcut_str.as_deref() {
-            if !sc.is_empty() {
-                b = b.shortcut(sc);
-            }
-        }
-        if let Some(id) = self.copy_feedback {
-            b = b.copy_feedback(id);
-        }
-        b
+        p
     }
 
     pub fn measure_width(&self, ui: &Ui) -> f32 {
-        let ds = DesktopDs::resolve(ui.ctx());
         let sc = self.shortcut.map(shortcut_to_string);
-        let mut w = self.build(&ds, &sc).measure_size(ui).x;
+        let mut w = measure_button(ui.ctx(), &self.build_props(&sc)).x;
         if let Some(mw) = self.max_width {
             w = w.min(mw).max(0.0);
         }
@@ -173,64 +149,41 @@ impl<'a> Button<'a> {
     pub fn show(self, ui: &mut Ui) -> Response {
         let ds = DesktopDs::resolve(ui.ctx());
         let sc = self.shortcut.map(shortcut_to_string);
-        let auto_id = if self.copy_feedback.is_none() {
+        let props = self.build_props(&sc);
+        let id = self.copy_feedback.unwrap_or_else(|| {
             let id = ui.next_auto_id();
             ui.skip_ahead_auto_ids(1);
-            Some(id)
-        } else {
-            None
-        };
-        let mut btn = self.build(&ds, &sc);
-        if let Some(id) = auto_id {
-            btn = btn.id(id);
-        }
+            id
+        });
         if self.max_width.is_some() || self.height.is_some() {
-            let nat = btn.measure_size(ui);
-            let mut w = nat.x;
-            if let Some(min_w) = self.min_width {
-                w = w.max(min_w);
-            }
-            if let Some(mw) = self.max_width {
-                w = w.min(mw).max(1.0);
-            }
+            let nat = measure_button(ui.ctx(), &props);
+            let w = self.max_width.map_or(nat.x, |mw| nat.x.min(mw).max(1.0));
             let h = self.height.unwrap_or(nat.y);
-            let (slot, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
-            btn.show_in(ui, slot)
+            let (_, slot) = ui.allocate_space(vec2(w, h));
+            show_button_exact(ui, id, slot, &props, &ds.cs)
         } else {
-            btn.show(ui)
+            show_button(ui, id, &props, &ds.cs)
         }
     }
 }
 
-/// Square icon button on the control height ladder, backed by `DesktopDs`.
+/// Square icon button on the control height ladder, backed by `lb-ui`.
 pub fn icon_button(
     ui: &mut Ui, _t: &Theme, glyph: &'static str, active: bool, surface: Color32,
 ) -> Response {
     icon_button_hit(ui, _t, glyph, active, surface, control_height())
 }
 
-/// Square icon button at an explicit `hit` size, backed by `DesktopDs`.
+/// Square icon button at an explicit `hit` size, backed by `lb-ui`.
 pub fn icon_button_hit(
-    ui: &mut Ui, _t: &Theme, glyph: &'static str, active: bool, surface: Color32, hit: f32,
+    ui: &mut Ui, _t: &Theme, glyph: &'static str, active: bool, _surface: Color32, hit: f32,
 ) -> Response {
     let ds = DesktopDs::resolve(ui.ctx());
-    let ground = if surface == ds.cs.neutral.canvas {
-        SurfaceGround::Canvas
-    } else {
-        SurfaceGround::Chrome
-    };
-    let size = if hit <= 30.0 { ButtonSize::Compact } else { ButtonSize::Default };
-    let auto_id = ui.next_auto_id();
+    let size = if hit <= 30.0 { Size::Compact } else { Size::Default };
+    let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
-    let (slot, _) = ui.allocate_exact_size(vec2(hit, hit), egui::Sense::hover());
-    let btn = DsButton::icon_only(&ds.cs, Emphasis::Ghost, glyph)
-        .style(ds.btn)
-        .size(size)
-        .ground(ground)
-        .selected(active)
-        .id(auto_id);
-    let _ = (pos2, Rect::NOTHING);
-    btn.show_in(ui, slot)
+    let (_, slot) = ui.allocate_space(vec2(hit, hit));
+    show_icon_button_at(ui, id, slot, Variant::Ghost, glyph, size, active, false, false, &ds.cs)
 }
 
 fn shortcut_to_string(s: Shortcut) -> String {

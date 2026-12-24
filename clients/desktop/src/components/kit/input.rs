@@ -23,7 +23,7 @@ use lb_ui::tokens::{
 
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 
-use super::button::AnimChannel;
+use super::chrome::AnimChannel;
 use super::elements::{DesignElements, KbdStyle, paint_focus_halo, paint_icon_centered};
 
 type InputRewrite<'a> = dyn FnOnce(&str, usize, usize) -> (String, usize, usize) + 'a;

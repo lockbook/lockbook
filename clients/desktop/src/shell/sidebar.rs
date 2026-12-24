@@ -13,6 +13,7 @@ use egui::{
 use workspace_rs::style::layout::PadContent;
 use workspace_rs::tab::Destination;
 
+use lb_ui::primitives::button::{Size as ButtonSize, Variant as BtnVariant};
 use lb_ui::tokens::{Space, SurfaceGround, Weight};
 
 use crate::components::domain::footer;
@@ -20,7 +21,6 @@ use crate::components::domain::import_card::ImportCard;
 use crate::components::domain::nudge_card::NudgeCard;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::controls::MenuEntry,
     kit::feedback::{StatusTone, paint_spinner, paint_status_dot},
     kit::file_icons::FileIcon,
@@ -28,6 +28,7 @@ use crate::components::ds::{
     kit::sidebar::SidebarAnim,
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{activated, show_icon_button};
 use crate::components::{
     LIST_PAD, Space as OldSpace, Spacer, Theme, phosphor, show_sync_footer, show_tree, ui_width,
     with_h_pad,
@@ -390,14 +391,17 @@ fn paint_n4_action_row(
         search_r,
         Layout::centered_and_justified(egui::Direction::TopDown),
         |ui| {
-            Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::SEARCH)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(ds.sidebar_ground())
-                .selected(search_active)
-                .icon_morph(true)
-                .id(ui.make_persistent_id(("n4_search_btn", id_tag)))
-                .show(ui)
+            show_icon_button(
+                ui,
+                ui.make_persistent_id(("n4_search_btn", id_tag)),
+                BtnVariant::Ghost,
+                phosphor::SEARCH,
+                ButtonSize::Compact,
+                search_active,
+                true,
+                false,
+                &ds.cs,
+            )
         },
     );
     ds::show_tooltip(ui.ctx(), ds, &search_resp, "Search vault", Some(&kbd));
@@ -410,14 +414,17 @@ fn paint_n4_action_row(
         plus_r,
         Layout::centered_and_justified(egui::Direction::TopDown),
         |ui| {
-            Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::NOTE_PENCIL)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(ds.sidebar_ground())
-                .selected(menu_open)
-                .icon_morph(true)
-                .id(ui.make_persistent_id(("n4_plus_btn", id_tag)))
-                .show(ui)
+            show_icon_button(
+                ui,
+                ui.make_persistent_id(("n4_plus_btn", id_tag)),
+                BtnVariant::Ghost,
+                phosphor::NOTE_PENCIL,
+                ButtonSize::Compact,
+                menu_open,
+                true,
+                false,
+                &ds.cs,
+            )
         },
     );
     let plus_tip = if app.is_beta() {
@@ -503,7 +510,7 @@ fn paint_smart_row(
     } else {
         FileRowState::Rest
     };
-    let mut row = FileRow::new(&ds.cs, ds.btn, ds.file, FileIcon::Note, label)
+    let mut row = FileRow::new(&ds.cs, ds.el(), ds.file, FileIcon::Note, label)
         .ground(ds.sidebar_ground())
         .glyph(icon)
         .state(state)
@@ -556,7 +563,7 @@ pub fn show_collapsed_rail(
         ui,
         ds,
         r_search,
-        Emphasis::Secondary,
+        BtnVariant::Secondary,
         phosphor::SEARCH,
         search_active,
         true,
@@ -577,7 +584,7 @@ pub fn show_collapsed_rail(
         ui,
         ds,
         r_plus,
-        Emphasis::Secondary,
+        BtnVariant::Secondary,
         phosphor::PLUS,
         ds::is_popup_open(ui.ctx(), plus_menu_id),
         false,
@@ -661,7 +668,7 @@ pub fn show_collapsed_rail(
         ui,
         ds,
         r_rec,
-        Emphasis::Ghost,
+        BtnVariant::Ghost,
         phosphor::CLOCK,
         rec_active,
         true,
@@ -680,7 +687,7 @@ pub fn show_collapsed_rail(
         ui,
         ds,
         r_shr,
-        Emphasis::Ghost,
+        BtnVariant::Ghost,
         phosphor::USERS,
         shared_active,
         true,
@@ -706,7 +713,7 @@ pub fn show_collapsed_rail(
         ui,
         ds,
         r_arc,
-        Emphasis::Ghost,
+        BtnVariant::Ghost,
         phosphor::ARCHIVE,
         archive_active,
         true,
@@ -728,7 +735,7 @@ pub fn show_collapsed_rail(
         ui,
         ds,
         gear_r,
-        Emphasis::Ghost,
+        BtnVariant::Ghost,
         phosphor::GEAR,
         settings_on,
         true,
@@ -791,7 +798,7 @@ pub fn show_collapsed_rail(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_rail_button(
-    ui: &mut Ui, ds: &DesktopDs, rect: Rect, emphasis: Emphasis, glyph: &'static str,
+    ui: &mut Ui, ds: &DesktopDs, rect: Rect, variant: BtnVariant, glyph: &'static str,
     selected: bool, icon_morph: bool, id_salt: &'static str, tip: &str, shortcut: Option<&str>,
 ) -> egui::Response {
     let mut out = None;
@@ -800,18 +807,17 @@ fn paint_rail_button(
             .max_rect(rect)
             .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
         |ui| {
-            let mut btn_style = ds.btn;
-            if !icon_morph && glyph == phosphor::PLUS {
-                btn_style.elements.icon_style = ds::kit::elements::IconStyle::Regular;
-            }
-            let r = Button::icon_only(&ds.cs, emphasis, glyph)
-                .style(btn_style)
-                .size(ButtonSize::Compact)
-                .ground(ds.sidebar_ground())
-                .selected(selected)
-                .icon_morph(icon_morph)
-                .id(ui.make_persistent_id(id_salt))
-                .show(ui);
+            let r = show_icon_button(
+                ui,
+                ui.make_persistent_id(id_salt),
+                variant,
+                glyph,
+                ButtonSize::Compact,
+                selected,
+                icon_morph,
+                false,
+                &ds.cs,
+            );
             ds::show_tooltip_right(ui.ctx(), ds, &r, tip, shortcut);
             out = Some(r);
         },

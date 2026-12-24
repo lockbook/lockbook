@@ -17,15 +17,16 @@
 //!           sections: Lg between groups
 //! ```
 
-use lb_ui::tokens::{Contrast, Hue, SurfaceGround, Weight};
+use lb_ui::primitives::button::Props as BtnProps;
+use lb_ui::tokens::{Contrast, Hue, Weight};
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, activated},
     kit::controls::{Ctl, Swatch, swatch_group},
     kit::scroll::{Edge, Extent, ScrollView},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{activated, show_button};
 use crate::components::{
     Button, FixedPadContent, NavItem, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
     TypeRole, control_height, form_group, form_picker, form_row, form_segmented,
@@ -412,7 +413,7 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             Palette::Magenta,
         ];
         let ds = DesktopDs::resolve(ui.ctx());
-        let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on_card();
+        let ctl = Ctl::new(&ds.cs, ds.el(), ds.input, ds.controls).on_card();
         let sw_list: [Swatch; 7] = ACCENTS.map(|p| {
             let sc = match p {
                 Palette::Black | Palette::White => ds.cs.ink_accent,
@@ -444,13 +445,13 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             }
             if has_system_accent {
                 ui.add_space(Space::Sm.pts());
-                let resp = DsButton::secondary(&ds.cs, "System")
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .selected(using_system)
-                    .id(ui.make_persistent_id("settings_accent_system"))
-                    .show(ui);
+                let props = BtnProps::secondary("System").compact().selected(using_system);
+                let resp = show_button(
+                    ui,
+                    ui.make_persistent_id("settings_accent_system"),
+                    &props,
+                    &ds.cs,
+                );
                 if activated(&resp) && !using_system {
                     queue.push(A::SetUseSystemAccent(true));
                 }

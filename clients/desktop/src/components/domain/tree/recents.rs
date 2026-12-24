@@ -162,7 +162,7 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
                             workspace_rs::workspace::ThreadBadge::None,
                             |r| r.workspace.thread_badge(*id),
                         );
-                        let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, name)
+                        let mut fr = FileRow::new(&row_ds.cs, ds.el(), ds.file, icon, name)
                             .ground(SurfaceGround::Canvas)
                             .subtitle(&path)
                             .pinned(*pinned)

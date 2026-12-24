@@ -11,6 +11,7 @@ pub use workspace_rs::style::{overlay, tree_metrics};
 pub mod ds;
 pub mod style;
 pub(crate) mod text_paint;
+pub mod ui_host;
 
 /// Phosphor icon codepoints — re-exports `workspace_rs::style::phosphor` plus
 /// desktop-only shell glyphs.

@@ -1,7 +1,7 @@
 //! Titleband geometry shared by the toolbar, tab strip, and sidebar min width.
 
 use crate::components::Space;
-use crate::components::ds::kit::button::ButtonSize;
+use lb_ui::primitives::button::Size as ButtonSize;
 
 /// y-center of the title row (macOS traffic lights are aligned to this).
 pub const HEADER_CENTER: f32 = 20.0;

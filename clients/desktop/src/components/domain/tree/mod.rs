@@ -762,7 +762,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     let vout = paint_sticky_viewport_kb(
         ui,
         &ds.cs,
-        ds.btn,
+        ds.el(),
         ds.file,
         "shell_tree_scroll",
         band_w,
@@ -1070,7 +1070,7 @@ fn paint_row(
         .iter()
         .map(|(u, editing)| ds::kit::file_row::PresenceAvatar { username: u.as_str(), editing: *editing })
         .collect();
-    let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.el(), ds.file, icon, &name)
         .ground(ds.sidebar_ground())
         .indent(indent_px)
         .content_inset(rctx.content_inset)

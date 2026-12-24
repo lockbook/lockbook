@@ -18,8 +18,7 @@
 use egui::{Color32, Context, Id, Painter, Rect, Stroke, StrokeKind};
 use lb_ui::tokens::{ColorSystem, HuePalette, SurfaceGround, lerp_color};
 
-use super::button::{AnimChannel, PressFeel};
-use super::elements::{DesignElements, IconTone, SelectionBorder, SelectionSurface};
+use super::elements::{DesignElements, IconTone, PressFeel, SelectionBorder, SelectionSurface};
 use super::file_row::{FileStyle, IndentGuides, chevron_center_x};
 use super::sidebar::SidebarGround;
 
@@ -354,6 +353,65 @@ pub fn paint_indent_guides(
     }
 }
 
+/// Closed-form animated scalar (`1 - (1 - u)^4` quartic ease-out) evaluated
+/// purely from `(now - start_time) / duration`.
+///
+/// Capturing `from = self.value` on every target change guarantees true ease-out
+/// in both directions (fast initial departure, gradual landing), exact finite
+/// completion with zero infinite tail, frame-rate independence, and seamless
+/// mid-flight reversals.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AnimChannel {
+    from: f32,
+    to: f32,
+    start_time: f64,
+    duration: f32,
+    value: f32,
+}
+
+impl AnimChannel {
+    pub(crate) fn snap(&mut self, target: f32, now: f64) -> f32 {
+        self.from = target;
+        self.to = target;
+        self.start_time = now;
+        self.duration = 0.0;
+        self.value = target;
+        target
+    }
+
+    pub(crate) fn step(&mut self, target: f32, now: f64, duration: f32) -> (f32, bool) {
+        if (target - self.to).abs() > 1e-4 {
+            let delta = (target - self.value).abs();
+            if duration <= 0.001 || delta <= 1e-4 {
+                return (self.snap(target, now), false);
+            }
+            let scaled_dur = duration * delta.sqrt().clamp(0.35, 1.0);
+            self.from = self.value;
+            self.to = target;
+            self.start_time = now;
+            self.duration = scaled_dur;
+        }
+
+        if self.duration <= 0.001 {
+            self.value = self.to;
+            return (self.value, false);
+        }
+
+        let u = (((now - self.start_time) as f32) / self.duration).clamp(0.0, 1.0);
+        if u >= 1.0 {
+            self.value = self.to;
+            self.from = self.to;
+            self.duration = 0.0;
+            (self.value, false)
+        } else {
+            let inv = 1.0 - u;
+            let eased = 1.0 - inv * inv * inv * inv;
+            self.value = self.from + (self.to - self.from) * eased;
+            (self.value, true)
+        }
+    }
+}
+
 /// Convenience helper for checking pointer hover over a known rect without
 /// interfering with child click/drag hit-testing.
 pub fn rect_hovered(ctx: &Context, rect: Rect) -> bool {
@@ -366,6 +424,39 @@ mod tests {
     use super::*;
     use lb_ui::tokens::ThemeSeed;
     use workspace_rs::theme::palette_v2::Mode;
+
+    #[test]
+    fn closed_form_channel_eases_out_both_ways_and_reverses_continuously() {
+        let mut ch = AnimChannel::default();
+
+        let (v0, m0) = ch.step(1.0, 1.000, 0.100);
+        assert!(m0);
+        assert!((v0 - 0.0).abs() < 1e-5);
+
+        let (v20, m20) = ch.step(1.0, 1.020, 0.100);
+        assert!(m20);
+        assert!((v20 - 0.5904).abs() < 1e-3);
+
+        let (v100, m100) = ch.step(1.0, 1.100, 0.100);
+        assert!(!m100);
+        assert_eq!(v100, 1.0);
+
+        let (r0, mr0) = ch.step(0.0, 2.000, 0.300);
+        assert!(mr0);
+        assert_eq!(r0, 1.0);
+
+        let (r20, mr20) = ch.step(0.0, 2.060, 0.300);
+        assert!(mr20);
+        assert!((r20 - (1.0 - 0.5904)).abs() < 1e-3);
+
+        let (rev0, mrev) = ch.step(1.0, 2.060, 0.100);
+        assert!(mrev);
+        assert!((rev0 - r20).abs() < 1e-5);
+
+        let (rev_end, mrev_end) = ch.step(1.0, 2.200, 0.100);
+        assert!(!mrev_end);
+        assert_eq!(rev_end, 1.0);
+    }
 
     #[test]
     fn surface_ctx_cascades_overrides_and_selection_chrome_resolves_all_modes() {

@@ -9,14 +9,15 @@
 use egui::{CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lb::Uuid;
 use crate::shell::ws_compat::BrowseMode;
+use lb_ui::primitives::button::Size as ButtonSize;
 use lb_ui::tokens::{Contrast, TextRole, Weight};
 use workspace_rs::tab::Destination;
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{ButtonSize, keyboard_focus_visible},
     kit::elements::{SelectionBorder, paint_icon_centered},
 };
+use crate::components::foundation::ui_host::keyboard_focus_visible;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::ShellApp;

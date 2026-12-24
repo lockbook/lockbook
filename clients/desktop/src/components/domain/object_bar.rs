@@ -21,14 +21,15 @@ use lb::model::meta::FileColor;
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::show::DocType;
 
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
 use lb_ui::tokens::{Contrast, Space as DsSpace, SurfaceGround, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::file_icons::{FileIconVariant, paint_file_icon},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{activated, measure_button, show_button_at};
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
@@ -183,12 +184,10 @@ pub fn show(
             &mut right_x,
             cy,
             gap,
-            Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::DOTS_THREE)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(SurfaceGround::Canvas)
-                .selected(actions_open)
-                .id(ui.make_persistent_id("obj_actions_btn")),
+            ui.make_persistent_id("obj_actions_btn"),
+            &BtnProps::icon_only(BtnVariant::Ghost, phosphor::DOTS_THREE)
+                .compact()
+                .selected(actions_open),
             if actions_open { "" } else { "Actions" },
             if actions_open { None } else { Some(cmdk_kbd.as_str()) },
         );
@@ -222,13 +221,11 @@ pub fn show(
             &mut right_x,
             cy,
             gap,
-            Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::LIST_DASHES)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(SurfaceGround::Canvas)
+            ui.make_persistent_id("obj_outline_btn"),
+            &BtnProps::icon_only(BtnVariant::Ghost, phosphor::LIST_DASHES)
+                .compact()
                 .selected(outline_on)
-                .icon_morph(true)
-                .id(ui.make_persistent_id("obj_outline_btn")),
+                .icon_morph(true),
             "Outline",
             kbd.as_deref(),
         );
@@ -247,13 +244,11 @@ pub fn show(
             &mut right_x,
             cy,
             gap,
-            Button::ghost(&ds.cs, "Source")
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(SurfaceGround::Canvas)
+            ui.make_persistent_id("obj_source_exit_btn"),
+            &BtnProps::ghost("Source")
+                .compact()
                 .trailing_icon(phosphor::X)
-                .selected(true)
-                .id(ui.make_persistent_id("obj_source_exit_btn")),
+                .selected(true),
             "Exit source mode",
             kbd.as_deref(),
         );
@@ -297,20 +292,18 @@ pub fn show(
     // 5) Pin toggle (active documents & non-root folders in Files; Duotone active morph).
     if let Some(id) = meta.id.filter(|_| !meta.is_root && meta.in_files && !meta.is_archived) {
         let kbd = keymap.label(CommandId::FilePin);
-        let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PUSH_PIN)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(SurfaceGround::Canvas)
+        let props = BtnProps::icon_only(BtnVariant::Ghost, phosphor::PUSH_PIN)
+            .compact()
             .selected(meta.pinned)
-            .icon_morph(true)
-            .id(ui.make_persistent_id("obj_pin_btn"));
+            .icon_morph(true);
         let (_, resp) = show_bar_button(
             ui,
             ds,
             &mut right_x,
             cy,
             gap,
-            btn,
+            ui.make_persistent_id("obj_pin_btn"),
+            &props,
             if meta.pinned { "Unpin" } else { "Pin" },
             kbd.as_deref(),
         );
@@ -333,13 +326,11 @@ pub fn show(
                     &mut right_x,
                     cy,
                     gap,
-                    Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::USERS)
-                        .style(ds.btn)
-                        .size(ButtonSize::Compact)
-                        .ground(SurfaceGround::Canvas)
+                    ui.make_persistent_id("obj_share_info_btn"),
+                    &BtnProps::icon_only(BtnVariant::Ghost, phosphor::USERS)
+                        .compact()
                         .selected(open)
-                        .icon_morph(true)
-                        .id(ui.make_persistent_id("obj_share_info_btn")),
+                        .icon_morph(true),
                     if open { "" } else { tooltip },
                     None,
                 )
@@ -350,14 +341,12 @@ pub fn show(
                 &mut right_x,
                 cy,
                 gap,
-                Button::ghost(&ds.cs, &label)
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Canvas)
+                ui.make_persistent_id("obj_share_info_btn"),
+                &BtnProps::ghost(&label)
+                    .compact()
                     .icon(phosphor::USERS)
                     .selected(open)
-                    .icon_morph(true)
-                    .id(ui.make_persistent_id("obj_share_info_btn")),
+                    .icon_morph(true),
                 if open { "" } else { &tooltip },
                 None,
             ),
@@ -422,12 +411,8 @@ pub fn show_local_file(
         &mut right_x,
         cy,
         gap,
-        Button::ghost(&ds.cs, reveal_label)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(SurfaceGround::Canvas)
-            .icon(phosphor::FOLDER_OPEN)
-            .id(ui.make_persistent_id("obj_local_reveal_btn")),
+        ui.make_persistent_id("obj_local_reveal_btn"),
+        &BtnProps::ghost(reveal_label).compact().icon(phosphor::FOLDER_OPEN),
         reveal_label,
         None,
     );
@@ -874,17 +859,17 @@ fn paint_breadcrumbs(
     x
 }
 
-/// Measure a DS `Button`, carve an exact right-aligned uniform-height slot, and
-/// render it strictly inside `slot` via [`Button::show_in`] so bar controls can
+/// Measure an `lb-ui` button, carve an exact right-aligned uniform-height slot, and
+/// render it strictly inside `slot` via [`show_button_at`] so bar controls can
 /// never overflow or misalign across icon, text, and toggle buttons.
 #[allow(clippy::too_many_arguments)]
 fn show_bar_button(
-    ui: &mut Ui, ds: &DesktopDs, right_x: &mut f32, cy: f32, gap: f32, btn: Button<'_>, tip: &str,
-    shortcut: Option<&str>,
+    ui: &mut Ui, ds: &DesktopDs, right_x: &mut f32, cy: f32, gap: f32, id: Id,
+    props: &BtnProps<'_>, tip: &str, shortcut: Option<&str>,
 ) -> (Rect, egui::Response) {
-    let sz = btn.measure_size(ui);
+    let sz = measure_button(ui.ctx(), props);
     let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, BAR_BTN_H));
-    let resp = btn.show_in(ui, slot);
+    let resp = show_button_at(ui, id, slot, props, &ds.cs);
     if !tip.is_empty() {
         ds::show_tooltip_below(ui.ctx(), ds, &resp, tip, shortcut);
     }

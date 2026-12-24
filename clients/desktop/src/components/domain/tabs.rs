@@ -16,13 +16,13 @@ use crate::shell::ws_compat::BrowseMode;
 use workspace_rs::tab::{Destination, Place, SessionId};
 use workspace_rs::workspace::ThreadBadge;
 
-use lb_ui::tokens::SurfaceGround;
+use lb_ui::primitives::button::{Size as ButtonSize, Variant as BtnVariant};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::controls::MenuEntry,
 };
+use crate::components::foundation::ui_host::{activated, show_icon_button};
 use crate::components::{
     Radius, STROKE_HAIRLINE, Space, TypeRole, claim, display_file_name, phosphor, place_at,
     tab_icon, ui_width,
@@ -406,13 +406,17 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             ov_slot,
             Layout::centered_and_justified(egui::Direction::TopDown),
             |ui| {
-                Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CARET_DOWN)
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .selected(ov_open)
-                    .id(ui.make_persistent_id("shell_tab_overflow_btn"))
-                    .show(ui)
+                show_icon_button(
+                    ui,
+                    ui.make_persistent_id("shell_tab_overflow_btn"),
+                    BtnVariant::Ghost,
+                    phosphor::CARET_DOWN,
+                    ButtonSize::Compact,
+                    ov_open,
+                    false,
+                    false,
+                    &ds.cs,
+                )
             },
         );
         if has_hidden_unseen {
@@ -483,12 +487,17 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 add_slot,
                 Layout::centered_and_justified(egui::Direction::TopDown),
                 |ui| {
-                    Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PLUS)
-                        .style(ds.btn)
-                        .size(ButtonSize::Compact)
-                        .ground(SurfaceGround::Chrome)
-                        .id(ui.make_persistent_id("shell_new_folder_tab_btn"))
-                        .show(ui)
+                    show_icon_button(
+                        ui,
+                        ui.make_persistent_id("shell_new_folder_tab_btn"),
+                        BtnVariant::Ghost,
+                        phosphor::PLUS,
+                        ButtonSize::Compact,
+                        false,
+                        false,
+                        false,
+                        &ds.cs,
+                    )
                 },
             );
             let tip_kbd = ds::cmd_shortcut("T");

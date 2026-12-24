@@ -26,7 +26,12 @@ use lb_ui::tokens::{
 
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 
-use super::button::{AnimChannel, Button, ButtonSize, ButtonStyle, activated};
+use lb_ui::primitives::button as lb_button;
+use crate::components::foundation::ui_host::{
+    activated, measure_button, show_button, show_icon_button,
+};
+
+use super::chrome::AnimChannel;
 use super::elements::{DesignElements, MotionAttack, paint_icon_centered};
 
 // ---------------------------------------------------------------------------
@@ -1081,13 +1086,12 @@ impl<'a> Callout<'a> {
     }
 
     pub fn show(
-        self, ui: &mut Ui, cs: &ColorSystem, btn_style: ButtonStyle, fb: FeedbackStyle, width: f32,
+        self, ui: &mut Ui, cs: &ColorSystem, el: DesignElements, fb: FeedbackStyle, width: f32,
     ) -> CalloutResponse {
-        let el = btn_style.elements;
         let pad_x = 14.0;
         let pad_y = 12.0;
         let radius = el.corner.surface_radius();
-        let (fill, border, ground) = match fb.callout {
+        let (fill, border, _ground) = match fb.callout {
             CalloutStyle::SoftWash => {
                 (self.tone.soft_bg(cs), self.tone.border_subtle(cs), SurfaceGround::Tinted)
             }
@@ -1112,19 +1116,15 @@ impl<'a> Callout<'a> {
 
                 // Reserve space for optional trailing action button & dismiss button.
                 let action_btn = self.action.map(|(lbl, id)| {
-                    let base = Button::secondary(cs, lbl);
-                    let b = match self.tone {
-                        StatusTone::Danger => base.danger(),
-                        _ => base,
-                    }
-                    .style(btn_style)
-                    .ground(ground)
-                    .size(ButtonSize::Compact)
-                    .id(id);
-                    let sz = b.measure_size(ui);
-                    (b, sz)
+                    let variant = match self.tone {
+                        StatusTone::Danger => lb_button::Variant::GhostDanger,
+                        _ => lb_button::Variant::Secondary,
+                    };
+                    let props = lb_button::Props::new(variant).label(lbl).compact();
+                    let sz = measure_button(ui.ctx(), &props);
+                    (props, id, sz)
                 });
-                let action_w = action_btn.as_ref().map(|(_, s)| s.x + 12.0).unwrap_or(0.0);
+                let action_w = action_btn.as_ref().map(|(_, _, s)| s.x + 12.0).unwrap_or(0.0);
                 let close_w = if self.dismiss_id.is_some() { 26.0 } else { 0.0 };
                 let icon_col_w = 24.0;
                 let text_w = (inner_w - icon_col_w - action_w - close_w).max(100.0);
@@ -1185,19 +1185,23 @@ impl<'a> Callout<'a> {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                                 if let Some(did) = self.dismiss_id {
-                                    let x_btn = Button::ghost(cs, "")
-                                        .style(btn_style)
-                                        .ground(ground)
-                                        .size(ButtonSize::Compact)
-                                        .icon(phosphor::X)
-                                        .id(did)
-                                        .show(ui);
+                                    let x_btn = show_icon_button(
+                                        ui,
+                                        did,
+                                        lb_button::Variant::Ghost,
+                                        phosphor::X,
+                                        lb_button::Size::Compact,
+                                        false,
+                                        false,
+                                        false,
+                                        cs,
+                                    );
                                     if activated(&x_btn) {
                                         dismissed = true;
                                     }
                                 }
-                                if let Some((btn, _)) = action_btn {
-                                    if activated(&btn.show(ui)) {
+                                if let Some((props, id, _)) = action_btn {
+                                    if activated(&show_button(ui, id, &props, cs)) {
                                         action_clicked = true;
                                     }
                                 }
@@ -1281,9 +1285,8 @@ impl<'a> StateView<'a> {
     }
 
     pub fn show(
-        self, ui: &mut Ui, cs: &ColorSystem, btn_style: ButtonStyle, width: f32,
+        self, ui: &mut Ui, cs: &ColorSystem, el: DesignElements, width: f32,
     ) -> StateViewResponse {
-        let el = btn_style.elements;
         let mut primary_clicked = false;
         let now = if self.kind == StateKind::Loading && self.animate {
             ui.ctx().request_repaint();
@@ -1378,12 +1381,8 @@ impl<'a> StateView<'a> {
 
                 if let Some((label, id)) = self.action {
                     ui.add_space(Space::S12.pts());
-                    let btn = Button::secondary(cs, label)
-                        .style(btn_style)
-                        .ground(SurfaceGround::Chrome)
-                        .size(ButtonSize::Compact)
-                        .id(id)
-                        .show(ui);
+                    let props = lb_button::Props::secondary(label).compact();
+                    let btn = show_button(ui, id, &props, cs);
                     if activated(&btn) {
                         primary_clicked = true;
                     }

@@ -26,20 +26,19 @@ use egui::{
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
+use lb_ui::primitives::button::Size as ButtonSize;
 use lb_ui::tokens::{
-    ColorSystem, Ink, Space, SurfaceGround, TextRole, Weight, lerp_color, shortcut_tokens,
+    ColorSystem, Contrast, Ink, Space, SurfaceGround, TextRole, Weight, lerp_color,
+    shortcut_tokens, tactile_shadow,
 };
 
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
+use crate::components::foundation::ui_host::keyboard_focus_visible;
 
-use super::button::{
-    AnimChannel, ButtonSize, ButtonStyle, DangerRest, ElevationStyle, Emphasis, SecondaryStyle,
-    Tone, button_chrome, keyboard_focus_visible, tactile_shadow,
-};
-use super::chrome::{SelectionChrome, step_hover_press};
+use super::chrome::{AnimChannel, SelectionChrome, step_hover_press};
 use super::elements::{
-    DesignElements, IconStyle, IconTone, MotionAttack, SelectionSurface, paint_icon_centered,
-    viewport_reveal_sample,
+    DesignElements, ElevationStyle, IconStyle, IconTone, MotionAttack, SelectionSurface,
+    paint_icon_centered, viewport_reveal_sample,
 };
 use super::input::{
     InputFrameState, InputSize, InputStyle, KbdCaps, measure_kbd, paint_input_frame,
@@ -521,7 +520,7 @@ pub struct ControlStyle {
 #[derive(Clone, Copy)]
 pub struct Ctl<'a> {
     pub cs: &'a ColorSystem,
-    pub btn: ButtonStyle,
+    pub el: DesignElements,
     pub input: InputStyle,
     pub ctrl: ControlStyle,
     pub ground: SurfaceGround,
@@ -532,11 +531,11 @@ pub struct Ctl<'a> {
 
 impl<'a> Ctl<'a> {
     pub fn new(
-        cs: &'a ColorSystem, btn: ButtonStyle, input: InputStyle, ctrl: ControlStyle,
+        cs: &'a ColorSystem, el: DesignElements, input: InputStyle, ctrl: ControlStyle,
     ) -> Self {
         Self {
             cs,
-            btn,
+            el,
             input,
             ctrl,
             ground: SurfaceGround::Canvas,
@@ -546,7 +545,7 @@ impl<'a> Ctl<'a> {
     }
 
     pub fn el(&self) -> DesignElements {
-        self.btn.elements
+        self.el
     }
 
     pub fn on(self, ground: SurfaceGround) -> Self {
@@ -622,29 +621,19 @@ pub fn value_chrome(c: &Ctl, hover_t: f32, press_t: f32) -> ValueChrome {
             indicator: neu.border,
         };
     }
-    let solid = |tone: Tone| {
-        let b = button_chrome(
-            cs,
-            c.btn,
-            Emphasis::Primary,
-            tone,
-            c.ground,
-            false,
-            false,
-            hover_t,
-            press_t,
-        );
+    let solid = |scale: lb_ui::tokens::HuePalette| {
+        let fill = lerp_color(lerp_color(scale.solid, scale.solid_hover, hover_t), scale.solid_active, press_t);
         ValueChrome {
-            fill: b.fill,
+            fill,
             stroke: Stroke::NONE,
-            glyph: b.label,
-            knob: b.label,
-            indicator: b.fill,
+            glyph: scale.on_solid,
+            knob: scale.on_solid,
+            indicator: fill,
         }
     };
     match c.ctrl.value_ink {
-        ValueInk::Primary => solid(c.btn.primary.tone()),
-        ValueInk::Accent => solid(Tone::Accent),
+        ValueInk::Primary => solid(cs.ink_accent),
+        ValueInk::Accent => solid(cs.accent()),
         ValueInk::Selection => {
             let acc = cs.accent();
             let sc = SelectionChrome::resolve(cs, c.el(), c.ground, acc, hover_t, press_t);
@@ -678,56 +667,37 @@ impl PlateChrome {
     }
 }
 
-/// The empty channel behind a knob (switch off-track, slider rail). Follows
-/// [`SecondaryStyle`] one step deeper than a button so a knob stays legible.
+/// The empty channel behind a knob (switch off-track, slider rail).
 pub fn channel_chrome(c: &Ctl, hover_t: f32) -> PlateChrome {
     let neu = c.cs.neutral;
+    let hc = c.cs.contrast == Contrast::High;
     if c.disabled {
-        return match c.btn.secondary {
-            SecondaryStyle::Outline => PlateChrome {
-                fill: Color32::TRANSPARENT,
-                stroke: Stroke::new(1.0, neu.border_subtle),
-            },
-            SecondaryStyle::Plate | SecondaryStyle::Bordered => {
-                PlateChrome { fill: neu.fill, stroke: Stroke::NONE }
-            }
-        };
+        return PlateChrome { fill: neu.fill, stroke: Stroke::NONE };
     }
-    match c.btn.secondary {
-        SecondaryStyle::Plate => PlateChrome {
-            fill: lerp_color(neu.fill_active, neu.border_subtle, hover_t),
-            stroke: Stroke::NONE,
-        },
-        SecondaryStyle::Bordered => PlateChrome {
+    if hc {
+        PlateChrome {
             fill: lerp_color(neu.fill_hover, neu.fill_active, hover_t),
             stroke: Stroke::new(1.0, lerp_color(neu.border, neu.border_strong, hover_t)),
-        },
-        SecondaryStyle::Outline => PlateChrome {
-            fill: if hover_t > 0.001 {
-                neu.fill.gamma_multiply(hover_t)
-            } else {
-                Color32::TRANSPARENT
-            },
-            stroke: Stroke::new(1.0, lerp_color(neu.border, neu.border_strong, hover_t)),
-        },
+        }
+    } else {
+        PlateChrome {
+            fill: lerp_color(neu.fill_active, neu.border_subtle, hover_t),
+            stroke: Stroke::NONE,
+        }
     }
 }
 
 /// The resting Secondary-button plate, reused as the well of a segmented
 /// control and the body of a stepper.
 pub fn plate_chrome(c: &Ctl) -> PlateChrome {
-    let b = button_chrome(
-        c.cs,
-        c.btn,
-        Emphasis::Secondary,
-        Tone::Neutral,
-        c.ground,
-        false,
-        c.disabled,
-        0.0,
-        0.0,
-    );
-    PlateChrome { fill: b.fill, stroke: b.border.map_or(Stroke::NONE, |col| Stroke::new(1.0, col)) }
+    let neu = c.cs.neutral;
+    let hc = c.cs.contrast == Contrast::High;
+    let stroke = if hc {
+        Stroke::new(1.0, if c.disabled { neu.border_subtle } else { neu.border })
+    } else {
+        Stroke::NONE
+    };
+    PlateChrome { fill: neu.fill, stroke }
 }
 
 /// Knob resting on an unfilled or neutral channel.
@@ -738,9 +708,6 @@ fn knob_rest(c: &Ctl) -> Color32 {
             Mode::Light => neu.canvas,
             Mode::Dark => neu.border_strong,
         };
-    }
-    if c.btn.secondary == SecondaryStyle::Outline {
-        return neu.text_muted;
     }
     match c.cs.mode {
         Mode::Light => neu.canvas,
@@ -1464,21 +1431,21 @@ pub fn stepper(
             enabled && resp.is_pointer_button_down_on(),
             now,
         );
-        // A quiet button sitting on the plate: Ghost chrome on a chrome ground.
-        let ghost = button_chrome(
-            cs,
-            c.btn,
-            Emphasis::Ghost,
-            Tone::Neutral,
-            SurfaceGround::Chrome,
-            false,
-            !enabled,
-            hp.hover_t,
-            hp.press_t,
-        );
-        if ghost.fill != Color32::TRANSPARENT {
+        // A quiet button sitting on the plate: Ghost chrome.
+        let eng = hp.hover_t.max(hp.press_t);
+        let ghost_fill = if !enabled || eng < 0.005 {
+            Color32::TRANSPARENT
+        } else {
+            lerp_color(lerp_color(Color32::TRANSPARENT, cs.neutral.fill, hp.hover_t), cs.neutral.fill_active, hp.press_t)
+        };
+        let ghost_icon = if !enabled {
+            if cs.contrast == Contrast::High { cs.neutral.text_muted } else { cs.neutral.mid }
+        } else {
+            lerp_color(cs.neutral.text_muted, cs.neutral.text_primary, eng)
+        };
+        if ghost_fill != Color32::TRANSPARENT {
             ui.painter()
-                .rect_filled(hp.paint_rect, hp.paint_radius, ghost.fill);
+                .rect_filled(hp.paint_rect, hp.paint_radius, ghost_fill);
         }
         paint_icon_centered(
             ui.painter(),
@@ -1486,7 +1453,7 @@ pub fn stepper(
             glyph,
             14.0,
             el.icon_style,
-            ghost.icon,
+            ghost_icon,
         );
         if c.shows_focus(ui, &resp) && resp.has_focus() {
             el.focus_ring
@@ -1893,24 +1860,29 @@ pub fn picker_trigger(
 
     let (label_ink, caret_ink) = match kind {
         PickerTrigger::Button | PickerTrigger::Inline => {
-            let emphasis =
-                if kind == PickerTrigger::Button { Emphasis::Secondary } else { Emphasis::Ghost };
-            let b = button_chrome(
-                cs,
-                c.btn,
-                emphasis,
-                Tone::Neutral,
-                c.ground,
-                is_open,
-                c.disabled,
-                hp.hover_t,
-                hp.press_t,
-            );
-            if kind == PickerTrigger::Button
-                && lifts(c)
-                && b.fill.a() == 255
-                && c.btn.secondary != SecondaryStyle::Outline
-            {
+            let eng = hp.hover_t.max(hp.press_t);
+            let hc = cs.contrast == Contrast::High;
+            let (fill, border, label_c, icon_c) = if c.disabled {
+                let fill = if kind == PickerTrigger::Button { cs.neutral.fill } else { Color32::TRANSPARENT };
+                let border = (hc && kind == PickerTrigger::Button).then_some(cs.neutral.border_subtle);
+                let muted = if hc { cs.neutral.text_muted } else { cs.neutral.mid };
+                (fill, border, muted, muted)
+            } else if is_open {
+                let s = cs.accent();
+                (lerp_color(s.tint_fill, s.tint_hover, eng), hc.then_some(s.border), cs.neutral.text_primary, s.ink)
+            } else if kind == PickerTrigger::Button {
+                let fill = lerp_color(lerp_color(cs.neutral.fill, cs.neutral.fill_hover, hp.hover_t), cs.neutral.fill_active, hp.press_t);
+                let border = hc.then(|| lerp_color(cs.neutral.border, cs.neutral.border_strong, eng));
+                (fill, border, cs.neutral.text_primary, lerp_color(cs.neutral.text_secondary, cs.neutral.text_primary, eng))
+            } else {
+                let fill = if eng < 0.005 {
+                    Color32::TRANSPARENT
+                } else {
+                    lerp_color(lerp_color(Color32::TRANSPARENT, cs.neutral.fill, hp.hover_t), cs.neutral.fill_active, hp.press_t)
+                };
+                (fill, None, lerp_color(cs.neutral.text_secondary, cs.neutral.text_primary, eng), lerp_color(cs.neutral.text_muted, cs.neutral.text_primary, eng))
+            };
+            if kind == PickerTrigger::Button && lifts(c) && fill.a() == 255 {
                 ui.painter()
                     .add(tactile_shadow(cs.mode, hp.press_t).as_shape(
                         hp.paint_rect,
@@ -1918,17 +1890,17 @@ pub fn picker_trigger(
                     ));
             }
             PlateChrome {
-                fill: b.fill,
-                stroke: b.border.map_or(Stroke::NONE, |col| Stroke::new(1.0, col)),
+                fill,
+                stroke: border.map_or(Stroke::NONE, |col| Stroke::new(1.0, col)),
             }
             .paint(ui.painter(), hp.paint_rect, hp.paint_radius);
             // Inline values read as content, so they keep full ink at rest.
             let label_ink = if kind == PickerTrigger::Inline && !c.disabled && !is_open {
                 cs.neutral.text_primary
             } else {
-                b.label
+                label_c
             };
-            (label_ink, b.icon)
+            (label_ink, icon_c)
         }
         PickerTrigger::Field => {
             let focus_t = step_scalar(
@@ -2178,26 +2150,15 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
             caps: KbdCaps { fill: sc.kbd_bg, border: sc.kbd_border },
         }
     };
-    let from_primary = |tone| {
-        let b = button_chrome(
-            cs,
-            c.btn,
-            Emphasis::Primary,
-            tone,
-            SurfaceGround::Chrome,
-            false,
-            false,
-            0.0,
-            0.0,
-        );
+    let from_primary = |scale: lb_ui::tokens::HuePalette| {
         RowInk {
-            fill: b.fill,
+            fill: scale.solid,
             stroke: Stroke::NONE,
-            text: b.label,
-            icon: b.icon,
-            meta: b.kbd_text,
-            check: b.label,
-            caps: KbdCaps { fill: b.kbd_bg, border: b.kbd_border },
+            text: scale.on_solid,
+            icon: scale.on_solid,
+            meta: scale.on_solid.gamma_multiply(0.78),
+            check: scale.on_solid,
+            caps: KbdCaps { fill: scale.on_solid.gamma_multiply(0.14), border: None },
         }
     };
 
@@ -2205,7 +2166,7 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
         let red = cs.danger();
         if hot {
             match c.ctrl.menu_highlight {
-                MenuHighlight::Solid => from_primary(Tone::Danger),
+                MenuHighlight::Solid => from_primary(red),
                 MenuHighlight::Neutral | MenuHighlight::Selection => RowInk {
                     fill: red.tint_fill,
                     stroke: Stroke::NONE,
@@ -2217,18 +2178,13 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
                 },
             }
         } else {
-            // Menus have no plate to tint, so `Tinted` and `RedInk` both rest in red ink.
-            let (text, icon) = match c.btn.danger_rest {
-                DangerRest::Tinted | DangerRest::RedInk => (red.ink, red.ink),
-                DangerRest::HoverRed => (neu.text_primary, rest_icon),
-            };
             RowInk {
                 fill: Color32::TRANSPARENT,
                 stroke: Stroke::NONE,
-                text,
-                icon,
+                text: red.ink,
+                icon: red.ink,
                 meta: neu.text_muted,
-                check: text,
+                check: red.ink,
                 caps: rest_caps,
             }
         }
@@ -2245,7 +2201,7 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
                 caps: KbdCaps { fill: neu.fill_active, border: Some(neu.border_subtle) },
             },
             MenuHighlight::Selection => from_selection(acc),
-            MenuHighlight::Solid => from_primary(c.btn.primary.tone()),
+            MenuHighlight::Solid => from_primary(cs.ink_accent),
         }
     } else if selected_row {
         from_selection(acc)
@@ -3128,7 +3084,6 @@ pub fn settings_section(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::kit::button::PrimaryFill;
     use lb_ui::tokens::ThemeSeed;
 
     #[test]
@@ -3153,27 +3108,22 @@ mod tests {
     #[test]
     fn value_chrome_follows_the_token_it_binds_to() {
         let cs = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);
-        let mut btn = ButtonStyle::default();
+        let mut el = DesignElements::default();
         let mut ctrl = ControlStyle::default();
-        let fill = |btn: ButtonStyle, ctrl: ControlStyle| {
-            value_chrome(&Ctl::new(&cs, btn, InputStyle::default(), ctrl), 0.0, 0.0).fill
+        let fill = |el: DesignElements, ctrl: ControlStyle| {
+            value_chrome(&Ctl::new(&cs, el, InputStyle::default(), ctrl), 0.0, 0.0).fill
         };
 
-        btn.primary = PrimaryFill::Restrained;
-        let restrained = fill(btn, ctrl);
-        btn.primary = PrimaryFill::Accent;
-        let accent_primary = fill(btn, ctrl);
-        assert_eq!(restrained, cs.neutral.text_primary);
-        assert_eq!(accent_primary, cs.accent().solid);
+        ctrl.value_ink = ValueInk::Primary;
+        assert_eq!(fill(el, ctrl), cs.ink_accent.solid);
 
-        btn.primary = PrimaryFill::Restrained;
         ctrl.value_ink = ValueInk::Accent;
-        assert_eq!(fill(btn, ctrl), cs.accent().solid);
+        assert_eq!(fill(el, ctrl), cs.accent().solid);
 
         ctrl.value_ink = ValueInk::Selection;
-        btn.elements.selection_surface = SelectionSurface::AccentTint;
-        let tint = fill(btn, ctrl);
-        btn.elements.selection_surface = SelectionSurface::NeutralStep;
-        assert_ne!(tint, fill(btn, ctrl));
+        el.selection_surface = SelectionSurface::AccentTint;
+        let tint = fill(el, ctrl);
+        el.selection_surface = SelectionSurface::NeutralStep;
+        assert_ne!(tint, fill(el, ctrl));
     }
 }

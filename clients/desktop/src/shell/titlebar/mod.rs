@@ -28,12 +28,10 @@ pub use metrics::set_macos_fullscreen;
 use egui::Sense;
 use egui::{Area, Id, Order, Rect, pos2, vec2};
 
-use lb_ui::tokens::SurfaceGround;
+use lb_ui::primitives::button::{Size as ButtonSize, Variant as BtnVariant};
 
-use crate::components::ds::{
-    self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, activated},
-};
+use crate::components::ds::{self, DesktopDs};
+use crate::components::foundation::ui_host::{activated, show_icon_button};
 use crate::components::{Theme, claim, phosphor, place_at};
 use egui::Layout;
 
@@ -338,21 +336,23 @@ fn floating_toolbar(
         });
 }
 
-/// Titleband icon button powered by `kit::button::Button` (Ghost icon-only).
+/// Titleband icon button powered by `lb_ui::primitives::button` (Ghost icon-only).
 #[allow(clippy::too_many_arguments)]
 fn titlebar_icon(
     ui: &mut egui::Ui, ds: &DesktopDs, icon: &'static str, active: bool, enabled: bool,
     icon_morph: bool, id_salt: &'static str, tip: &str, shortcut: Option<&str>,
 ) -> egui::Response {
-    let resp = Button::icon_only(&ds.cs, Emphasis::Ghost, icon)
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(SurfaceGround::Canvas)
-        .selected(active)
-        .icon_morph(icon_morph)
-        .disabled(!enabled)
-        .id(ui.make_persistent_id(id_salt))
-        .show(ui);
+    let resp = show_icon_button(
+        ui,
+        ui.make_persistent_id(id_salt),
+        BtnVariant::Ghost,
+        icon,
+        ButtonSize::Compact,
+        active,
+        icon_morph,
+        !enabled,
+        &ds.cs,
+    );
     ds::show_tooltip(ui.ctx(), ds, &resp, tip, shortcut);
     resp
 }

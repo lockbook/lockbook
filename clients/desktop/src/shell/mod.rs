@@ -55,7 +55,8 @@ use lb::service::events::{self, Event};
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::SearchType;
 
-use crate::components::ds::{self, DesktopDs, kit::button::update_focus_modality};
+use crate::components::ds::{self, DesktopDs};
+use crate::components::foundation::ui_host::update_focus_modality;
 use crate::components::{
     self, Space, Spacer, Theme, ThemeExt, centered_sheet_origin, set_mode_preference,
     set_theme_accent, set_theme_contrast, set_theme_family, set_use_system_accent, sheet_panel_fit,

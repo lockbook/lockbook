@@ -1,5 +1,5 @@
 //! Task-sheet chrome backed by Lockbook's Design System (`DesktopDs` +
-//! `kit::overlays`, `kit::button`, and `lb_ui::tokens`).
+//! `kit::overlays`, `lb_ui::primitives::button`, and `lb_ui::tokens`).
 
 use egui::{Area, Color32, CornerRadius, Id, Layout, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use workspace_rs::style::chrome::{control_height, phosphor, shortcut_esc, shortcut_return};

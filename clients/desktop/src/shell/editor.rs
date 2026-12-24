@@ -8,14 +8,15 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::tab::Destination;
 
 use crate::components::domain::{folder_view, object_bar};
-use lb_ui::tokens::{SurfaceGround, Weight};
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize};
+use lb_ui::tokens::Weight;
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, activated},
     kit::elements::paint_icon_centered,
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{activated, measure_button, show_button_at};
 use crate::components::{STROKE_HAIRLINE, Theme, ThemeExt, claim, phosphor, place_at};
 use crate::settings::CollapsedSidebarStyle;
 
@@ -500,7 +501,6 @@ fn maybe_paint_archived_banner(
             ds.cs.neutral.text_secondary,
         )
     };
-    let ground = if has_archived_anc { SurfaceGround::Tinted } else { SurfaceGround::Chrome };
 
     ui.painter().rect_filled(rect, 0.0, bg);
     ui.painter().hline(
@@ -514,14 +514,16 @@ fn maybe_paint_archived_banner(
     let gap = 6.0;
     let btn_h = ButtonSize::Compact.height();
 
-    let del_btn = Button::ghost(&ds.cs, "Delete permanently")
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(ground)
-        .id(ui.make_persistent_id(("arch_banner_del", file_id)));
-    let del_sz = del_btn.measure_size(ui);
+    let del_props = BtnProps::ghost("Delete permanently").compact();
+    let del_sz = measure_button(ui.ctx(), &del_props);
     let del_r = Rect::from_center_size(pos2(right_x - del_sz.x * 0.5, cy), vec2(del_sz.x, btn_h));
-    let del_resp = del_btn.show_in(ui, del_r);
+    let del_resp = show_button_at(
+        ui,
+        ui.make_persistent_id(("arch_banner_del", file_id)),
+        del_r,
+        &del_props,
+        &ds.cs,
+    );
     if activated(&del_resp) {
         queue.push(A::OpenDelete(vec![file_id]));
     }
@@ -534,43 +536,51 @@ fn maybe_paint_archived_banner(
         } else {
             format!("Restore \"{anc_name}\"")
         };
-        let parent_btn = Button::secondary(&ds.cs, &short_parent)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(ground)
-            .id(ui.make_persistent_id(("arch_banner_restore_parent", file_id)));
-        let p_sz = parent_btn.measure_size(ui);
+        let parent_props = BtnProps::secondary(&short_parent).compact();
+        let p_sz = measure_button(ui.ctx(), &parent_props);
         let p_r = Rect::from_center_size(pos2(right_x - p_sz.x * 0.5, cy), vec2(p_sz.x, btn_h));
-        let p_resp = parent_btn.show_in(ui, p_r);
+        let p_resp = show_button_at(
+            ui,
+            ui.make_persistent_id(("arch_banner_restore_parent", file_id)),
+            p_r,
+            &parent_props,
+            &ds.cs,
+        );
         if activated(&p_resp) {
             queue.push(A::UnarchiveFiles(vec![*anc_id, file_id]));
         }
         right_x = p_r.left() - gap;
 
-        let home_btn = Button::secondary(&ds.cs, "Restore to Home")
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(ground)
-            .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
-            .id(ui.make_persistent_id(("arch_banner_restore_home", file_id)));
-        let h_sz = home_btn.measure_size(ui);
+        let home_props = BtnProps::secondary("Restore to Home")
+            .compact()
+            .icon(phosphor::ARROW_COUNTER_CLOCKWISE);
+        let h_sz = measure_button(ui.ctx(), &home_props);
         let h_r = Rect::from_center_size(pos2(right_x - h_sz.x * 0.5, cy), vec2(h_sz.x, btn_h));
-        let h_resp = home_btn.show_in(ui, h_r);
+        let h_resp = show_button_at(
+            ui,
+            ui.make_persistent_id(("arch_banner_restore_home", file_id)),
+            h_r,
+            &home_props,
+            &ds.cs,
+        );
         if activated(&h_resp) {
             queue.push(A::RestoreToHome(vec![file_id]));
         }
         right_x = h_r.left() - gap;
     } else {
         let lbl = if is_folder { "Restore folder" } else { "Restore" };
-        let res_btn = Button::secondary(&ds.cs, lbl)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(ground)
-            .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
-            .id(ui.make_persistent_id(("arch_banner_restore", file_id)));
-        let r_sz = res_btn.measure_size(ui);
+        let res_props = BtnProps::secondary(lbl)
+            .compact()
+            .icon(phosphor::ARROW_COUNTER_CLOCKWISE);
+        let r_sz = measure_button(ui.ctx(), &res_props);
         let r_r = Rect::from_center_size(pos2(right_x - r_sz.x * 0.5, cy), vec2(r_sz.x, btn_h));
-        let r_resp = res_btn.show_in(ui, r_r);
+        let r_resp = show_button_at(
+            ui,
+            ui.make_persistent_id(("arch_banner_restore", file_id)),
+            r_r,
+            &res_props,
+            &ds.cs,
+        );
         if activated(&r_resp) {
             queue.push(A::UnarchiveFiles(vec![file_id]));
         }

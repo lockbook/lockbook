@@ -3,7 +3,6 @@
 
 #![allow(dead_code)]
 
-pub mod button;
 pub mod chrome;
 pub mod controls;
 pub mod dnd;

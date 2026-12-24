@@ -1,5 +1,5 @@
 //! Sidebar sync footer (`F1 · QuietAtRest`) & anchored Sync Popover built on
-//! Lockbook's Design System (`kit::feedback`, `kit::button`, `kit::overlays`,
+//! Lockbook's Design System (`kit::feedback`, `lb_ui::primitives::button`, `kit::overlays`,
 //! `lb_ui::tokens`).
 //!
 //! Usage bar stays inside the popover while healthy and surfaces above the
@@ -8,11 +8,11 @@
 use egui::{Align2, Area, Color32, Id, Key, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
 use lb::model::api::FREE_TIER_USAGE_SIZE;
 use lb::subscribers::status::Status;
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
 use lb_ui::tokens::{Ink, Space, SurfaceGround, TextRole, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::feedback::{
         Badge, StatusTone, paint_progress_bar, paint_spinner, paint_status_dot, progress_bar,
     },
@@ -20,6 +20,7 @@ use crate::components::ds::{
 use crate::components::foundation::text_paint::{
     paint_custom, paint_on_baseline, paint_role, prepare_custom,
 };
+use crate::components::foundation::ui_host::{activated, show_button, show_icon_button};
 use crate::components::{phosphor, ui_width};
 
 use crate::shell::ShellApp;
@@ -520,21 +521,24 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         toggle_popover(app, ui.ctx());
     }
 
-    // Settings gear button (`kit::button::Button` Ghost icon-only).
+    // Settings gear button (`lb_ui::primitives::button` Ghost icon-only).
     let settings_kbd = ds::cmd_shortcut(",");
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(gear_rect)
             .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
         |ui| {
-            let gear = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::GEAR)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(ds.sidebar_ground())
-                .selected(settings_on)
-                .icon_morph(true)
-                .id(ui.make_persistent_id("footer_settings_btn"))
-                .show(ui);
+            let gear = show_icon_button(
+                ui,
+                ui.make_persistent_id("footer_settings_btn"),
+                BtnVariant::Ghost,
+                phosphor::GEAR,
+                ButtonSize::Compact,
+                settings_on,
+                true,
+                false,
+                &ds.cs,
+            );
             if !app.sync_footer.popover_open {
                 ds::show_tooltip(ui.ctx(), ds, &gear, "Settings", Some(&settings_kbd));
             }
@@ -794,18 +798,21 @@ fn show_sync_popover(
                         } else {
                             w_in
                         };
-                        let sync_btn = Button::secondary(
-                            &ds.cs,
-                            if spinning { "Syncing…" } else { "Sync now" },
-                        )
-                        .style(ds.btn)
-                        .size(ButtonSize::Compact)
-                        .ground(SurfaceGround::Canvas)
+                        let sync_props = BtnProps::secondary(if spinning {
+                            "Syncing…"
+                        } else {
+                            "Sync now"
+                        })
+                        .compact()
                         .icon(phosphor::ARROWS_CLOCKWISE)
                         .loading(spinning)
-                        .min_width(sync_w)
-                        .id(ui.make_persistent_id("sync_popover_now_btn"))
-                        .show(ui);
+                        .min_width(sync_w);
+                        let sync_btn = show_button(
+                            ui,
+                            ui.make_persistent_id("sync_popover_now_btn"),
+                            &sync_props,
+                            &ds.cs,
+                        );
                         if activated(&sync_btn) {
                             app.sync_footer.spin_until_idle = true;
                             queue.push(A::RequestSync);
@@ -813,13 +820,15 @@ fn show_sync_popover(
 
                         if offer_upgrade {
                             let upg_w = (w_in - sync_w - Space::S8.pts()).max(72.0);
-                            let upg_btn = Button::primary(&ds.cs, "Upgrade")
-                                .style(ds.btn)
-                                .accent()
-                                .size(ButtonSize::Compact)
-                                .min_width(upg_w)
-                                .id(ui.make_persistent_id("sync_popover_upgrade_btn"))
-                                .show(ui);
+                            let upg_props = BtnProps::primary_accent("Upgrade")
+                                .compact()
+                                .min_width(upg_w);
+                            let upg_btn = show_button(
+                                ui,
+                                ui.make_persistent_id("sync_popover_upgrade_btn"),
+                                &upg_props,
+                                &ds.cs,
+                            );
                             if activated(&upg_btn) {
                                 app.sync_footer.popover_open = false;
                                 ds::set_sync_popover_open(ctx, false);

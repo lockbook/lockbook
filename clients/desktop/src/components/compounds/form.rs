@@ -58,7 +58,7 @@ fn form_row_before(ui: &mut Ui) {
 /// Design System toggle switch. Writes `*on` on click; returns response (`.changed()`).
 pub fn toggle(ui: &mut Ui, _t: &Theme, on: &mut bool) -> Response {
     let ds = DesktopDs::resolve(ui.ctx());
-    let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on_card();
+    let ctl = Ctl::new(&ds.cs, ds.el(), ds.input, ds.controls).on_card();
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
     let mut changed = false;
@@ -317,7 +317,7 @@ pub fn form_picker(
 /// DS checkbox + wrapping copy; the whole row toggles (logout / key-backup ack).
 pub fn ack_row(ui: &mut Ui, _t: &Theme, label: &str, on: &mut bool) {
     let ds = DesktopDs::resolve(ui.ctx());
-    let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on(SurfaceGround::Canvas);
+    let ctl = Ctl::new(&ds.cs, ds.el(), ds.input, ds.controls).on(SurfaceGround::Canvas);
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
     let max_w = ui_width(ui).max(40.0);

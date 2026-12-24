@@ -21,7 +21,6 @@ use lb_ui::tokens::{
     Accent, ColorSystem, Contrast, Hue, Space, SurfaceGround, TextRole, ThemeSeed, Weight,
 };
 
-use kit::button::{ButtonStyle, CornerStyle, KbdStyle, PrimaryFill, SecondaryStyle};
 use kit::controls::{
     ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, MenuSwatch, SettingsGroup, SwatchCue,
     SwatchLayout, SwatchShape, ValueInk, measure_menu_height, menu_width, normalize_menu_entries,
@@ -29,8 +28,8 @@ use kit::controls::{
 };
 use kit::dnd::{DndStyle, DragGlowStyle};
 use kit::elements::{
-    DesignElements, FileIconPalette, FocusRingStyle, GlowLift, MotionAttack, PressFeel,
-    SelectionBorder, StackStagger, SurfaceBorder, SurfaceShadow, SurfaceStyle,
+    CornerStyle, DesignElements, FileIconPalette, FocusRingStyle, GlowLift, KbdStyle, MotionAttack,
+    PressFeel, SelectionBorder, StackStagger, SurfaceBorder, SurfaceShadow, SurfaceStyle,
 };
 use kit::feedback::{CalloutStyle, FeedbackStyle, ProgressShape};
 use kit::file_icons::FileIcon;
@@ -62,7 +61,7 @@ use super::text_paint::{paint_on_baseline, prepare_custom};
 #[derive(Clone, Copy)]
 pub struct DesktopDs {
     pub cs: ColorSystem,
-    pub btn: ButtonStyle,
+    pub el: DesignElements,
     pub input: InputStyle,
     pub file: FileStyle,
     pub sidebar: SidebarStyle,
@@ -174,12 +173,10 @@ impl DesktopDs {
         let high_contrast = cs.contrast == Contrast::High;
         let surface_border =
             if high_contrast { SurfaceBorder::Hairline } else { SurfaceBorder::None };
-        let secondary_style =
-            if high_contrast { SecondaryStyle::Bordered } else { SecondaryStyle::Plate };
         let selection_border =
             if high_contrast { SelectionBorder::Crisp } else { SelectionBorder::None };
 
-        let elements = DesignElements {
+        let el = DesignElements {
             corner: CornerStyle::Soft,
             kbd: KbdStyle::Inline,
             focus_ring: FocusRingStyle::Halo,
@@ -195,13 +192,6 @@ impl DesktopDs {
             scroll,
             scroll_under: sticky_separator,
             ..DesignElements::default()
-        };
-
-        let btn = ButtonStyle {
-            primary: PrimaryFill::Restrained,
-            secondary: secondary_style,
-            elements,
-            ..ButtonStyle::default()
         };
 
         let file = FileStyle {
@@ -224,15 +214,15 @@ impl DesktopDs {
             mask_glyph: MaskGlyph::Asterisk,
             focus_entry: FocusEntry::SelectAll,
         };
-        Self { cs, btn, input, file, sidebar, controls, feedback, overlays, scroll, dnd }
+        Self { cs, el, input, file, sidebar, controls, feedback, overlays, scroll, dnd }
     }
 
     pub const fn el(&self) -> DesignElements {
-        self.btn.elements
+        self.el
     }
 
     pub fn ctl(&self) -> Ctl<'_> {
-        Ctl::new(&self.cs, self.btn, self.input, self.controls).on(self.sidebar_ground())
+        Ctl::new(&self.cs, self.el, self.input, self.controls).on(self.sidebar_ground())
     }
 
     pub fn sidebar_fill(&self) -> Color32 {
@@ -983,8 +973,8 @@ mod tests {
         assert_eq!(light.file.sticky_surface, StickySurface::MatchGround);
         assert_eq!(dark.file.sticky_separator, StickySeparator::ShadowAndRule);
         assert_eq!(light.file.sticky_separator, StickySeparator::ShadowAndRule);
-        assert_eq!(dark.btn.secondary, SecondaryStyle::Plate);
-        assert_eq!(light.btn.secondary, SecondaryStyle::Plate);
+        assert_eq!(dark.cs.contrast, Contrast::Standard);
+        assert_eq!(light.cs.contrast, Contrast::Standard);
         assert_eq!(dark.el().selection_border, SelectionBorder::None);
         assert_eq!(dark.el().motion_attack, MotionAttack::Smooth);
         assert_eq!(dark.el().stack_stagger, StackStagger::Relaxed);
@@ -1098,12 +1088,14 @@ mod tests {
 
     #[test]
     fn tooltip_and_popup_do_not_collide_with_host_widget_ids() {
-        use kit::button::{Button, ButtonSize};
+        use crate::components::foundation::ui_host::show_button;
+        use lb_ui::primitives::button::Props;
 
         let ctx = Context::default();
         crate::components::install(&ctx);
         let _ = workspace_rs::register_font_system(&ctx);
         let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        let props = Props::secondary("Search").compact().shortcut("⌘O").min_width(140.0);
 
         let mut btn_rect = Rect::NOTHING;
         let mut raw = egui::RawInput {
@@ -1111,20 +1103,13 @@ mod tests {
             time: Some(0.0),
             ..Default::default()
         };
-        // Frame 1: real Design System Button inside nested Panel::left -> Panel::top -> horizontal.
+        // Frame 1: real lb-ui Button inside nested Panel::left -> Panel::top -> horizontal.
         let mut out = ctx.run_ui(raw.clone(), |ui| {
             egui::Panel::left("test_sb").show(ui, |ui| {
                 egui::Panel::top("test_head").show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let resp = Button::secondary(&ds.cs, "Search")
-                            .style(ds.btn)
-                            .size(ButtonSize::Compact)
-                            .ground(ds.sidebar_ground())
-                            .shortcut("⌘O")
-                            .spread(true)
-                            .min_width(140.0)
-                            .id(ui.make_persistent_id("n4_search_btn"))
-                            .show(ui);
+                        let resp =
+                            show_button(ui, ui.make_persistent_id("n4_search_btn"), &props, &ds.cs);
                         btn_rect = resp.rect;
                     });
                 });
@@ -1140,15 +1125,8 @@ mod tests {
             egui::Panel::left("test_sb").show(ui, |ui| {
                 egui::Panel::top("test_head").show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let resp = Button::secondary(&ds.cs, "Search")
-                            .style(ds.btn)
-                            .size(ButtonSize::Compact)
-                            .ground(ds.sidebar_ground())
-                            .shortcut("⌘O")
-                            .spread(true)
-                            .min_width(140.0)
-                            .id(ui.make_persistent_id("n4_search_btn"))
-                            .show(ui);
+                        let resp =
+                            show_button(ui, ui.make_persistent_id("n4_search_btn"), &props, &ds.cs);
                         hovered = resp.hovered();
                         show_tooltip(ui.ctx(), &ds, &resp, "Search vault", Some("⌘O"));
                     });
@@ -1164,15 +1142,8 @@ mod tests {
             egui::Panel::left("test_sb").show(ui, |ui| {
                 egui::Panel::top("test_head").show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let resp = Button::secondary(&ds.cs, "Search")
-                            .style(ds.btn)
-                            .size(ButtonSize::Compact)
-                            .ground(ds.sidebar_ground())
-                            .shortcut("⌘O")
-                            .spread(true)
-                            .min_width(140.0)
-                            .id(ui.make_persistent_id("n4_search_btn"))
-                            .show(ui);
+                        let resp =
+                            show_button(ui, ui.make_persistent_id("n4_search_btn"), &props, &ds.cs);
                         assert!(resp.hovered());
                         show_tooltip(ui.ctx(), &ds, &resp, "Search vault", Some("⌘O"));
                     });
@@ -1189,15 +1160,8 @@ mod tests {
             egui::Panel::left("test_sb").show(ui, |ui| {
                 egui::Panel::top("test_head").show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let resp = Button::secondary(&ds.cs, "Search")
-                            .style(ds.btn)
-                            .size(ButtonSize::Compact)
-                            .ground(ds.sidebar_ground())
-                            .shortcut("⌘O")
-                            .spread(true)
-                            .min_width(140.0)
-                            .id(ui.make_persistent_id("n4_search_btn"))
-                            .show(ui);
+                        let resp =
+                            show_button(ui, ui.make_persistent_id("n4_search_btn"), &props, &ds.cs);
                         show_tooltip(ui.ctx(), &ds, &resp, "Search vault", Some("⌘O"));
                     });
                     let entries = [MenuEntry::item("new", None, true, "New Note", Some("⌘N"))];
@@ -1418,14 +1382,14 @@ mod tests {
         crate::components::foundation::style::set_theme_contrast(&ctx, Contrast::Standard);
         let std_ds = DesktopDs::resolve(&ctx);
         assert_eq!(std_ds.cs.contrast, Contrast::Standard);
-        assert_eq!(std_ds.btn.secondary, SecondaryStyle::Plate);
         assert_eq!(std_ds.el().surface.border, SurfaceBorder::None);
+        assert_eq!(std_ds.el().selection_border, SelectionBorder::None);
 
         crate::components::foundation::style::set_theme_contrast(&ctx, Contrast::High);
         let hc_ds = DesktopDs::resolve(&ctx);
         assert_eq!(hc_ds.cs.contrast, Contrast::High);
-        assert_eq!(hc_ds.btn.secondary, SecondaryStyle::Bordered);
         assert_eq!(hc_ds.el().surface.border, SurfaceBorder::Hairline);
+        assert_eq!(hc_ds.el().selection_border, SelectionBorder::Crisp);
 
         let hc_dark = DesktopDs::from_color_system(ColorSystem::derive_with_contrast(
             ThemeSeed::mnemonic(),
@@ -1433,7 +1397,6 @@ mod tests {
             Contrast::High,
         ));
         assert_eq!(hc_dark.cs.neutral.canvas, Color32::BLACK);
-        assert_eq!(hc_dark.btn.secondary, SecondaryStyle::Bordered);
         assert_eq!(hc_dark.el().surface.border, SurfaceBorder::Hairline);
 
         let hc_light = DesktopDs::from_color_system(ColorSystem::derive_with_contrast(
@@ -1442,7 +1405,6 @@ mod tests {
             Contrast::High,
         ));
         assert_eq!(hc_light.cs.neutral.canvas, Color32::WHITE);
-        assert_eq!(hc_light.btn.secondary, SecondaryStyle::Bordered);
         assert_eq!(hc_light.el().surface.border, SurfaceBorder::Hairline);
     }
 

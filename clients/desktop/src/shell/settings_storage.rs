@@ -260,7 +260,7 @@ fn callout(
     if free_tier {
         c = c.action("Upgrade", egui::Id::unique("storage_callout_upgrade"));
     }
-    let res = c.show(ui, &ds.cs, ds.btn, ds.feedback, ui_width(ui).max(160.0));
+    let res = c.show(ui, &ds.cs, ds.el(), ds.feedback, ui_width(ui).max(160.0));
     if res.action_clicked {
         queue.push(A::OpenUpgrade);
     }

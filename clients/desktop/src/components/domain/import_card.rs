@@ -1,5 +1,5 @@
 //! The import card above the sync footer backed by Lockbook's Design System
-//! (`DesktopDs` + `kit::feedback::paint_progress_bar` + `kit::button::Button`).
+//! (`DesktopDs` + `kit::feedback::paint_progress_bar` + `lb_ui::primitives::button`).
 
 use std::sync::Arc;
 
@@ -11,15 +11,18 @@ use egui::{
 use workspace_rs::import::{JobView, Phase};
 use workspace_rs::style::layout::PadContent;
 
-use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
+use lb_ui::tokens::{TextRole, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, Emphasis, activated},
     kit::elements::paint_icon_centered,
     kit::feedback::{StatusTone, paint_progress_bar},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{
+    activated, show_button, show_button_at, show_icon_button, show_icon_button_at,
+};
 use crate::components::{Space, Theme, TypeRole, phosphor, place_at};
 use crate::shell::action::Action as A;
 
@@ -189,12 +192,18 @@ impl PadContent for ImportCard<'_> {
 
         if !self.running() {
             let x_rect = Rect::from_min_size(pos2(rect.right() - p - 22.0, top - 1.0), vec2(22.0, 22.0));
-            let x_resp = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(SurfaceGround::Chrome)
-                .id(ui.make_persistent_id("import_card_dismiss"))
-                .show_in(ui, x_rect);
+            let x_resp = show_icon_button_at(
+                ui,
+                ui.make_persistent_id("import_card_dismiss"),
+                x_rect,
+                BtnVariant::Ghost,
+                phosphor::X,
+                ButtonSize::Compact,
+                false,
+                false,
+                false,
+                &ds.cs,
+            );
             ds::show_tooltip(ui.ctx(), &ds, &x_resp, "Dismiss", None);
             if activated(&x_resp) {
                 self.queue.push(A::ImportDismiss);
@@ -226,12 +235,9 @@ impl PadContent for ImportCard<'_> {
             let button =
                 Rect::from_min_max(pos2(text_left, y), pos2(rect.right() - p, rect.bottom() - p));
             place_at(ui, button, Layout::left_to_right(Align::Min), |ui| {
-                let resp = DsButton::secondary(&ds.cs, "Show")
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .id(ui.make_persistent_id("import_card_show"))
-                    .show(ui);
+                let props = BtnProps::secondary("Show").compact();
+                let resp =
+                    show_button(ui, ui.make_persistent_id("import_card_show"), &props, &ds.cs);
                 if activated(&resp) {
                     self.queue.push(A::ImportShow(root));
                 }
@@ -366,12 +372,17 @@ pub fn show_import_tray(
                                         tr.center().y + sh.metrics.ascender_h * 0.5,
                                         ds.cs.neutral.text_primary,
                                     );
-                                    let cancel = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
-                                        .style(ds.btn)
-                                        .size(ButtonSize::Compact)
-                                        .ground(SurfaceGround::Chrome)
-                                        .id(ui.make_persistent_id("tray_plan_cancel"))
-                                        .show(ui);
+                                    let cancel = show_icon_button(
+                                        ui,
+                                        ui.make_persistent_id("tray_plan_cancel"),
+                                        BtnVariant::Ghost,
+                                        phosphor::X,
+                                        ButtonSize::Compact,
+                                        false,
+                                        false,
+                                        false,
+                                        &ds.cs,
+                                    );
                                     if activated(&cancel) {
                                         queue.push(A::ImportTrayCancel);
                                     }
@@ -422,12 +433,17 @@ pub fn show_import_tray(
                                         tr.center().y + sh.metrics.ascender_h * 0.5,
                                         ds.cs.neutral.text_primary,
                                     );
-                                    let x_btn = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
-                                        .style(ds.btn)
-                                        .size(ButtonSize::Compact)
-                                        .ground(SurfaceGround::Chrome)
-                                        .id(ui.make_persistent_id("tray_conflict_close"))
-                                        .show(ui);
+                                    let x_btn = show_icon_button(
+                                        ui,
+                                        ui.make_persistent_id("tray_conflict_close"),
+                                        BtnVariant::Ghost,
+                                        phosphor::X,
+                                        ButtonSize::Compact,
+                                        false,
+                                        false,
+                                        false,
+                                        &ds.cs,
+                                    );
                                     if activated(&x_btn) {
                                         queue.push(A::ImportTrayCancel);
                                     }
@@ -465,34 +481,42 @@ pub fn show_import_tray(
                                         pos2(keep_r.left() - 60.0, rr.center().y - 12.0),
                                         vec2(56.0, 24.0),
                                     );
-                                    let rep_btn = DsButton::new(
-                                        &ds.cs,
-                                        if is_replace { Emphasis::Secondary } else { Emphasis::Ghost },
-                                    )
+                                    let rep_props = BtnProps::new(if is_replace {
+                                        BtnVariant::Secondary
+                                    } else {
+                                        BtnVariant::Ghost
+                                    })
                                     .label("Replace")
-                                    .style(ds.btn)
-                                    .size(ButtonSize::Compact)
-                                    .ground(SurfaceGround::Chrome)
-                                    .selected(is_replace)
-                                    .id(ui.make_persistent_id(("tray_rep", idx)))
-                                    .show_in(ui, rep_r);
+                                    .compact()
+                                    .selected(is_replace);
+                                    let rep_btn = show_button_at(
+                                        ui,
+                                        ui.make_persistent_id(("tray_rep", idx)),
+                                        rep_r,
+                                        &rep_props,
+                                        &ds.cs,
+                                    );
                                     if activated(&rep_btn) {
                                         queue.push(A::ImportTraySetReplace {
                                             path: path.clone(),
                                             replace: true,
                                         });
                                     }
-                                    let keep_btn = DsButton::new(
-                                        &ds.cs,
-                                        if !is_replace { Emphasis::Secondary } else { Emphasis::Ghost },
-                                    )
+                                    let keep_props = BtnProps::new(if !is_replace {
+                                        BtnVariant::Secondary
+                                    } else {
+                                        BtnVariant::Ghost
+                                    })
                                     .label("Keep")
-                                    .style(ds.btn)
-                                    .size(ButtonSize::Compact)
-                                    .ground(SurfaceGround::Chrome)
-                                    .selected(!is_replace)
-                                    .id(ui.make_persistent_id(("tray_keep", idx)))
-                                    .show_in(ui, keep_r);
+                                    .compact()
+                                    .selected(!is_replace);
+                                    let keep_btn = show_button_at(
+                                        ui,
+                                        ui.make_persistent_id(("tray_keep", idx)),
+                                        keep_r,
+                                        &keep_props,
+                                        &ds.cs,
+                                    );
                                     if activated(&keep_btn) {
                                         queue.push(A::ImportTraySetReplace {
                                             path: path.clone(),
@@ -533,23 +557,24 @@ pub fn show_import_tray(
                                     format!("Import {will_write} files")
                                 };
                                 ui.horizontal(|ui| {
-                                    let cancel = DsButton::new(&ds.cs, Emphasis::Ghost)
-                                        .label("Cancel")
-                                        .style(ds.btn)
-                                        .size(ButtonSize::Compact)
-                                        .ground(SurfaceGround::Chrome)
-                                        .id(ui.make_persistent_id("tray_cancel_btn"))
-                                        .show(ui);
+                                    let cancel_props = BtnProps::ghost("Cancel").compact();
+                                    let cancel = show_button(
+                                        ui,
+                                        ui.make_persistent_id("tray_cancel_btn"),
+                                        &cancel_props,
+                                        &ds.cs,
+                                    );
                                     if activated(&cancel) {
                                         queue.push(A::ImportTrayCancel);
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let go = DsButton::primary(&ds.cs, &cta)
-                                            .style(ds.btn)
-                                            .size(ButtonSize::Compact)
-                                            .ground(SurfaceGround::Chrome)
-                                            .id(ui.make_persistent_id("tray_confirm_btn"))
-                                            .show(ui);
+                                        let go_props = BtnProps::primary(&cta).compact();
+                                        let go = show_button(
+                                            ui,
+                                            ui.make_persistent_id("tray_confirm_btn"),
+                                            &go_props,
+                                            &ds.cs,
+                                        );
                                         if activated(&go) {
                                             queue.push(A::ImportTrayConfirm);
                                         }

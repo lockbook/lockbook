@@ -17,12 +17,15 @@ use egui::{
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 use lb_ui::tokens::{
-    ColorSystem, Ink, ShapedText, Space, SurfaceGround, TextRole, Weight, hairline as hairline_stroke,
+    ColorSystem, Ink, ShapedText, Space, TextRole, Weight, hairline as hairline_stroke,
 };
 
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 
-use super::button::{AnimChannel, Button, ButtonSize, ButtonStyle, activated};
+use lb_ui::primitives::button as lb_button;
+use crate::components::foundation::ui_host::{activated, show_button, show_icon_button};
+
+use super::chrome::AnimChannel;
 pub use super::elements::OverlayBorder;
 use super::elements::{DesignElements, RevealStyle, paint_icon_centered};
 use super::feedback::{
@@ -462,22 +465,21 @@ pub struct ToastCardResponse {
 /// Paint one toast card (usable both inline as a specimen and inside a floating stack).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_toast_card(
-    ui: &mut Ui, cs: &ColorSystem, btn_style: ButtonStyle, ov: OverlayStyle, item: &ToastItem,
+    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, item: &ToastItem,
     width: f32, id_salt: Id,
 ) -> ToastCardResponse {
-    paint_toast_card_alpha(ui, cs, btn_style, ov, item, width, id_salt, 1.0)
+    paint_toast_card_alpha(ui, cs, el, ov, item, width, id_salt, 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_toast_card_alpha(
-    ui: &mut Ui, cs: &ColorSystem, btn_style: ButtonStyle, ov: OverlayStyle, item: &ToastItem,
+    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, item: &ToastItem,
     width: f32, id_salt: Id, alpha: f32,
 ) -> ToastCardResponse {
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha < 0.999 {
         ui.multiply_opacity(alpha);
     }
-    let el = btn_style.elements;
     let radius = el.corner.surface_radius();
     let pad_x = 12.0;
     let pad_y = 10.0;
@@ -688,12 +690,8 @@ fn paint_toast_card_alpha(
                                 action_clicked = true;
                             }
                         } else {
-                            let b = Button::secondary(cs, lbl)
-                                .style(btn_style)
-                                .ground(SurfaceGround::Chrome)
-                                .size(ButtonSize::Compact)
-                                .id(id_salt.with("act"))
-                                .show(ui);
+                            let props = lb_button::Props::secondary(lbl).compact();
+                            let b = show_button(ui, id_salt.with("act"), &props, cs);
                             if activated(&b) {
                                 action_clicked = true;
                             }
@@ -766,13 +764,12 @@ struct ToastSlotAnim {
 
 /// Render the live floating toast stack in the window without stealing focus.
 pub fn show_floating_toasts(
-    ctx: &egui::Context, cs: &ColorSystem, btn_style: ButtonStyle, ov: OverlayStyle,
+    ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle,
     queue: &mut ToastQueue,
 ) {
     if queue.items.is_empty() && queue.exiting.is_empty() {
         return;
     }
-    let el = btn_style.elements;
     let now = ctx.input(|i| i.time);
     let dt = ctx.input(|i| i.unstable_dt).min(0.1);
     let screen = ctx.content_rect();
@@ -819,7 +816,7 @@ pub fn show_floating_toasts(
             .fade_in(false)
             .fixed_pos(pos2(x, ex.base_y + dy))
             .show(ctx, |ui| {
-                paint_toast_card_alpha(ui, cs, btn_style, ov, &ex.item, toast_w, id, alpha);
+                paint_toast_card_alpha(ui, cs, el, ov, &ex.item, toast_w, id, alpha);
             });
         still_exiting.push(ex);
     }
@@ -854,7 +851,7 @@ pub fn show_floating_toasts(
             .fade_in(false)
             .fixed_pos(pos2(x, cur_y + slide_dy))
             .show(ctx, |ui| {
-                paint_toast_card_alpha(ui, cs, btn_style, ov, item, toast_w, id, alpha)
+                paint_toast_card_alpha(ui, cs, el, ov, item, toast_w, id, alpha)
             });
         if out.inner.hovered {
             hovered_id = Some(item.id);
@@ -1295,10 +1292,9 @@ pub struct SyncInspectorResponse {
 /// "what's in flight or stuck?", and "what's my next step?" in one calm panel.
 #[allow(clippy::too_many_arguments)]
 pub fn show_sync_inspector(
-    ui: &mut Ui, cs: &ColorSystem, btn_style: ButtonStyle, fb: FeedbackStyle,
+    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, fb: FeedbackStyle,
     mode: SyncInspectorMode, show_diag: &mut bool, width: f32,
 ) -> SyncInspectorResponse {
-    let el = btn_style.elements;
     let radius = el.corner.surface_radius();
     let pad = 14.0;
     let now = ui.ctx().input(|i| i.time);
@@ -1507,23 +1503,36 @@ pub fn show_sync_inspector(
                     ui.add_space(Space::S8.pts());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-                        let toggle = Button::ghost(cs, if *show_diag { "Hide details" } else { "Technical details" })
-                            .style(btn_style)
-                            .ground(SurfaceGround::Chrome)
-                            .size(ButtonSize::Compact)
-                            .icon(if *show_diag { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT })
-                            .id(ui.make_persistent_id("sync_insp_diag_toggle"))
-                            .show(ui);
+                        let toggle_props = lb_button::Props::ghost(if *show_diag {
+                            "Hide details"
+                        } else {
+                            "Technical details"
+                        })
+                        .compact()
+                        .icon(if *show_diag {
+                            phosphor::CARET_DOWN
+                        } else {
+                            phosphor::CARET_RIGHT
+                        });
+                        let toggle = show_button(
+                            ui,
+                            ui.make_persistent_id("sync_insp_diag_toggle"),
+                            &toggle_props,
+                            cs,
+                        );
                         if activated(&toggle) {
                             *show_diag = !*show_diag;
                         }
-                        let copy_btn = Button::ghost(cs, "Copy")
-                            .style(btn_style)
-                            .ground(SurfaceGround::Chrome)
-                            .size(ButtonSize::Compact)
+                        let copy_props = lb_button::Props::ghost("Copy")
+                            .compact()
                             .icon(phosphor::COPY)
-                            .copy_feedback(ui.make_persistent_id("sync_insp_copy_diag"))
-                            .show(ui);
+                            .copy_feedback(true);
+                        let copy_btn = show_button(
+                            ui,
+                            ui.make_persistent_id("sync_insp_copy_diag"),
+                            &copy_props,
+                            cs,
+                        );
                         if activated(&copy_btn) {
                             clicked_action = Some("Copied diagnostic report");
                         }
@@ -1578,12 +1587,13 @@ pub fn show_sync_inspector(
                     _ => None,
                 };
                 if let Some(sec) = secondary_lbl {
-                    let sb = Button::ghost(cs, sec)
-                        .style(btn_style)
-                        .ground(SurfaceGround::Chrome)
-                        .size(ButtonSize::Compact)
-                        .id(ui.make_persistent_id(("sync_insp_sec", mode as u8)))
-                        .show(ui);
+                    let sb_props = lb_button::Props::ghost(sec).compact();
+                    let sb = show_button(
+                        ui,
+                        ui.make_persistent_id(("sync_insp_sec", mode as u8)),
+                        &sb_props,
+                        cs,
+                    );
                     if activated(&sb) {
                         clicked_action = Some(sec);
                     }
@@ -1595,17 +1605,17 @@ pub fn show_sync_inspector(
                             | SyncInspectorMode::Error
                             | SyncInspectorMode::UpdateRequired
                     );
-                    let btn = if is_primary {
-                        Button::primary(cs, primary_cta)
-                            .tone(btn_style.primary.tone())
+                    let props = if is_primary {
+                        lb_button::Props::primary(primary_cta).compact()
                     } else {
-                        Button::secondary(cs, primary_cta)
-                    }
-                    .style(btn_style)
-                    .ground(SurfaceGround::Chrome)
-                    .size(ButtonSize::Compact)
-                    .id(ui.make_persistent_id(("sync_insp_pri", mode as u8)))
-                    .show(ui);
+                        lb_button::Props::secondary(primary_cta).compact()
+                    };
+                    let btn = show_button(
+                        ui,
+                        ui.make_persistent_id(("sync_insp_pri", mode as u8)),
+                        &props,
+                        cs,
+                    );
                     if activated(&btn) {
                         clicked_action = Some(primary_cta);
                     }
@@ -1687,14 +1697,13 @@ pub struct ModalResponse {
     pub helper_clicked: bool,
 }
 
-/// Paint a modal/sheet panel obeying [`OverlayStyle::modal_footer`],
-/// [`SurfaceStyle`](super::elements::SurfaceStyle), and [`ButtonStyle`].
+/// Paint a modal/sheet panel obeying [`OverlayStyle::modal_footer`] and
+/// [`SurfaceStyle`](super::elements::SurfaceStyle).
 #[allow(clippy::too_many_arguments)]
 pub fn show_modal_panel(
-    ui: &mut Ui, cs: &ColorSystem, btn_style: ButtonStyle, ov: OverlayStyle, spec: &ModalSpec<'_>,
+    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, spec: &ModalSpec<'_>,
     width: f32, id_salt: Id, body: impl FnOnce(&mut Ui, f32),
 ) -> ModalResponse {
-    let el = btn_style.elements;
     let radius = el.corner.surface_radius();
     let pad = 16.0;
 
@@ -1735,13 +1744,17 @@ pub fn show_modal_panel(
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    let close = Button::ghost(cs, "")
-                        .style(btn_style)
-                        .ground(SurfaceGround::Chrome)
-                        .size(ButtonSize::Compact)
-                        .icon(phosphor::X)
-                        .id(id_salt.with("close_x"))
-                        .show(ui);
+                    let close = show_icon_button(
+                        ui,
+                        id_salt.with("close_x"),
+                        lb_button::Variant::Ghost,
+                        phosphor::X,
+                        lb_button::Size::Compact,
+                        false,
+                        false,
+                        false,
+                        cs,
+                    );
                     if activated(&close) {
                         cancelled = true;
                     }
@@ -1755,34 +1768,23 @@ pub fn show_modal_panel(
             ui.add_space(Space::S12.pts());
 
             // Footer obeying ModalFooter
-            let make_commit = || {
-                let b = if spec.danger {
-                    Button::secondary(cs, spec.commit_label).danger()
-                } else {
-                    Button::primary(cs, spec.commit_label).tone(btn_style.primary.tone())
-                };
-                b.style(btn_style)
-                    .ground(SurfaceGround::Chrome)
-                    .size(ButtonSize::Compact)
-                    .disabled(!spec.commit_enabled)
-                    .id(id_salt.with("commit"))
-            };
-            let make_cancel = || {
-                Button::ghost(cs, spec.cancel_label)
-                    .style(btn_style)
-                    .ground(SurfaceGround::Chrome)
-                    .size(ButtonSize::Compact)
-                    .id(id_salt.with("cancel"))
-            };
+            let commit_props = if spec.danger {
+                lb_button::Props::primary_danger(spec.commit_label)
+            } else {
+                lb_button::Props::primary(spec.commit_label)
+            }
+            .compact()
+            .disabled(!spec.commit_enabled);
+            let cancel_props = lb_button::Props::ghost(spec.cancel_label).compact();
 
             match ov.modal_footer {
                 ModalFooter::RightAligned => {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                        if activated(&make_commit().show(ui)) {
+                        if activated(&show_button(ui, id_salt.with("commit"), &commit_props, cs)) {
                             committed = true;
                         }
-                        if activated(&make_cancel().show(ui)) {
+                        if activated(&show_button(ui, id_salt.with("cancel"), &cancel_props, cs)) {
                             cancelled = true;
                         }
                     });
@@ -1791,22 +1793,18 @@ pub fn show_modal_panel(
                     ui.horizontal(|ui| {
                         ui.set_width(w_in);
                         if let Some(helper) = spec.helper_label {
-                            let hb = Button::ghost(cs, helper)
-                                .style(btn_style)
-                                .ground(SurfaceGround::Chrome)
-                                .size(ButtonSize::Compact)
-                                .id(id_salt.with("helper"))
-                                .show(ui);
+                            let h_props = lb_button::Props::ghost(helper).compact();
+                            let hb = show_button(ui, id_salt.with("helper"), &h_props, cs);
                             if activated(&hb) {
                                 helper_clicked = true;
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                            if activated(&make_commit().show(ui)) {
+                            if activated(&show_button(ui, id_salt.with("commit"), &commit_props, cs)) {
                                 committed = true;
                             }
-                            if activated(&make_cancel().show(ui)) {
+                            if activated(&show_button(ui, id_salt.with("cancel"), &cancel_props, cs)) {
                                 cancelled = true;
                             }
                         });
@@ -1818,10 +1816,20 @@ pub fn show_modal_panel(
                     ui.horizontal(|ui| {
                         ui.set_width(w_in);
                         ui.spacing_mut().item_spacing = vec2(gap, 0.0);
-                        if activated(&make_cancel().min_width(half).show(ui)) {
+                        if activated(&show_button(
+                            ui,
+                            id_salt.with("cancel"),
+                            &cancel_props.min_width(half),
+                            cs,
+                        )) {
                             cancelled = true;
                         }
-                        if activated(&make_commit().min_width(half).show(ui)) {
+                        if activated(&show_button(
+                            ui,
+                            id_salt.with("commit"),
+                            &commit_props.min_width(half),
+                            cs,
+                        )) {
                             committed = true;
                         }
                     });
@@ -1847,10 +1855,9 @@ struct ModalOpenAnim {
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_live_modal(
-    ctx: &egui::Context, cs: &ColorSystem, btn_style: ButtonStyle, ov: OverlayStyle, open: bool,
+    ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, open: bool,
     spec: &ModalSpec<'_>, panel_width: f32, id: Id, body: impl FnOnce(&mut Ui, f32),
 ) -> ModalResponse {
-    let el = btn_style.elements;
     let now = ctx.input(|i| i.time);
     let enter_dur = ov.motion.duration_secs(el);
     let exit_dur = ov.motion.exit_secs(el);
@@ -1943,7 +1950,7 @@ pub fn show_live_modal(
             if alpha < 0.999 {
                 ui.multiply_opacity(alpha);
             }
-            show_modal_panel(ui, cs, btn_style, ov, spec, w, sheet_id, body)
+            show_modal_panel(ui, cs, el, ov, spec, w, sheet_id, body)
         });
 
     if !interactive {

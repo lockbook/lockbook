@@ -20,17 +20,18 @@ use workspace_rs::file_cache::{FileCache, FilesExt, encode_link_path};
 use workspace_rs::show::DocType;
 use workspace_rs::tab::{Destination, Place};
 
-use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
+use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
+use lb_ui::tokens::{TextRole, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::controls::{CheckState, checkbox, switch},
     kit::feedback::{Badge, StatusTone},
     kit::file_icons::{FileIconVariant, paint_file_icon},
     kit::scroll::{Edge, Extent, ScrollView},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{activated, measure_button, show_button_at};
 use crate::components::{STROKE_HAIRLINE, phosphor, place_at};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
@@ -1374,18 +1375,21 @@ pub fn show_object_bar_control(
         AttachmentPillMode::Count(n) => {
             painted_control = true;
             let label = n.to_string();
-            let btn = Button::ghost(&ds.cs, &label)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(SurfaceGround::Canvas)
+            let props = BtnProps::ghost(&label)
+                .compact()
                 .icon(phosphor::PAPERCLIP)
                 .selected(open)
-                .icon_morph(true)
-                .id(ui.make_persistent_id(("obj_attachments_pill", doc_id)));
-            let sz = btn.measure_size(ui);
+                .icon_morph(true);
+            let sz = measure_button(ui.ctx(), &props);
             let h = ButtonSize::Compact.height();
             let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, h));
-            let resp = btn.show_in(ui, slot);
+            let resp = show_button_at(
+                ui,
+                ui.make_persistent_id(("obj_attachments_pill", doc_id)),
+                slot,
+                &props,
+                &ds.cs,
+            );
             let tip = if is_thread {
                 if attached_count > 0 && referenced_local_count > 0 {
                     format!(
@@ -1419,17 +1423,20 @@ pub fn show_object_bar_control(
         }
         AttachmentPillMode::IconOnly => {
             painted_control = true;
-            let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PAPERCLIP)
-                .style(ds.btn)
-                .size(ButtonSize::Compact)
-                .ground(SurfaceGround::Canvas)
+            let props = BtnProps::icon_only(BtnVariant::Ghost, phosphor::PAPERCLIP)
+                .compact()
                 .selected(open)
-                .icon_morph(true)
-                .id(ui.make_persistent_id(("obj_attachments_pill", doc_id)));
-            let sz = btn.measure_size(ui);
+                .icon_morph(true);
+            let sz = measure_button(ui.ctx(), &props);
             let h = ButtonSize::Compact.height();
             let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, h));
-            let resp = btn.show_in(ui, slot);
+            let resp = show_button_at(
+                ui,
+                ui.make_persistent_id(("obj_attachments_pill", doc_id)),
+                slot,
+                &props,
+                &ds.cs,
+            );
             if !open {
                 ds::show_tooltip_below(ui.ctx(), ds, &resp, "Attachments & artifacts", None);
             }
@@ -1788,18 +1795,21 @@ fn show_thread_attachments_popover(
                     ui.allocate_exact_size(vec2(inner_w, footer_h), Sense::hover());
                 let fcy = footer_rect.center().y;
 
-                let attach_btn = Button::ghost(&ds.cs, "Attach file…")
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .icon(phosphor::PLUS)
-                    .id(ui.make_persistent_id(("att_thread_footer_attach", doc_id)));
-                let attach_sz = attach_btn.measure_size(ui);
+                let attach_props = BtnProps::ghost("Attach file…")
+                    .compact()
+                    .icon(phosphor::PLUS);
+                let attach_sz = measure_button(ui.ctx(), &attach_props);
                 let attach_slot = Rect::from_min_size(
                     pos2(footer_rect.left(), fcy - footer_h * 0.5),
                     vec2(attach_sz.x, footer_h),
                 );
-                let attach_resp = attach_btn.show_in(ui, attach_slot);
+                let attach_resp = show_button_at(
+                    ui,
+                    ui.make_persistent_id(("att_thread_footer_attach", doc_id)),
+                    attach_slot,
+                    &attach_props,
+                    &ds.cs,
+                );
                 if activated(&attach_resp) {
                     close_popover(ctx);
                     queue.push(A::AttachFilePick(doc_id));
@@ -1818,18 +1828,21 @@ fn show_thread_attachments_popover(
                 } else {
                     "Import selected".to_string()
                 };
-                let import_btn = Button::primary(&ds.cs, &import_label)
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .disabled(importing || sel_count == 0)
-                    .id(ui.make_persistent_id(("att_thread_import_selected", doc_id)));
-                let import_sz = import_btn.measure_size(ui);
+                let import_props = BtnProps::primary(&import_label)
+                    .compact()
+                    .disabled(importing || sel_count == 0);
+                let import_sz = measure_button(ui.ctx(), &import_props);
                 let import_slot = Rect::from_min_size(
                     pos2(footer_rect.right() - import_sz.x, fcy - footer_h * 0.5),
                     vec2(import_sz.x, footer_h),
                 );
-                let import_resp = import_btn.show_in(ui, import_slot);
+                let import_resp = show_button_at(
+                    ui,
+                    ui.make_persistent_id(("att_thread_import_selected", doc_id)),
+                    import_slot,
+                    &import_props,
+                    &ds.cs,
+                );
                 if !importing && sel_count > 0 && activated(&import_resp) {
                     queue.push(A::ImportThreadArtifacts {
                         doc_id,
@@ -2301,18 +2314,21 @@ fn show_attachments_popover(
                 let (footer_rect, _) = ui.allocate_exact_size(vec2(inner_w, footer_h), Sense::hover());
                 let fcy = footer_rect.center().y;
 
-                let attach_btn = Button::ghost(&ds.cs, "Attach file…")
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .icon(phosphor::PLUS)
-                    .id(ui.make_persistent_id(("att_footer_attach", doc_id)));
-                let attach_sz = attach_btn.measure_size(ui);
+                let attach_props = BtnProps::ghost("Attach file…")
+                    .compact()
+                    .icon(phosphor::PLUS);
+                let attach_sz = measure_button(ui.ctx(), &attach_props);
                 let attach_slot = Rect::from_min_size(
                     pos2(footer_rect.left(), fcy - footer_h * 0.5),
                     vec2(attach_sz.x, footer_h),
                 );
-                let attach_resp = attach_btn.show_in(ui, attach_slot);
+                let attach_resp = show_button_at(
+                    ui,
+                    ui.make_persistent_id(("att_footer_attach", doc_id)),
+                    attach_slot,
+                    &attach_props,
+                    &ds.cs,
+                );
                 if activated(&attach_resp) {
                     close_popover(ctx);
                     queue.push(A::AttachFilePick(doc_id));

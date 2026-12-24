@@ -6,8 +6,7 @@ use lb_ui::tokens::{SurfaceGround, Weight, lerp_color};
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::AnimChannel,
-    kit::chrome::SelectionChrome,
+    kit::chrome::{AnimChannel, SelectionChrome},
     kit::elements::paint_icon_centered,
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};

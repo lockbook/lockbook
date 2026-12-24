@@ -9,17 +9,19 @@
 //! payloads rise into a luminous glow layer above popovers and settle back to
 //! `z = 0` on drop or cancel.
 
+use std::f32::consts::TAU;
+
 use egui::{
-    Area, Color32, CornerRadius, CursorIcon, Id, Key, Modifiers, Order, Painter, Pos2, Rect, Shape,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Area, Color32, CornerRadius, CursorIcon, Id, Key, Modifiers, Order, Painter, Pos2, Rect,
+    Shadow, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use workspace_rs::style::phosphor;
+use workspace_rs::theme::palette_v2::Mode;
 
 use lb_ui::tokens::{ColorSystem, Weight, lerp_color};
 
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 
-use super::button::paint_glow_shadow;
 use super::elements::{DesignElements, MotionAttack, RevealStyle, paint_icon_centered};
 use super::file_icons::FileIcon;
 use super::file_row::paint_vault_icon;
@@ -1013,6 +1015,158 @@ pub fn tab_reorder_offset(idx: usize, dragged_idx: usize, target_idx: usize, tab
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+fn paint_glow_shadow(
+    painter: &egui::Painter, rect: Rect, radius: f32, z: f32, hue: Color32, mode: Mode,
+) {
+    let s = (z / 5.0).clamp(0.0, 1.0);
+    let (sh_alpha, sh_dy, sh_blur) = match mode {
+        Mode::Light => (
+            (36.0 * (0.25 + 0.75 * s)).round() as u8,
+            (z * 0.95).round() as i8,
+            (z * 2.6).round().max(1.0) as u8,
+        ),
+        Mode::Dark => (
+            (168.0 * (0.35 + 0.65 * s)).round() as u8,
+            (z * 0.85).round() as i8,
+            (z * 2.6).round().max(1.0) as u8,
+        ),
+    };
+    if sh_alpha > 0 {
+        let sh = Shadow {
+            offset: [0, sh_dy],
+            blur: sh_blur,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, sh_alpha),
+        };
+        painter.add(sh.as_shape(rect, CornerRadius::same(radius.round() as u8)));
+    }
+
+    let center = pos2(rect.center().x, rect.center().y + z * 0.70);
+    let rx = (rect.width() * (0.28 + 0.14 * s)).min(rect.width() * 0.48);
+    let ry = rect.height() * (0.44 + 0.44 * s);
+
+    let (glow_col, peak_a) = match mode {
+        Mode::Light => (lerp_color(hue, Color32::WHITE, 0.14), 116.0 * (0.28 + 0.72 * s)),
+        Mode::Dark => (hue, 152.0 * (0.32 + 0.68 * s)),
+    };
+    let gstop = |w: f32| -> Color32 {
+        let a = (peak_a * w).clamp(0.0, 255.0).round() as u8;
+        Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), a)
+    };
+    paint_radial_ellipse(
+        painter,
+        center,
+        rx,
+        ry,
+        &[
+            (0.00, gstop(1.00)),
+            (0.32, gstop(0.84)),
+            (0.56, gstop(0.46)),
+            (0.78, gstop(0.16)),
+            (1.00, Color32::TRANSPARENT),
+        ],
+    );
+
+    let core_center = pos2(rect.center().x, rect.center().y + z * 0.35);
+    let core_rx = (rect.height() * (0.44 + 0.38 * s)).min(rect.width() * 0.34);
+    let core_ry = rect.height() * (0.40 + 0.34 * s);
+    let add_white = |strength: f32| -> Color32 {
+        let w = (255.0 * strength.clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgba_premultiplied(w, w, w, 0)
+    };
+    let add_tint = |strength: f32| -> Color32 {
+        let t = lerp_color(hue, Color32::WHITE, 0.62);
+        let k = strength.clamp(0.0, 1.0);
+        Color32::from_rgba_premultiplied(
+            (t.r() as f32 * k).round() as u8,
+            (t.g() as f32 * k).round() as u8,
+            (t.b() as f32 * k).round() as u8,
+            0,
+        )
+    };
+    let core_peak = match mode {
+        Mode::Light => 0.44 * (0.35 + 0.65 * s),
+        Mode::Dark => 0.62 * (0.40 + 0.60 * s),
+    };
+    paint_radial_ellipse(
+        painter,
+        core_center,
+        core_rx,
+        core_ry,
+        &[
+            (0.00, add_white(core_peak)),
+            (0.36, add_tint(core_peak * 0.72)),
+            (0.66, add_tint(core_peak * 0.28)),
+            (0.86, add_tint(core_peak * 0.08)),
+            (1.00, Color32::from_rgba_premultiplied(0, 0, 0, 0)),
+        ],
+    );
+}
+
+fn paint_radial_ellipse(
+    painter: &egui::Painter, center: Pos2, rx: f32, ry: f32, stops: &[(f32, Color32)],
+) {
+    if rx <= 0.5 || ry <= 0.5 || stops.len() < 2 {
+        return;
+    }
+    const SEGS: usize = 48;
+    const RINGS: usize = 12;
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+    let sample_stop = |t: f32| -> Color32 {
+        let t = t.clamp(0.0, 1.0);
+        for w in stops.windows(2) {
+            let (t0, c0) = w[0];
+            let (t1, c1) = w[1];
+            if t <= t1 {
+                let u = if (t1 - t0).abs() > 1e-5 {
+                    ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let u = u * u * (3.0 - 2.0 * u);
+                return Color32::from_rgba_premultiplied(
+                    lerp(c0.r() as f32, c1.r() as f32, u).round() as u8,
+                    lerp(c0.g() as f32, c1.g() as f32, u).round() as u8,
+                    lerp(c0.b() as f32, c1.b() as f32, u).round() as u8,
+                    lerp(c0.a() as f32, c1.a() as f32, u).round() as u8,
+                );
+            }
+        }
+        stops.last().unwrap().1
+    };
+
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, sample_stop(0.0));
+    for ring in 1..=RINGS {
+        let t = ring as f32 / RINGS as f32;
+        let col = sample_stop(t);
+        for seg in 0..SEGS {
+            let angle = (seg as f32 / SEGS as f32) * TAU;
+            mesh.colored_vertex(
+                pos2(center.x + rx * t * angle.cos(), center.y + ry * t * angle.sin()),
+                col,
+            );
+        }
+    }
+    for seg in 0..SEGS {
+        mesh.add_triangle(0, 1 + seg as u32, 1 + ((seg + 1) % SEGS) as u32);
+    }
+    for ring in 1..RINGS {
+        let base0 = 1 + ((ring - 1) * SEGS) as u32;
+        let base1 = 1 + (ring * SEGS) as u32;
+        for seg in 0..SEGS {
+            let next = (seg + 1) % SEGS;
+            let i00 = base0 + seg as u32;
+            let i01 = base0 + next as u32;
+            let i10 = base1 + seg as u32;
+            let i11 = base1 + next as u32;
+            mesh.add_triangle(i00, i10, i11);
+            mesh.add_triangle(i00, i11, i01);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
 
 #[cfg(test)]
 mod tests {
