@@ -354,8 +354,8 @@ impl Running {
         Ok(())
     }
 
-    pub(crate) fn send_now(&mut self) -> bool {
-        let sent = self.machine.send_now();
+    pub(crate) fn send_now(&mut self, until: Option<Uuid>) -> bool {
+        let sent = self.machine.send_now(until);
         self.flush_outbound();
         sent
     }
@@ -433,6 +433,9 @@ struct Machine {
     asked: u64,
     active: Option<(u64, Uuid)>,
     held: VecDeque<Message>,
+    /// Pending `send_now` batch boundary (`Some(Some(id))` delivers through `id`;
+    /// `Some(None)` delivers all currently held messages together).
+    send_through: Option<Option<Uuid>>,
     requests: HashMap<String, PendingApproval>,
     relayed: u64,
     waiting: HashMap<String, oneshot::Sender<Option<Value>>>,
@@ -462,6 +465,7 @@ impl Machine {
             asked: 0,
             active: None,
             held: VecDeque::new(),
+            send_through: None,
             requests: HashMap::new(),
             relayed: 0,
             waiting: HashMap::new(),
@@ -551,10 +555,16 @@ impl Machine {
             .push_back(Frame::Init { session: self.session.clone(), cwd: self.cwd.clone() });
     }
 
-    fn send_now(&mut self) -> bool {
+    fn send_now(&mut self, until: Option<Uuid>) -> bool {
         if self.active.is_none() || self.held.is_empty() {
             return false;
         }
+        if let Some(id) = until
+            && !self.held.iter().any(|m| m.id == id)
+        {
+            return false;
+        }
+        self.send_through = Some(until);
         self.cancel_approvals();
         self.notify("session/cancel", json!({"sessionId": self.session}));
         true
@@ -563,6 +573,7 @@ impl Machine {
     fn interrupt(&mut self, cancel_queued: bool) -> bool {
         let mut cancelled = false;
         if cancel_queued {
+            self.send_through = None;
             for message in std::mem::take(&mut self.held) {
                 self.ready
                     .push_back(Frame::Message { message: message.id, state: Lifecycle::Cancelled });
@@ -682,9 +693,42 @@ impl Machine {
             }
         };
         self.ready.push_back(Frame::Result(turned));
-        if let Some(next) = self.held.pop_front() {
+        let send_through = self.send_through.take();
+        if let Some(next) = self.take_next_prompt(send_through) {
             self.prompt(next);
         }
+    }
+
+    fn take_next_prompt(&mut self, send_through: Option<Option<Uuid>>) -> Option<Message> {
+        if self.held.is_empty() {
+            return None;
+        }
+        let count = match send_through {
+            None => 1,
+            Some(None) => self.held.len(),
+            Some(Some(target)) => self
+                .held
+                .iter()
+                .position(|m| m.id == target)
+                .map_or(1, |pos| pos + 1),
+        };
+        if count <= 1 {
+            return self.held.pop_front();
+        }
+        let mut batch: Vec<Message> = self.held.drain(..count).collect();
+        let last = batch.pop()?;
+        let mut merged_blocks: Vec<Value> = Vec::new();
+        for earlier in batch {
+            self.ready
+                .push_back(Frame::Message { message: earlier.id, state: Lifecycle::Started });
+            if let Some(arr) = earlier.prompt.as_array() {
+                merged_blocks.extend(arr.iter().cloned());
+            }
+        }
+        if let Some(arr) = last.prompt.as_array() {
+            merged_blocks.extend(arr.iter().cloned());
+        }
+        Some(Message { id: last.id, prompt: Value::Array(merged_blocks) })
     }
 
     fn requested(&mut self, id: Value, method: &str, params: &Value) {
@@ -2534,7 +2578,7 @@ mod tests {
         );
 
         // SendNow cancels the active turn; when its cancelled response lands, second starts.
-        assert!(m.send_now());
+        assert!(m.send_now(Some(second)));
         let cancel = m.drain_outbound();
         assert_eq!(cancel.len(), 1);
         assert_eq!(cancel[0]["method"], "session/cancel");
@@ -2553,6 +2597,52 @@ mod tests {
             frames[1],
             Frame::Message { message, state: Lifecycle::Started } if message == second
         ));
+    }
+
+    #[test]
+    fn send_now_on_later_queued_message_coalesces_all_earlier_messages() {
+        let mut m = attached_machine(false);
+        let (t0, q1, q2, q3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        m.say(t0, "active", &[]);
+        let req0 = m.drain_outbound()[0]["id"].as_u64().unwrap();
+        m.drain_frames();
+
+        m.say(q1, "first queued", &[]);
+        m.say(q2, "second queued", &[]);
+        m.say(q3, "third queued", &[]);
+        assert!(m.drain_outbound().is_empty());
+
+        // Sending now on q2 interrupts t0 and delivers q1 + q2 together, leaving q3 held.
+        assert!(m.send_now(Some(q2)));
+        let cancel = m.drain_outbound();
+        assert_eq!(cancel.len(), 1);
+        assert_eq!(cancel[0]["method"], "session/cancel");
+
+        m.receive(
+            &json!({"jsonrpc": "2.0", "id": req0, "result": {"stopReason": "cancelled"}})
+                .to_string(),
+        );
+        let next_out = m.drain_outbound();
+        assert_eq!(next_out.len(), 1);
+        assert_eq!(next_out[0]["method"], "session/prompt");
+        let blocks = next_out[0]["params"]["prompt"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "first queued");
+        assert_eq!(blocks[1]["text"], "second queued");
+
+        let frames = m.drain_frames();
+        assert!(matches!(frames[0], Frame::Result(Turned { aborted: true, .. })));
+        assert!(matches!(
+            frames[1],
+            Frame::Message { message, state: Lifecycle::Started } if message == q1
+        ));
+        assert!(matches!(
+            frames[2],
+            Frame::Message { message, state: Lifecycle::Started } if message == q2
+        ));
+        assert_eq!(m.held.len(), 1);
+        assert_eq!(m.held[0].id, q3);
     }
 
     #[test]

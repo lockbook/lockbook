@@ -525,7 +525,7 @@ async fn a_waiting_message_can_be_sent_now_which_cuts_the_turn_short() {
             |body| matches!(body, Body::Start { prompt, .. } if prompt == "second"),
         )
         .await;
-        commands.send(Command::SendNow).unwrap();
+        commands.send(Command::SendNow(None)).unwrap();
         commands.send(Command::Settle).unwrap();
     })
     .await;

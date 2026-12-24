@@ -254,11 +254,11 @@ impl Running {
         }
     }
 
-    pub(crate) async fn send_now(&mut self) -> bool {
+    pub(crate) async fn send_now(&mut self, until: Option<Uuid>) -> bool {
         match self {
             Running::Claude(running) => running.interrupt(false).await.is_ok(),
             Running::Codex(_) => false,
-            Running::Antigravity(running) => running.send_now(),
+            Running::Antigravity(running) => running.send_now(until),
         }
     }
 

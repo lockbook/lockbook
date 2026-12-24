@@ -321,7 +321,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     .await
             }
             Command::Stop => self.stop().await,
-            Command::SendNow => self.send_now().await,
+            Command::SendNow(until) => self.send_now(until).await,
             Command::Unsend(turn) => self.unsend(turn).await,
             Command::Rewind(turn) => {
                 self.rewind = Some(turn);
@@ -718,13 +718,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             .map(|child| child.id)
     }
 
-    async fn send_now(&mut self) -> Result<(), Error> {
+    async fn send_now(&mut self, until: Option<Uuid>) -> Result<(), Error> {
         let (Some(current), false, None) = (self.current, self.waiting.is_empty(), &self.stopping)
         else {
             return Ok(());
         };
         if let Some(running) = &mut self.running
-            && running.send_now().await
+            && running.send_now(until).await
         {
             self.passing = Some(current);
         }

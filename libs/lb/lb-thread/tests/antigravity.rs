@@ -312,7 +312,7 @@ async fn queued_messages_can_be_sent_now_or_removed() {
         )
         .await;
 
-        commands.send(Command::SendNow).unwrap();
+        commands.send(Command::SendNow(None)).unwrap();
         let mut ended_count = 0;
         while ended_count < 2 {
             let ev = line(&mut events, "turn end", |b| matches!(b, Body::End { .. })).await;

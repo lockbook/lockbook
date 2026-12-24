@@ -104,6 +104,7 @@ struct Worker<'a> {
     /// refuses a prompt as too long for its window.
     squeeze: f64,
     queue: VecDeque<Queued>,
+    send_through: Option<Option<Uuid>>,
     rewind: Option<Uuid>,
     live: bool,
     cut: Option<Outcome>,
@@ -200,6 +201,7 @@ impl<'a> Worker<'a> {
             made: Made::default(),
             squeeze: 1.0,
             queue: VecDeque::new(),
+            send_through: None,
             rewind: None,
             live: false,
             cut: None,
@@ -211,7 +213,7 @@ impl<'a> Worker<'a> {
 
     fn run(&mut self, mut commands: Commands) -> Result<(), String> {
         loop {
-            match self.queue.pop_front() {
+            match self.pop_next_queued()? {
                 Some(next) => self.turn(next, &mut commands)?,
                 None if self.closing || self.settling => return Ok(()),
                 None => match commands.blocking_recv() {
@@ -222,12 +224,54 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn pop_next_queued(&mut self) -> Result<Option<Queued>, String> {
+        if self.queue.is_empty() {
+            self.send_through = None;
+            return Ok(None);
+        }
+        let send_through = self.send_through.take();
+        let count = match send_through {
+            None => 1,
+            Some(None) => self.queue.len(),
+            Some(Some(target)) => self
+                .queue
+                .iter()
+                .position(|q| q.turn == target)
+                .map_or(1, |pos| pos + 1),
+        };
+        if count <= 1 {
+            return Ok(self.queue.pop_front());
+        }
+        let mut batch: Vec<Queued> = self.queue.drain(..count).collect();
+        let Some(mut last) = batch.pop() else {
+            return Ok(None);
+        };
+        let mut prompts = Vec::with_capacity(batch.len() + 1);
+        for earlier in batch {
+            self.write(Body::Delivered { turn: earlier.turn })?;
+            self.write(Body::End {
+                turn: earlier.turn,
+                outcome: Outcome::Steered,
+                detail: None,
+            })?;
+            if !earlier.prompt.trim().is_empty() {
+                prompts.push(earlier.prompt);
+            }
+        }
+        if !last.prompt.trim().is_empty() {
+            prompts.push(last.prompt);
+        }
+        last.prompt = prompts.join("\n\n");
+        Ok(Some(last))
+    }
+
     fn heed(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Send { .. } if self.closing => {}
             Command::Send { prompt, model, effort, .. } => self.send(prompt, model, effort)?,
             Command::Stop => self.stop()?,
-            Command::SendNow if self.live && !self.queue.is_empty() => {
+            Command::SendNow(until) if self.live && !self.queue.is_empty() => {
+                self.send_through = Some(until);
                 self.cut.get_or_insert(Outcome::Steered);
             }
             Command::Unsend(turn) => {
@@ -243,7 +287,7 @@ impl<'a> Worker<'a> {
             }
             Command::Settle => self.settling = true,
             Command::Close => self.close()?,
-            Command::SendNow | Command::StopTask(_) | Command::Approve { .. } => {}
+            Command::SendNow(_) | Command::StopTask(_) | Command::Approve { .. } => {}
         }
         Ok(())
     }
@@ -692,8 +736,8 @@ impl<'a> Worker<'a> {
                             pending_commands.push(cmd);
                             break None;
                         }
-                        Some(Command::SendNow) if has_queued => {
-                            pending_commands.push(Command::SendNow);
+                        Some(cmd @ Command::SendNow(_)) if has_queued => {
+                            pending_commands.push(cmd);
                             break None;
                         }
                         Some(other) => {
@@ -1558,7 +1602,7 @@ mod tests {
         hosted.tell(Command::Unsend(dropped));
         hosted.send("second");
         hosted.until(started);
-        hosted.tell(Command::SendNow);
+        hosted.tell(Command::SendNow(None));
         hosted.ended();
         release.send(()).unwrap();
         let (thread, _) = hosted.settle();

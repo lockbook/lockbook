@@ -22,7 +22,9 @@ pub enum Command {
         permission_mode: Option<String>,
     },
     Stop,
-    SendNow,
+    /// Interrupt the active turn and deliver queued messages immediately.
+    /// `Some(turn)` delivers all queued messages up through `turn`; `None` delivers all queued.
+    SendNow(Option<Uuid>),
     Unsend(Uuid),
     Rewind(Uuid),
     Grant {
