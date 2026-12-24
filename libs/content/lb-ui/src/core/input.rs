@@ -4,7 +4,7 @@
 //! global UI context state directly. That makes headless unit tests, scripted
 //! screen recordings, and live egui windows drive the exact same code path.
 
-use egui::{CursorIcon, Key, Modifiers, Pos2, Rect, Vec2};
+use egui::{CursorIcon, ImeEvent, Key, Modifiers, Pos2, Rect, Vec2};
 
 /// A single key press delivered during this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,9 @@ pub struct FrameInput {
     pub modifiers: Modifiers,
     pub keys: Vec<KeyPress>,
     pub text: String,
+    /// Platform IME composition events (`Enabled`, `Preedit`, `Commit`, `Disabled`)
+    /// delivered during this frame.
+    pub ime: Vec<ImeEvent>,
     /// True when the user's most recent navigation gesture was keyboard-driven
     /// (`Tab` / arrows), so focus rings obey `:focus-visible`.
     pub keyboard_focus_visible: bool,
@@ -93,6 +96,11 @@ impl FrameInput {
         self
     }
 
+    pub fn with_ime(mut self, event: ImeEvent) -> Self {
+        self.ime.push(event);
+        self
+    }
+
     pub fn key_pressed(&self, key: Key) -> bool {
         self.keys.iter().any(|k| k.key == key && k.modifiers.is_none())
     }
@@ -128,12 +136,13 @@ impl FrameInput {
         masked
     }
 
-    /// Return a copy of this frame input with keyboard presses and text input
-    /// cleared because a higher scope or focused text field consumed them.
+    /// Return a copy of this frame input with keyboard presses, text, and IME
+    /// input cleared because a higher scope or focused text field consumed them.
     pub fn occlude_keyboard(&self) -> Self {
         let mut masked = self.clone();
         masked.keys.clear();
         masked.text.clear();
+        masked.ime.clear();
         masked
     }
 
@@ -161,6 +170,7 @@ impl FrameInput {
     pub fn without_text_keys(&self) -> Self {
         let mut masked = self.clone();
         masked.text.clear();
+        masked.ime.clear();
         masked.keys.retain(|k| {
             k.modifiers.command
                 || k.modifiers.alt
@@ -196,12 +206,14 @@ impl FrameInput {
         ctx.input(|i| {
             let mut keys = Vec::new();
             let mut text = String::new();
+            let mut ime = Vec::new();
             for ev in &i.events {
                 match ev {
                     egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
                         keys.push(KeyPress { key: *key, modifiers: *modifiers, repeat: *repeat });
                     }
                     egui::Event::Text(t) => text.push_str(t),
+                    egui::Event::Ime(ev) => ime.push(ev.clone()),
                     _ => {}
                 }
             }
@@ -237,6 +249,7 @@ impl FrameInput {
                 modifiers: i.modifiers,
                 keys,
                 text,
+                ime,
                 keyboard_focus_visible,
             }
         })

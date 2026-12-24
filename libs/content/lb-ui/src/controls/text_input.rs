@@ -31,7 +31,9 @@
 //! text_input::paint(&state, &props, &lay, cs, p);
 //! ```
 
-use egui::{CursorIcon, FontId, Key, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
+use std::borrow::Cow;
+
+use egui::{CursorIcon, FontId, ImeEvent, Key, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use workspace_rs::style::phosphor;
 
 use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize};
@@ -142,6 +144,8 @@ pub struct State {
     pub cursor: usize,
     /// Optional selection anchor as a `char` index.
     pub selection_anchor: Option<usize>,
+    /// Active uncommitted IME preedit string spliced at `cursor` during composition.
+    pub preedit: Option<String>,
     pub focused: bool,
     pub interact: Interact,
     pub clear_btn: button::State,
@@ -154,6 +158,7 @@ impl State {
             text: String::new(),
             cursor: 0,
             selection_anchor: None,
+            preedit: None,
             focused: false,
             interact: Interact::new(),
             clear_btn: button::State::new(),
@@ -165,6 +170,25 @@ impl State {
         let text = text.into();
         let cursor = text.chars().count();
         Self { text, cursor, ..Self::new() }
+    }
+
+    /// True while an OS IME composition preedit is active.
+    #[inline]
+    pub fn is_composing(&self) -> bool {
+        self.preedit.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// Visible text including any active uncommitted IME preedit spliced at `cursor`.
+    pub fn display_text(&self) -> Cow<'_, str> {
+        let Some(pre) = self.preedit.as_deref().filter(|s| !s.is_empty()) else {
+            return Cow::Borrowed(&self.text);
+        };
+        let byte_pos = char_to_byte(&self.text, self.cursor.min(self.char_len()));
+        let mut combined = String::with_capacity(self.text.len() + pre.len());
+        combined.push_str(&self.text[..byte_pos]);
+        combined.push_str(pre);
+        combined.push_str(&self.text[byte_pos..]);
+        Cow::Owned(combined)
     }
 
     #[inline]
@@ -198,9 +222,11 @@ impl State {
         self.text = text.into();
         self.cursor = self.char_len();
         self.selection_anchor = None;
+        self.preedit = None;
     }
 
     pub fn select_all(&mut self) {
+        self.preedit = None;
         let len = self.char_len();
         if len > 0 {
             self.selection_anchor = Some(0);
@@ -215,6 +241,7 @@ impl State {
         self.text.clear();
         self.cursor = 0;
         self.selection_anchor = None;
+        self.preedit = None;
     }
 
     pub fn focus(&mut self, now: f64) {
@@ -225,6 +252,7 @@ impl State {
     pub fn blur(&mut self) {
         self.focused = false;
         self.selection_anchor = None;
+        self.preedit = None;
     }
 
     fn clamp_cursor(&mut self) {
@@ -301,6 +329,8 @@ pub struct Layout {
     pub caret_x: f32,
     pub caret_y_range: (f32, f32),
     pub selection_rect: Option<Rect>,
+    /// Underline segment `(x0, x1, y)` under active IME preedit text, if composing.
+    pub preedit_underline: Option<(f32, f32, f32)>,
     /// Monotonic character-boundary X positions in text-local space (`len = char_len + 1`).
     pub char_x: Vec<f32>,
     pub clear_btn: Option<button::Layout>,
@@ -335,6 +365,11 @@ impl Layout {
         if let Some(sr) = &mut self.selection_rect {
             *sr = sr.translate(delta);
         }
+        if let Some((x0, x1, y)) = &mut self.preedit_underline {
+            *x0 += delta.x;
+            *x1 += delta.x;
+            *y += delta.y;
+        }
         if let Some(cb) = self.clear_btn.take() {
             let next_origin = cb.rect.min + delta;
             self.clear_btn = Some(cb.at(next_origin));
@@ -368,6 +403,32 @@ impl Layout {
         }
         best_idx
     }
+
+    /// Screen-space caret rect for positioning the platform IME candidate window.
+    pub fn ime_cursor_rect(&self) -> Rect {
+        Rect::from_min_max(
+            pos2(self.caret_x, self.caret_y_range.0),
+            pos2(self.caret_x + 1.0, self.caret_y_range.1),
+        )
+    }
+}
+
+/// Build an [`egui::output::IMEOutput`] for `ctx.output_mut(|o| o.ime = ...)`
+/// when this text input is focused and enabled.
+pub fn ime_output(
+    state: &State,
+    props: &Props<'_>,
+    layout: &Layout,
+) -> Option<egui::output::IMEOutput> {
+    if !state.focused || props.disabled {
+        return None;
+    }
+    Some(egui::output::IMEOutput {
+        purpose: Default::default(),
+        rect: layout.field_rect,
+        cursor_rect: layout.ime_cursor_rect(),
+        should_interrupt_composition: false,
+    })
 }
 
 fn clear_button_props() -> button::Props<'static> {
@@ -457,6 +518,7 @@ pub fn handle_input(
         if inside {
             pressed_down = true;
             state.focused = true;
+            state.preedit = None;
             state.caret_reset_time = input.time;
             if let (Some(lay), Some(pos)) = (layout, input.pointer.pos) {
                 let idx = lay.hit_char_index(pos.x);
@@ -469,9 +531,71 @@ pub fn handle_input(
         }
     }
 
-    // 3. Keyboard editing & navigation while focused.
+    // 3. IME composition & keyboard editing while focused.
     if state.focused {
-        for press in &input.keys {
+        for ime in &input.ime {
+            match ime {
+                #[allow(deprecated)]
+                ImeEvent::Enabled => {
+                    consumed_keyboard = true;
+                }
+                ImeEvent::Preedit { text: s, .. } => {
+                    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if clean.is_empty() {
+                        state.preedit = None;
+                    } else {
+                        state.delete_selection();
+                        state.preedit = Some(clean);
+                    }
+                    state.caret_reset_time = input.time;
+                    consumed_keyboard = true;
+                    effects.request_repaint();
+                }
+                ImeEvent::Commit(s) => {
+                    state.preedit = None;
+                    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        state.delete_selection();
+                        let byte_pos = char_to_byte(&state.text, state.cursor);
+                        state.text.insert_str(byte_pos, &clean);
+                        state.cursor += clean.chars().count();
+                        state.selection_anchor = None;
+                        changed = true;
+                    }
+                    state.caret_reset_time = input.time;
+                    consumed_keyboard = true;
+                    effects.request_repaint();
+                }
+                ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
+                    state.preedit = None;
+                    let total = state.text.chars().count();
+                    let start = state.cursor.saturating_sub(*before_chars);
+                    let end = state.cursor.saturating_add(*after_chars).min(total);
+                    if start < end {
+                        let start_b = char_to_byte(&state.text, start);
+                        let end_b = char_to_byte(&state.text, end);
+                        state.text.replace_range(start_b..end_b, "");
+                        state.cursor = start;
+                        state.selection_anchor = None;
+                        changed = true;
+                    }
+                    state.caret_reset_time = input.time;
+                    consumed_keyboard = true;
+                    effects.request_repaint();
+                }
+                #[allow(deprecated)]
+                ImeEvent::Disabled => {
+                    if state.preedit.take().is_some() {
+                        effects.request_repaint();
+                    }
+                }
+            }
+        }
+
+        // While an IME preedit is active, the platform IME owns editing/submit
+        // keys until composition commits or cancels.
+        if !state.is_composing() {
+            for press in &input.keys {
             let word_mod = press.modifiers.alt || press.modifiers.ctrl;
             let cmd_mod = press.modifiers.command;
             let shift = press.modifiers.shift;
@@ -587,22 +711,25 @@ pub fn handle_input(
                 }
                 _ => {}
             }
-        }
-
-        // Plain text insertion (strip control chars so single-line invariant holds).
-        if !input.text.is_empty() {
-            let clean: String = input.text.chars().filter(|c| !c.is_control()).collect();
-            if !clean.is_empty() {
-                state.delete_selection();
-                let byte_pos = char_to_byte(&state.text, state.cursor);
-                state.text.insert_str(byte_pos, &clean);
-                state.cursor += clean.chars().count();
-                state.selection_anchor = None;
-                state.caret_reset_time = input.time;
-                changed = true;
-                consumed_keyboard = true;
-                effects.request_repaint();
             }
+
+            // Plain text insertion (strip control chars so single-line invariant holds).
+            if !input.text.is_empty() {
+                let clean: String = input.text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    state.delete_selection();
+                    let byte_pos = char_to_byte(&state.text, state.cursor);
+                    state.text.insert_str(byte_pos, &clean);
+                    state.cursor += clean.chars().count();
+                    state.selection_anchor = None;
+                    state.caret_reset_time = input.time;
+                    changed = true;
+                    consumed_keyboard = true;
+                    effects.request_repaint();
+                }
+            }
+        } else if !input.keys.is_empty() {
+            consumed_keyboard = true;
         }
     }
 
@@ -671,6 +798,9 @@ fn build_layout(
 
     let mut content_right = field_rect.right() - Space::S12.pts();
 
+    let display = state.display_text();
+    let has_visible = !display.is_empty();
+
     let show_clear = props.clearable && !state.text.is_empty() && !props.disabled;
     let clear_btn = if show_clear {
         let btn_rect = Rect::from_center_size(
@@ -683,7 +813,7 @@ fn build_layout(
         None
     };
 
-    let trailing_hint = if !show_clear && state.text.is_empty() {
+    let trailing_hint = if !show_clear && !has_visible {
         props.trailing_hint.map(|hint| {
             let sc = ShapedShortcut::shape(m, hint);
             let badge_w = (sc.width + HINT_PAD_X * 2.0).ceil().max(HINT_HEIGHT);
@@ -705,12 +835,16 @@ fn build_layout(
         pos2(content_left + clip_w, field_rect.bottom() - 2.0),
     );
 
-    // Shape text or placeholder.
+    // Shape visible text (committed text + active IME preedit) or placeholder.
     let char_len = state.char_len();
     let cursor = state.cursor.min(char_len);
+    let preedit_len = state
+        .preedit
+        .as_deref()
+        .map_or(0, |s| s.chars().count());
 
-    let (text, placeholder, text_top, caret_local_x, selection_local, char_x) =
-        if state.text.is_empty() {
+    let (text, placeholder, text_top, caret_local_x, selection_local, preedit_local, char_x) =
+        if !has_visible {
             let ph = (!props.placeholder.is_empty()).then(|| {
                 shape_role(m, TextRole::Body, Some(Weight::Regular), props.placeholder, clip_w, 1)
             });
@@ -718,19 +852,28 @@ fn build_layout(
                 cy - TextRole::Body.line_height() * 0.5,
                 |s| s.metrics.box_top_for_optical_center(cy),
             );
-            (None, ph, top, 0.0, None, vec![0.0])
+            (None, ph, top, 0.0, None, None, vec![0.0])
         } else {
-            let sh = shape_role(m, TextRole::Body, Some(Weight::Regular), &state.text, f32::INFINITY, 1);
+            let sh = shape_role(m, TextRole::Body, Some(Weight::Regular), &display, f32::INFINITY, 1);
             let top = sh.metrics.box_top_for_optical_center(cy);
             let total_w = sh.width();
-            let char_x = build_char_x_table(m, &state.text, total_w);
-            let caret_x = measure_prefix_width(m, &state.text, cursor, total_w);
-            let sel_local = state.selection_range().map(|(lo, hi)| {
-                let x0 = measure_prefix_width(m, &state.text, lo, total_w);
-                let x1 = measure_prefix_width(m, &state.text, hi, total_w);
-                (x0, x1)
+            let char_x = build_char_x_table(m, &display, total_w);
+            let caret_char = cursor + preedit_len;
+            let caret_x = measure_prefix_width(m, &display, caret_char, total_w);
+            let sel_local = if preedit_len > 0 {
+                None
+            } else {
+                state.selection_range().map(|(lo, hi)| {
+                    let x0 = measure_prefix_width(m, &display, lo, total_w);
+                    let x1 = measure_prefix_width(m, &display, hi, total_w);
+                    (x0, x1)
+                })
+            };
+            let pre_local = (preedit_len > 0).then(|| {
+                let x0 = measure_prefix_width(m, &display, cursor, total_w);
+                (x0, caret_x)
             });
-            (Some(sh), None, top, caret_x, sel_local, char_x)
+            (Some(sh), None, top, caret_x, sel_local, pre_local, char_x)
         };
 
     // Keep caret inside the visible text clip viewport.
@@ -751,6 +894,10 @@ fn build_layout(
             pos2(text_origin.x + x0, caret_y_range.0 - 1.0),
             pos2(text_origin.x + x1, caret_y_range.1 + 1.0),
         )
+    });
+
+    let preedit_underline = preedit_local.map(|(x0, x1)| {
+        (text_origin.x + x0, text_origin.x + x1, caret_y_range.1 + 0.5)
     });
 
     // Optional error caption below the input box.
@@ -783,6 +930,7 @@ fn build_layout(
         caret_x,
         caret_y_range,
         selection_rect,
+        preedit_underline,
         char_x,
         clear_btn,
         trailing_hint,
@@ -871,6 +1019,9 @@ pub fn paint(
                 cs.neutral.text_primary
             };
             sh.paint_at(p, layout.text_origin, ink);
+            if let Some((x0, x1, y)) = layout.preedit_underline {
+                p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, ink));
+            }
         } else if let Some(ph) = &layout.placeholder {
             let ink = if props.disabled && !hc { cs.neutral.mid } else { cs.neutral.text_muted };
             ph.paint_at(p, layout.text_origin, ink);
@@ -1188,5 +1339,60 @@ mod tests {
         assert!(!o_dis.focused);
         assert!(!o_dis.changed);
         assert!(!o_dis.consumed_keyboard);
+    }
+
+    #[test]
+    fn ime_preedit_commit_cancel_and_cursor_rect() {
+        let ctx = test_ctx();
+        let m = MeasureCtx::new(&ctx, 0.0);
+        let props = Props::new("Search…");
+        let mut st = State::with_text("ab");
+        st.focus(0.0);
+        // Move cursor between 'a' and 'b'
+        st.move_cursor(1, false);
+
+        // Start IME preedit: hides placeholder, suppresses Enter submit, computes underline.
+        let pre = FrameInput::idle(0.1, 0.016, Vec2::ZERO)
+            .with_ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })
+            .with_key(Key::Enter, Modifiers::NONE);
+        let o1 = handle_input(&mut st, &props, None, &pre);
+        assert!(o1.consumed_keyboard);
+        assert!(!o1.submitted, "Enter must not submit while IME preedit is active");
+        assert!(!o1.changed, "preedit is uncommitted");
+        assert!(st.is_composing());
+        assert_eq!(st.display_text(), "anib");
+
+        let lay = layout(&st, &props, pos2(10.0, 20.0), 220.0, &m);
+        assert!(lay.placeholder.is_none());
+        let (x0, x1, _) = lay
+            .preedit_underline
+            .expect("preedit must emit an underline segment");
+        assert!(x1 > x0, "preedit underline must span positive width");
+        assert!(
+            ime_output(&st, &props, &lay).is_some_and(|ime| ime.rect == lay.field_rect),
+            "focused enabled input must report IMEOutput"
+        );
+
+        // Commit multi-byte CJK text: clears preedit, inserts at cursor, advances scalar cursor.
+        let commit = FrameInput::idle(0.2, 0.016, Vec2::ZERO)
+            .with_ime(ImeEvent::Commit("你好".into()));
+        let o2 = handle_input(&mut st, &props, Some(&lay), &commit);
+        assert!(o2.changed);
+        assert!(o2.consumed_keyboard);
+        assert!(!st.is_composing());
+        assert_eq!(st.text, "a你好b");
+        assert_eq!(st.cursor, 3);
+
+        // Empty preedit cancels an in-flight composition without touching committed text.
+        let pre2 = FrameInput::idle(0.3, 0.016, Vec2::ZERO)
+            .with_ime(ImeEvent::Preedit { text: "temp".into(), active_range_chars: None });
+        handle_input(&mut st, &props, None, &pre2);
+        assert!(st.is_composing());
+        let cancel = FrameInput::idle(0.4, 0.016, Vec2::ZERO)
+            .with_ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None });
+        let o3 = handle_input(&mut st, &props, None, &cancel);
+        assert!(!o3.changed);
+        assert!(!st.is_composing());
+        assert_eq!(st.text, "a你好b");
     }
 }
