@@ -1,7 +1,7 @@
 //! Step 3 (Create-only experiment) — Choose a look (Layout 4c).
 //!
 //! Centered column on `t.neutral_bg()`:
-//! - Live Markdown preview rendered via `MdLabel` inside `plate_content_shadow`
+//! - Live Markdown preview rendered via `MdEdit::measured_prose` inside `plate_content_shadow`
 //!   using true `t.neutral_bg()` (never a raised surface) and `overlay_shadow(t)`.
 //! - Two focusable rows (`Accent` swatches and `Font` pills): `Tab`/`⇧Tab` and
 //!   `↑`/`↓` switch rows; `←`/`→` cycle the active row.
@@ -15,7 +15,7 @@ use egui::{
 };
 use workspace_rs::font::slot::Slot;
 use workspace_rs::style::swatches::swatches_with_hover;
-use workspace_rs::tab::markdown_editor::MdLabel;
+use workspace_rs::tab::markdown_editor::MdEdit;
 use workspace_rs::theme::palette_v2::Palette;
 use workspace_rs::widgets::GlyphonLabel;
 
@@ -112,11 +112,8 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     let specimen_w = (w - card_pad * 2.0).max(1.0);
     let dark_mode = ui.style().visuals.dark_mode;
     let raw_specimen_h = {
-        let label = app
-            .onboard_look_label
-            .get_or_insert_with(|| MdLabel::new(ui.ctx().clone()));
-        label.renderer.dark_mode = dark_mode;
-        label.height(SPECIMEN_MD, specimen_w)
+        let edit = specimen_edit(app, ui.ctx());
+        edit.measure_height(specimen_w)
     };
     let max_font_specimen_h = measure_max_specimen_height(ui, specimen_w, dark_mode, &slots);
     let specimen_slot_h = raw_specimen_h.max(max_font_specimen_h);
@@ -313,7 +310,7 @@ fn measure_max_specimen_height(ui: &Ui, width: f32, dark_mode: bool, slots: &[Sl
         }
     }
 
-    let mut measurer = MdLabel::new(ui.ctx().clone());
+    let mut measurer = MdEdit::measured_prose(ui.ctx().clone());
     measurer.renderer.dark_mode = dark_mode;
     let mut max_h = 0.0_f32;
     let mut all_loaded = true;
@@ -330,23 +327,25 @@ fn measure_max_specimen_height(ui: &Ui, width: f32, dark_mode: bool, slots: &[Sl
     max_h
 }
 
+fn specimen_edit<'a>(app: &'a mut ShellApp, ctx: &egui::Context) -> &'a mut MdEdit {
+    app.onboard_look_label.get_or_insert_with(|| {
+        let mut edit = MdEdit::measured_prose(ctx.clone());
+        edit.takes_focus = false;
+        edit.set_text(SPECIMEN_MD);
+        edit
+    })
+}
+
 fn paint_specimen(app: &mut ShellApp, ui: &mut Ui) {
     let width = ui_width(ui).max(1.0);
-    let label = app
-        .onboard_look_label
-        .get_or_insert_with(|| MdLabel::new(ui.ctx().clone()));
+    let edit = specimen_edit(app, ui.ctx());
+    let height = edit.measure_height(width);
     let top_left = ui.next_widget_position();
-    let (areas, rect) = label.paint_at(ui, "onboard_look_specimen", SPECIMEN_MD, top_left, width);
+    let rect = Rect::from_min_size(top_left, vec2(width, height));
+    let id = ui.scope_id().with("onboard_look_specimen");
+    let _ = edit.handle_input(ui.ctx(), id);
+    ui.push_id(id, |ui| edit.show(ui, rect, id));
     ui.advance_cursor_after_rect(rect);
-
-    let visible = rect.intersect(ui.clip_rect());
-    if !areas.is_empty() && visible.is_positive() {
-        ui.painter()
-            .add(egui_wgpu_renderer::egui_wgpu::Callback::new_paint_callback(
-                visible,
-                workspace_rs::GlyphonRendererCallback::new(areas),
-            ));
-    }
 }
 
 fn paint_row_label(ui: &mut Ui, t: &Theme, text: &str, h: f32, focused: bool) {

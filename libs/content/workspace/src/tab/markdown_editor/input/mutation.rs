@@ -1566,6 +1566,11 @@ impl<'ast> MdEdit {
                         selection.0 = selection.1;
                     }
                     (selection, affinity)
+                } else if matches!(advance, Advance::Next(Bound::Word)) {
+                    let edge =
+                        if backwards { current_selection.start() } else { current_selection.end() };
+                    let (caret, affinity) = self.advance(edge, advance, backwards);
+                    (caret.to_range(), affinity)
                 } else if backwards {
                     (current_selection.start().to_range(), Affinity::Downstream)
                 } else {

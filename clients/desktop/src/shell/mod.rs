@@ -235,7 +235,7 @@ pub struct ShellApp {
     /// Full-window onboarding state while signed out (Welcome / Create / Import / Look).
     pub onboard: Option<onboard::OnboardState>,
     /// Cached Markdown preview renderer for the `Choose a look` experiment step.
-    pub(crate) onboard_look_label: Option<workspace_rs::tab::markdown_editor::MdLabel>,
+    pub(crate) onboard_look_label: Option<workspace_rs::tab::markdown_editor::MdEdit>,
     /// Background worker for onboard create / import / initial sync.
     pub(crate) onboard_worker_rx: Option<mpsc::Receiver<apply_onboard::OnboardWorkerMsg>>,
     /// The file a link from outside the app names, until it opens.

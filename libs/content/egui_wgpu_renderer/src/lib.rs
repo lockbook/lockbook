@@ -31,6 +31,11 @@ pub struct RendererState<'w> {
     pub modifiers: egui::Modifiers,
     pub screen: ScreenDescriptor,
     pub bottom_inset: Option<u32>,
+    /// GPU `max_texture_dimension_2d`, forwarded into `raw_input.max_texture_side`
+    /// every frame so egui and texture caches use the real device limit rather
+    /// than egui's 2048px default. Stored separately from `backend` because
+    /// Android moves `backend` onto a render thread via [`Self::take_backend`].
+    max_texture_side: usize,
 
     /// android has a render thread that needs to take ownership of the backend,
     /// so the backend is an option that can be taken and set back
@@ -79,6 +84,7 @@ impl<'w> RendererState<'w> {
     fn init(instance: Instance, surface: Surface<'w>) -> Self {
         let (adapter, device, queue) =
             pollster::block_on(Self::request_device(&instance, &surface));
+        let max_texture_side = device.limits().max_texture_dimension_2d as usize;
         let format = Self::text_format(&adapter, &surface);
         let screen = ScreenDescriptor { size_in_pixels: [1300, 800], pixels_per_point: 1.0 };
 
@@ -108,8 +114,12 @@ impl<'w> RendererState<'w> {
                 msaa_dimension: None,
             }),
             bottom_inset: None,
+            max_texture_side,
             context: Default::default(),
-            raw_input: Default::default(),
+            raw_input: egui::RawInput {
+                max_texture_side: Some(max_texture_side),
+                ..Default::default()
+            },
             modifiers: Default::default(),
             start_time: Instant::now(),
             frame_start: None,
@@ -145,6 +155,11 @@ impl<'w> RendererState<'w> {
     /// panic report and exit the process.
     pub fn set_frame_budget(&mut self, frame_budget: Option<Duration>) {
         self.frame_budget = frame_budget;
+    }
+
+    /// Real GPU `max_texture_dimension_2d` reported by the wgpu device.
+    pub fn max_texture_side(&self) -> usize {
+        self.max_texture_side
     }
 
     /// Call to update the screen ppp based on an up-to-date native ppp. This is
@@ -281,6 +296,7 @@ impl<'w> RendererState<'w> {
     fn set_egui_screen(&mut self) {
         use egui::{Pos2, Rect};
 
+        self.raw_input.max_texture_side = Some(self.max_texture_side);
         self.raw_input.screen_rect = Some(Rect {
             min: Pos2::ZERO,
             max: Pos2::new(

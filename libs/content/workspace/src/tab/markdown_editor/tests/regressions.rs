@@ -3363,3 +3363,181 @@ fn disabled_background_editor_does_not_steal_focus_or_trap_tab() {
         "Tab must advance focus out of a disabled background editor instead of being trapped"
     );
 }
+
+/// Option+Left / Option+Right from an active non-empty selection jumps to the
+/// previous/next word boundary from the selection edge (macOS NSTextView
+/// behavior), while plain Left/Right still collapses to the selection edge.
+#[test]
+fn option_arrow_from_active_selection_jumps_word_boundary() {
+    let mut ws = TestEditor::new("one two three four");
+    ws.enter_frame();
+
+    let select = |start: usize, end: usize| Event::Select {
+        region: Region::BetweenLocations {
+            start: Location::Grapheme(Grapheme(start)),
+            end: Location::Grapheme(Grapheme(end)),
+        },
+    };
+    let word_arrow = |backwards: bool| Event::Select {
+        region: Region::ToAdvance {
+            advance: Advance::Next(Bound::Word),
+            backwards,
+            extend_selection: false,
+        },
+    };
+    let char_arrow = |backwards: bool| Event::Select {
+        region: Region::ToAdvance {
+            advance: Advance::By(Increment::Char),
+            backwards,
+            extend_selection: false,
+        },
+    };
+
+    // Forward selection of "two" (4..7): Option+Left jumps to start of "one" (0),
+    // Option+Right jumps to end of "three" (13).
+    ws.push(select(4, 7));
+    ws.enter_frame();
+    ws.push(word_arrow(true));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(0), Grapheme(0)));
+
+    ws.push(select(4, 7));
+    ws.enter_frame();
+    ws.push(word_arrow(false));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(13), Grapheme(13)));
+
+    // Reversed selection (7..4) behaves identically from selection.start() / selection.end().
+    ws.push(select(7, 4));
+    ws.enter_frame();
+    ws.push(word_arrow(true));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(0), Grapheme(0)));
+
+    ws.push(select(7, 4));
+    ws.enter_frame();
+    ws.push(word_arrow(false));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(13), Grapheme(13)));
+
+    // Mid-word selection "o thr" (6..11): Option+Left jumps to start of "two" (4),
+    // Option+Right jumps to end of "three" (13).
+    ws.push(select(6, 11));
+    ws.enter_frame();
+    ws.push(word_arrow(true));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(4), Grapheme(4)));
+
+    ws.push(select(6, 11));
+    ws.enter_frame();
+    ws.push(word_arrow(false));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(13), Grapheme(13)));
+
+    // Plain Left/Right still collapses to the selection edges without jumping.
+    ws.push(select(4, 7));
+    ws.enter_frame();
+    ws.push(char_arrow(true));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(4), Grapheme(4)));
+
+    ws.push(select(4, 7));
+    ws.enter_frame();
+    ws.push(char_arrow(false));
+    ws.enter_frame();
+    assert_eq!(ws.editor.edit.renderer.buffer.current.selection, (Grapheme(7), Grapheme(7)));
+}
+
+/// A bounded `ScrollableField` settles `overflow_scroll` before painting so the
+/// caret lands inside the field rect on the very first frame (zero 1-frame lag).
+#[test]
+fn bounded_composer_scrolls_cursor_into_view_same_frame() {
+    use crate::tab::markdown_editor::MdEdit;
+    use crate::theme::palette_v2::{Mode, Theme, ThemeExt as _};
+
+    let ctx = crate::tab::markdown_editor::test_egui_ctx();
+    let mut edit = MdEdit::scrollable_field(ctx.clone(), 20.0);
+    let draft: String = (0..30).map(|i| format!("- line {i}\n")).collect();
+    edit.set_text(&draft);
+
+    let rect = egui::Rect::from_min_size(egui::pos2(100., 100.), egui::vec2(600., 140.));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800., 600.));
+    let frame = |edit: &mut MdEdit| {
+        ctx.run_pass(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            ctx.set_lb_theme(Theme::default(Mode::Dark));
+            crate::register_font_system(ctx);
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    edit.show(ui, rect, egui::Id::unique("composer_same_frame"));
+                })
+            });
+        })
+        .textures_delta
+        .clear();
+    };
+
+    let end = {
+        frame(&mut edit);
+        edit.renderer.buffer.current.segs.last_cursor_position()
+    };
+
+    // Move caret to end: a single frame must settle `overflow_scroll` and paint
+    // the caret inside `rect` with no extra settling frame.
+    edit.renderer.buffer.current.selection = (end, end);
+    frame(&mut edit);
+    assert!(edit.overflow_scroll > 0.0, "overflowing composer did not scroll on frame 1");
+    let slack = edit.renderer.layout.row_spacing / 2.0 + 0.5;
+    let [top, bot] = edit.cursor_line(end).unwrap();
+    assert!(
+        top.y >= rect.top() - slack && bot.y <= rect.bottom() + slack,
+        "caret line ({}..{}) outside composer {rect:?} on frame 1 at scroll {}",
+        top.y,
+        bot.y,
+        edit.overflow_scroll
+    );
+
+    // Move caret back to start: a single frame must scroll all the way back to 0.
+    edit.renderer.buffer.current.selection = (0.into(), 0.into());
+    frame(&mut edit);
+    assert_eq!(edit.overflow_scroll, 0.0, "cursor at start should scroll back to 0 on frame 1");
+}
+
+/// `MdEdit::measure` memoizes its result on `LayoutCache` across steady frames
+/// (even when `show` sets a narrower layout width in between) and invalidates
+/// when width, text, or `row_height` changes.
+#[test]
+fn measure_memoizes_across_steady_frames_and_invalidates() {
+    use crate::tab::markdown_editor::MdEdit;
+    use crate::theme::palette_v2::{Mode, Theme, ThemeExt as _};
+
+    let ctx = crate::tab::markdown_editor::test_egui_ctx();
+    ctx.set_lb_theme(Theme::default(Mode::Dark));
+    let mut edit = MdEdit::measured_prose(ctx);
+    edit.set_text("hello world");
+
+    let s1 = edit.measure(500.0);
+    assert!(s1.x > 0.0 && s1.x < 500.0 && s1.y > 0.0);
+    assert!(edit.renderer.layout_cache.measured_size.get().is_some());
+
+    // Simulate `show()` laying out at the narrower measured width; a steady-frame
+    // `measure(500.0)` must hit the cache without bumping `width_seq`.
+    edit.renderer.set_width(s1.x);
+    let seq_after_show = edit.renderer.width_seq;
+    let s2 = edit.measure(500.0);
+    assert_eq!(s2, s1);
+    assert_eq!(edit.renderer.width_seq, seq_after_show, "measure() cache hit must not bump width_seq");
+
+    // Narrower max_width invalidates and wraps taller.
+    let s3 = edit.measure(40.0);
+    assert!(s3.y > s1.y, "narrower max_width should wrap taller: {s3:?} vs {s1:?}");
+
+    // Text change invalidates.
+    edit.set_text("hello world\n\nsecond paragraph");
+    let s4 = edit.measure(500.0);
+    assert!(s4.y > s1.y, "longer text should measure taller: {s4:?} vs {s1:?}");
+
+    // `row_height` change invalidates.
+    edit.renderer.layout.row_height *= 2.0;
+    let s5 = edit.measure(500.0);
+    assert!(s5.y > s4.y, "larger row_height should measure taller: {s5:?} vs {s4:?}");
+}

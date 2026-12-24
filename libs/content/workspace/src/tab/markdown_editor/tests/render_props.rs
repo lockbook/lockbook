@@ -1,5 +1,5 @@
-//! Property tests for `MdRender`, the markdown renderer shared by `MdLabel`
-//! and `MdEdit`. The audit table below lists every property with its corpus
+//! Property tests for `MdRender`, the markdown renderer powering `MdEdit`.
+//! The audit table below lists every property with its corpus
 //! and seed count; each `_check` body documents the invariant it guards.
 //!
 //! Docs come from `super::doc_gen::gen_doc` (structured GFM) or `fuzz_text`
@@ -158,7 +158,7 @@ fn cached_font_system() -> Arc<Mutex<glyphon::FontSystem>> {
 }
 
 /// Builds a minimally-configured `MdRender` suitable for test calls. Mirrors
-/// the setup `MdLabel` expects from its caller (theme + font system).
+/// the setup `MdEdit::measured_prose` expects from its caller (theme + font system).
 pub(super) fn test_renderer(md: &str) -> MdRender {
     let mut r = MdRender::test(md);
     // every web link the generator writes has a preview, so its chips and

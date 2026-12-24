@@ -116,7 +116,7 @@ impl ApplicationHandler<UserEvent> for App {
             &window,
             Some(window.scale_factor() as f32),
             window.theme(),
-            None,
+            Some(lb.renderer.max_texture_side()),
         );
 
         for url in self.links.drain(..) {

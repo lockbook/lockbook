@@ -319,53 +319,6 @@ impl<'ast> MdRender {
         self.calc_diagram_bounds(root);
         self.calc_math_bounds(root);
     }
-    /// Hover → pointing-hand cursor (and link tip when not loaded); click → open
-    /// (or load a withheld image) for read-only [`MdLabel`] contexts that don't
-    /// run [`MdEdit::handle_image_interactions`].
-    pub fn handle_readonly_image_interactions(
-        &mut self, root: &'ast AstNode<'ast>, ui: &egui::Ui,
-    ) {
-        let parent_base = ui.scope_id();
-        for node in root.descendants() {
-            if self.is_tab_embed(node) {
-                continue;
-            }
-            let Some(url) = image_url(node) else { continue };
-            let node_range = self.node_range(node);
-            let salt = Self::image_interaction_id_salt(node_range);
-            let id = parent_base.with(salt);
-            let Some(response) = self.interaction_responses.get(&id).cloned() else {
-                continue;
-            };
-            let (dest, wikilink) = match wiki_embed_title(&url) {
-                Some(title) => (title, true),
-                None => (url.as_str(), false),
-            };
-            let withheld = self.embeds.withheld(&url);
-            let open = Event::OpenLink { url: dest.to_string(), wikilink };
-            let tap = if withheld { Event::LoadImage { url: url.clone() } } else { open.clone() };
-            self.touch_consume_interaction(id, TouchTarget::Tap(tap));
-
-            if response.hovered() {
-                crate::style::link_cursor(ui.ctx());
-            }
-            if !self.embeds.is_loaded(&url) {
-                let state = || match wikilink {
-                    true => self.link_state_for_wikilink(dest),
-                    false => self.link_state_for_url(dest),
-                };
-                self.show_link_tip(ui.ctx(), &response, state, None);
-            }
-            if withheld && response.clicked() {
-                self.embeds.load_anyway(&url);
-                return;
-            }
-            if response.clicked() {
-                self.render_events.push(open);
-                return;
-            }
-        }
-    }
 }
 
 impl<'ast> MdEdit {

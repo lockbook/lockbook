@@ -5,7 +5,7 @@
 //! block is one row, rendered atomically via `show_block`. Container
 //! chrome (block-quote bars, alert bars, list markers, code-block
 //! borders, …) is painted by the container's own `show_*` function,
-//! the same path `MdLabel` and tests use.
+//! the same path [`MdEdit`](super::MdEdit) and tests use.
 //!
 //! Plus a virtual `Leading` row at the start with `approx = precise =
 //! leading_precise` (real top padding) and a virtual `Trailing` row at

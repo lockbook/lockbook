@@ -39,7 +39,6 @@ pub mod fold;
 pub mod fragment;
 pub mod front_matter;
 pub mod input;
-pub mod md_label;
 pub mod row_scroll;
 mod scroll_content;
 pub mod show;
@@ -53,7 +52,6 @@ pub(crate) mod widget;
 pub(crate) mod tests;
 
 pub use input::Event;
-pub use md_label::MdLabel;
 pub use widget::toolbar::MarkdownToolbarAction;
 
 use crate::TextBufferArea;
@@ -218,7 +216,7 @@ pub struct MdRender {
     /// [`crate::font::chosen_seq`] the layout cache was measured at
     font_seq: u64,
     /// Per-renderer text font override `(family, size_adjust)`, used by
-    /// [`MdLabel::height_in_family`] to measure candidate faces without
+    /// [`MdEdit::height_in_family`] to measure candidate faces without
     /// touching global font state.
     pub(crate) text_family_override: Option<(&'static str, f32)>,
     /// A code block whose code was copied, by its range, and until when its
@@ -877,7 +875,7 @@ impl MdRender {
     }
 
     /// Minimal renderer with no resolvers, empty file cache, and `md`
-    /// extension. Used by [`MdLabel`] and tests. Touch-mode and layout are
+    /// extension. Used by [`MdEdit::empty`] and tests. Touch-mode and layout are
     /// derived from `ctx`.
     pub fn empty(ctx: Context) -> Self {
         let touch_mode = matches!(ctx.os(), OperatingSystem::Android | OperatingSystem::IOS);

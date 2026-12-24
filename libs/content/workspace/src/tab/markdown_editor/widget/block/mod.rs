@@ -805,19 +805,50 @@ type TableColumns = (std::rc::Rc<[f32]>, HeightDeps);
 type LinePrefixValue = (Graphemes, bool);
 
 /// height inputs: `[width_seq, embeds_seq, link_seq, reveal_seq, diagrams_seq,
-/// tab_embeds_seq, math_seq]`. Text-
+/// tab_embeds_seq, math_seq, row_height_bits]`. Text-
 /// change invalidation is handled wholesale by [`LayoutCache::ensure_text_consistent`]
 /// before any read, so text_seq isn't part of the per-entry stamp.
-pub type HeightDeps = [u64; 7];
+pub type HeightDeps = [u64; 8];
 
 /// A table cell's stamp, a width as bits, and whether it keys how wide the
 /// cell's content is within that width rather than how tall.
 pub type TableCellKey = (u64, u32, bool);
 
+/// Dependency stamp for memoizing [`MdEdit::measure`](crate::tab::markdown_editor::MdEdit::measure).
+///
+/// Tracks `max_width` and `viewport_height` directly (rather than `width_seq`)
+/// so a subsequent `show()` at the narrower measured width does not invalidate
+/// the cached `measure(max_width)` result on steady frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MeasureKey {
+    text_seq: u64,
+    font_seq: u64,
+    dark_mode: bool,
+    width_bits: u32,
+    viewport_height_bits: u32,
+    row_height_bits: u32,
+    ppi_bits: u32,
+    /// `height_deps()` excluding `width_seq`: embeds, previews, reveal,
+    /// diagrams, tab_embeds, math.
+    deps: [u64; 6],
+    front_matter_collapsed: bool,
+    single_line: bool,
+    view: crate::tab::markdown_editor::View,
+    kind: crate::tab::markdown_editor::Syntax,
+    mask: bool,
+    disable_images: bool,
+    contact_linked_sites: bool,
+    print: bool,
+    image_cap_bits: Option<u32>,
+    placeholder: Option<&'static str>,
+    text_family_override: Option<(&'static str, u32)>,
+}
+
 #[derive(Default)]
 pub struct LayoutCache {
     pub height: RefCell<HashMap<u64, (f32, HeightDeps)>>,
     pub height_approx: RefCell<HashMap<u64, (f32, HeightDeps)>>,
+    pub measured_size: std::cell::Cell<Option<(MeasureKey, egui::Vec2)>>,
     pub line_prefix_len: RefCell<HashMap<LinePrefixKey, LinePrefixValue>>,
     pub node_range: RefCell<HashMap<u64, (Grapheme, Grapheme)>>,
     /// Each table's column widths, with the inputs heights have.
@@ -853,6 +884,7 @@ impl LayoutCache {
     pub fn clear(&self) {
         self.height.borrow_mut().clear();
         self.height_approx.borrow_mut().clear();
+        self.measured_size.set(None);
         self.line_prefix_len.borrow_mut().clear();
         self.node_range.borrow_mut().clear();
         self.table_columns.borrow_mut().clear();
@@ -1027,7 +1059,33 @@ impl<'ast> MdRender {
             self.diagrams.seq(),
             self.tab_embeds.seq(),
             self.math.seq(),
+            self.layout.row_height.to_bits() as u64,
         ]
+    }
+
+    pub(crate) fn measure_key(&self, max_width: f32) -> MeasureKey {
+        let [_, embeds, previews, reveal, diagrams, tab_embeds, math, _] = self.height_deps();
+        MeasureKey {
+            text_seq: self.text_seq,
+            font_seq: self.font_seq,
+            dark_mode: self.dark_mode,
+            width_bits: max_width.to_bits(),
+            viewport_height_bits: self.viewport_height.to_bits(),
+            row_height_bits: self.layout.row_height.to_bits(),
+            ppi_bits: self.ctx.pixels_per_point().to_bits(),
+            deps: [embeds, previews, reveal, diagrams, tab_embeds, math],
+            front_matter_collapsed: self.front_matter_collapsed,
+            single_line: self.single_line,
+            view: self.view,
+            kind: self.kind,
+            mask: self.mask,
+            disable_images: self.disable_images,
+            contact_linked_sites: self.contact_linked_sites,
+            print: self.print,
+            image_cap_bits: self.image_cap.map(f32::to_bits),
+            placeholder: self.placeholder,
+            text_family_override: self.text_family_override.map(|(f, a)| (f, a.to_bits())),
+        }
     }
 
     pub fn get_cached_node_height(&self, node: &'ast AstNode<'ast>) -> Option<f32> {

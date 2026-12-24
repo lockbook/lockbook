@@ -563,10 +563,11 @@ impl MdEdit {
         let root = self.renderer.reparse(&arena);
 
         // A multi-line field shorter than its content (the chat composer at
-        // max height) scrolls vertically: wheel here, cursor-follow at the
-        // bottom of this fn. `height` is memoized — computing it early is free.
-        // `MeasuredProse` blocks never scroll internally; they size to their
-        // measured height and clip to the host viewport.
+        // max height) scrolls vertically: wheel here, cursor-follow below
+        // before painting so the scroll settles in the same frame. `height` is
+        // memoized — computing it early is free. `MeasuredProse` blocks never
+        // scroll internally; they size to their measured height and clip to
+        // the host viewport.
         let height = self.renderer.height(root);
         let overflow = height - rect.height();
         let overflow = if self.renderer.single_line
@@ -583,26 +584,70 @@ impl MdEdit {
         }
         self.overflow_scroll = self.overflow_scroll.clamp(0.0, overflow);
 
-        let origin = rect.min - egui::vec2(self.single_line_scroll, self.overflow_scroll);
-        // Composer entry point (chat).
+        // Composer entry point (chat). Runs before fragments are cleared so
+        // pointer hits resolve against last frame's laid-out geometry.
         let pre = self.pre_render(ui, rect, id, root);
 
-        self.renderer.fragments.clear();
-        self.renderer.block_boxes.clear();
-        self.renderer.table_cell_boxes.clear();
-        self.renderer.unbreakable.clear();
-        self.renderer.print_heading_top = None;
-        self.renderer.table_header_slots.clear();
-        self.renderer.in_progress_block_drag = self.in_progress_block_drag;
-        self.renderer.bounds.wrap_lines.clear();
-        self.renderer.text_areas.clear();
-        self.renderer.deco_lines.clear();
-        self.renderer.misspelled.clear();
-        self.renderer.error_marks.clear();
-        self.renderer.clear_row_scroll_frame();
-        self.renderer.touch_targets.clear();
-        self.renderer.embed_bands.clear();
         let render_rect = Rect::from_min_size(rect.min, egui::Vec2::new(rect.width(), height));
+
+        // Settle vertical overflow scroll BEFORE painting whenever the buffer,
+        // selection, or rect changed (or a drag-selection is in flight) — a
+        // wheel scroll leaves `follow` unchanged so it can scroll the cursor
+        // out of view without snapping back.
+        let follow =
+            (self.renderer.buffer.current.seq, self.renderer.buffer.current.selection, rect);
+        if !self.renderer.single_line
+            && (follow != self.overflow_follow || self.in_progress_selection.is_some())
+        {
+            self.overflow_follow = follow;
+            if overflow > 0.0 {
+                let probe_origin =
+                    rect.min - egui::vec2(self.single_line_scroll, self.overflow_scroll);
+                let prev_float = std::mem::replace(&mut self.renderer.painting_drag_float, true);
+                let saved_render_events = self.renderer.render_events.len();
+                let saved_drag_action = self.renderer.block_drag_action.take();
+                let saved_heading_copy = self.renderer.heading_copy.take();
+                self.clear_frame_render_state();
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .id_salt("_overflow_probe")
+                        .invisible()
+                        .max_rect(render_rect),
+                    |ui| {
+                        // Off-screen finite clip: `show_block_children` skips
+                        // non-cursor blocks via cached heights and
+                        // `show_wrap_layout` populates only fragments (no
+                        // glyphs or backgrounds), giving exact cursor y.
+                        ui.set_clip_rect(Rect::from_min_size(
+                            Pos2::new(-1.0e6, -1.0e6),
+                            egui::Vec2::ZERO,
+                        ));
+                        self.renderer.show_block(ui, root, probe_origin);
+                    },
+                );
+                self.renderer.fragments.sort_by_key(|f| f.source_range);
+                let sel_end = self
+                    .in_progress_selection
+                    .unwrap_or(self.renderer.buffer.current.selection)
+                    .1;
+                if let Some([top, bot]) = self.cursor_line(sel_end) {
+                    let mut scroll = self.overflow_scroll;
+                    if bot.y > rect.bottom() {
+                        scroll += bot.y - rect.bottom();
+                    } else if top.y < rect.top() {
+                        scroll -= rect.top() - top.y;
+                    }
+                    self.overflow_scroll = scroll.clamp(0.0, overflow);
+                }
+                self.renderer.painting_drag_float = prev_float;
+                self.renderer.render_events.truncate(saved_render_events);
+                self.renderer.block_drag_action = saved_drag_action;
+                self.renderer.heading_copy = saved_heading_copy;
+            }
+        }
+
+        let origin = rect.min - egui::vec2(self.single_line_scroll, self.overflow_scroll);
+        self.clear_frame_render_state();
         ui.scope_builder(UiBuilder::new().max_rect(render_rect), |ui| {
             // Clip the (possibly overflowing) layout to the field.
             if self.renderer.single_line || overflow > 0.0 {
@@ -651,34 +696,25 @@ impl MdEdit {
                 ui.ctx().request_repaint();
             }
         }
+    }
 
-        // The same correction vertically for a bounded multi-line field, but
-        // only when the buffer / rect changed or a drag-selection is in
-        // flight — a wheel scroll can move the cursor out of view.
-        let follow =
-            (self.renderer.buffer.current.seq, self.renderer.buffer.current.selection, rect);
-        if !self.renderer.single_line
-            && (follow != self.overflow_follow || self.in_progress_selection.is_some())
-        {
-            self.overflow_follow = follow;
-            let sel_end = self
-                .in_progress_selection
-                .unwrap_or(self.renderer.buffer.current.selection)
-                .1;
-            let mut scroll = self.overflow_scroll;
-            if let Some([top, bot]) = self.cursor_line(sel_end) {
-                if bot.y > rect.bottom() {
-                    scroll += bot.y - rect.bottom();
-                } else if top.y < rect.top() {
-                    scroll -= rect.top() - top.y;
-                }
-            }
-            let scroll = scroll.clamp(0.0, overflow);
-            if scroll != self.overflow_scroll {
-                self.overflow_scroll = scroll;
-                ui.ctx().request_repaint();
-            }
-        }
+    fn clear_frame_render_state(&mut self) {
+        self.renderer.fragments.clear();
+        self.renderer.block_boxes.clear();
+        self.renderer.table_cell_boxes.clear();
+        self.renderer.unbreakable.clear();
+        self.renderer.print_heading_top = None;
+        self.renderer.table_header_slots.clear();
+        self.renderer.in_progress_block_drag = self.in_progress_block_drag;
+        self.renderer.bounds.wrap_lines.clear();
+        self.renderer.text_areas.clear();
+        self.renderer.deco_lines.clear();
+        self.renderer.misspelled.clear();
+        self.renderer.error_marks.clear();
+        self.renderer.over_text.clear();
+        self.renderer.clear_row_scroll_frame();
+        self.renderer.touch_targets.clear();
+        self.renderer.embed_bands.clear();
     }
 
     /// Overlay scrollbar on the right edge of an overflowing bounded field.
@@ -1561,17 +1597,27 @@ impl MdEdit {
     ///
     /// Syncs fonts and theme dark mode so Phase 2 measurement always agrees
     /// with Phase 3 rendering, and computes the exact wrapped width in a single
-    /// layout pass (no bisection).
+    /// layout pass (no bisection). Memoized on `MdRender::layout_cache` so
+    /// steady-frame calls return in O(1) without walking paragraphs or
+    /// thrashing `width_seq` when `show()` renders at the narrower measured width.
     pub fn measure(&mut self, max_width: f32) -> egui::Vec2 {
         if !max_width.is_finite() || max_width <= 0.0 {
             return egui::Vec2::ZERO;
         }
         self.renderer.dark_mode = self.renderer.ctx.global_style().visuals.dark_mode;
         self.renderer.follow_fonts();
+        let key = self.renderer.measure_key(max_width);
+        if let Some((cached_key, size)) = self.renderer.layout_cache.measured_size.get() {
+            if cached_key == key {
+                return size;
+            }
+        }
         self.renderer.set_width(max_width);
         let arena = Arena::new();
         let root = self.renderer.reparse(&arena);
-        self.renderer.measure_size(root)
+        let size = self.renderer.measure_size(root);
+        self.renderer.layout_cache.measured_size.set(Some((key, size)));
+        size
     }
 
     /// Measure the rendered height at the given `width` without drawing.
@@ -1587,6 +1633,26 @@ impl MdEdit {
         let arena = Arena::new();
         let root = self.renderer.reparse(&arena);
         self.renderer.height(root)
+    }
+
+    /// Parse `md` at `width` using `family` (if already loaded into the font
+    /// system) and return its rendered height without mutating global font
+    /// state. Returns `None` while `family` is still loading.
+    pub fn height_in_family(&mut self, md: &str, width: f32, family: &'static str) -> Option<f32> {
+        let adjust = crate::font::load_family(&self.renderer.ctx, family)?;
+        let prev = self.renderer.text_family_override.replace((family, adjust));
+        self.renderer.layout_cache.clear();
+        self.renderer.layout_cache.table_cells.borrow_mut().clear();
+        self.set_text(md);
+        self.renderer.follow_fonts();
+        self.renderer.set_width(width);
+        let arena = Arena::new();
+        let root = self.renderer.reparse(&arena);
+        let h = self.renderer.height(root);
+        self.renderer.text_family_override = prev;
+        self.renderer.layout_cache.clear();
+        self.renderer.layout_cache.table_cells.borrow_mut().clear();
+        Some(h)
     }
 
     /// Render active completion popups. Caller invokes this after the main
