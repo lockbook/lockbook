@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 
 use egui::{CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-use workspace_rs::style::phosphor;
+use lb_ui::phosphor;
 
 use lb_ui::compositions::{composer, tool_activity, tool_permissions};
 use lb_ui::containers::{
@@ -6223,7 +6223,7 @@ fn paint_specimen_overlay(
 #[cfg(test)]
 mod tests {
     use egui::{LayerId, Order, Rect, pos2, vec2};
-    use workspace_rs::theme::palette_v2::Mode;
+    use lb_ui::palette_v2::Mode;
 
     use super::*;
     use lb_ui::tokens::{Contrast, ThemeSeed};
@@ -6231,10 +6231,10 @@ mod tests {
     fn test_ctx() -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
-        workspace_rs::register_fonts(&mut fonts);
+        lb_ui::register_fonts(&mut fonts);
         lb_ui::tokens::register_icon_fonts(&mut fonts);
         ctx.set_fonts(fonts);
-        let _fs = workspace_rs::register_font_system(&ctx);
+        let _fs = lb_ui::register_font_system(&ctx);
         ctx.begin_pass(egui::RawInput::default());
         ctx.end_pass().textures_delta.clear();
         ctx

@@ -5,8 +5,8 @@ use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::TextBufferArea;
-use crate::style::TypeRole;
-use crate::widgets::glyphon_cache::{
+use crate::type_role::TypeRole;
+use crate::glyphon_cache::{
     GlyphonCache, GlyphonCacheKey, GlyphonCacheSpan, GlyphonFontFamily,
 };
 
@@ -689,7 +689,7 @@ struct OwnedSpan {
 /// rather than the surrounding text font — VS-16 presentation sequences and
 /// the supplementary-plane emoji blocks. Without this, emoji fall back to the
 /// UI font and render as monochrome outlines.
-pub(crate) fn is_emoji_grapheme(g: &str) -> bool {
+pub fn is_emoji_grapheme(g: &str) -> bool {
     g.chars().any(|c| {
         matches!(
             c as u32,

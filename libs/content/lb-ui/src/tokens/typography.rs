@@ -30,7 +30,7 @@
 //! ```
 
 use egui::{Color32, Pos2, Rect, pos2};
-use workspace_rs::widgets::{GlyphonLabel, ShapedLabel, TextOverflow};
+use crate::{GlyphonLabel, ShapedLabel, TextOverflow};
 
 use crate::core::{MeasureCtx, PaintCtx, Size};
 use crate::tokens::color::ColorSystem;
@@ -144,17 +144,17 @@ pub struct FontMetrics {
 impl FontMetrics {
     pub fn mono() -> Self {
         Self {
-            family: workspace_rs::font::note_family(true),
-            x_height_em: workspace_rs::font::x_height(true).unwrap_or(0.52),
-            ascender_em: workspace_rs::font::ascender_height(true).unwrap_or(0.72),
+            family: crate::font::note_family(true),
+            x_height_em: crate::font::x_height(true).unwrap_or(0.52),
+            ascender_em: crate::font::ascender_height(true).unwrap_or(0.72),
         }
     }
 
     pub fn interface() -> Self {
         Self {
-            family: workspace_rs::font::system::platform_sans().unwrap_or("Noto Sans"),
-            x_height_em: workspace_rs::font::x_height(false).unwrap_or(0.52),
-            ascender_em: workspace_rs::font::ascender_height(false).unwrap_or(0.72),
+            family: crate::font::system::platform_sans().unwrap_or("Noto Sans"),
+            x_height_em: crate::font::x_height(false).unwrap_or(0.52),
+            ascender_em: crate::font::ascender_height(false).unwrap_or(0.72),
         }
     }
 }
@@ -305,8 +305,8 @@ pub fn shape_custom(
         .max_lines(max_lines);
 
     if mono {
-        let family = workspace_rs::font::note_family(true);
-        let adjust = workspace_rs::font::size_adjust(true);
+        let family = crate::font::note_family(true);
+        let adjust = crate::font::size_adjust(true);
         label = label.mono().family(family).font_size(size * adjust).line_height(line_height);
     }
 

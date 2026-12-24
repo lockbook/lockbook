@@ -1,7 +1,7 @@
 pub mod document_preview;
 pub(crate) mod egress;
 pub mod file_cache;
-pub mod font;
+pub use lb_ui::font;
 pub mod front_matter;
 pub mod history_swipe;
 pub mod import;
@@ -43,11 +43,7 @@ pub use output::Response;
 pub use tab::Event;
 pub use workspace::SendShortcut;
 
-pub fn register_fonts(fonts: &mut epaint::text::FontDefinitions) {
-    tab::markdown_editor::register_fonts(fonts)
-}
-
-pub use widgets::glyphon_render::{
+pub use lb_ui::{
     GlyphonRenderCallbackResources, GlyphonRendererCallback, Printing, TextBufferArea, paint_text,
-    printing, register_font_system, register_render_callback_resources,
+    printing, register_font_system, register_fonts, register_render_callback_resources,
 };

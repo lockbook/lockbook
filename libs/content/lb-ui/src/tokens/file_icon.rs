@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 use egui::load::SizedTexture;
 use egui::{Color32, ColorImage, Context, Id, Pos2, Rect, TextureHandle, TextureOptions, vec2};
-use workspace_rs::theme::palette_v2::Mode;
+use crate::palette_v2::Mode;
 
 use crate::core::PaintCtx;
 use crate::tokens::color::{ColorSystem, Hue};

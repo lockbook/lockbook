@@ -44,7 +44,7 @@
 /// Animated pill toggle switch (`36×20pt` track, `16pt` thumb).
 pub mod switch {
     use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-    use workspace_rs::theme::palette_v2::Mode;
+    use crate::palette_v2::Mode;
 
     use crate::core::{
         AnimChannel, FrameEffects, FrameInput, MeasureCtx, MotionToken, PaintCtx, Size as BoxSize,
@@ -750,7 +750,7 @@ pub mod segmented {
 /// (inspired by Lockbook's model-effort / speed slider with `Ultrafast` ⚡ toggle).
 pub mod slider {
     use egui::{CursorIcon, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-    use workspace_rs::theme::palette_v2::Mode;
+    use crate::palette_v2::Mode;
 
     use crate::core::{
         AnimChannel, FocusAxis, FocusDir, FrameEffects, FrameInput, MeasureCtx, MotionToken,
@@ -1302,7 +1302,7 @@ pub mod slider {
 /// Interactive semantic pill / tag (`chip::{Props, State, Layout, Output}`).
 pub mod chip {
     use egui::{Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     use crate::core::{
         FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize, is_activate_key,
@@ -1917,8 +1917,8 @@ pub mod keycap {
 #[cfg(test)]
 mod tests {
     use egui::{Key, LayerId, Modifiers, Order, Vec2, pos2};
-    use workspace_rs::style::phosphor;
-    use workspace_rs::theme::palette_v2::Mode;
+    use crate::phosphor;
+    use crate::palette_v2::Mode;
 
     use super::*;
     use crate::core::{FrameInput, MeasureCtx, PaintCtx};
@@ -1928,10 +1928,10 @@ mod tests {
     fn test_ctx() -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
-        workspace_rs::register_fonts(&mut fonts);
+        crate::register_fonts(&mut fonts);
         crate::tokens::register_icon_fonts(&mut fonts);
         ctx.set_fonts(fonts);
-        let _fs = workspace_rs::register_font_system(&ctx);
+        let _fs = crate::register_font_system(&ctx);
         ctx.begin_pass(egui::RawInput::default());
         ctx.end_pass().textures_delta.clear();
         ctx

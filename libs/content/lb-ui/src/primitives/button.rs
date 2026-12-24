@@ -50,7 +50,7 @@
 //! ```
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
-use workspace_rs::style::phosphor;
+use crate::phosphor;
 
 use crate::core::{ActionSpec, FrameEffects, FrameInput, KeyChord, MeasureCtx, PaintCtx, Size as BoxSize};
 use crate::primitives::interact::Interact;

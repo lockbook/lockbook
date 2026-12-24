@@ -7,19 +7,67 @@ edition = "2021"
 name = "lb_ui"
 path = "src/lib.rs"
 
+[features]
+default = ["host"]
+host = ["dep:egui-winit", "dep:winit", "dep:env_logger"]
+
 [[bin]]
 name = "component-library"
 path = "src/bin/component_library/main.rs"
+required-features = ["host"]
 
 [dependencies]
-egui = "0.37.0"
-egui-winit = { version = "0.37.0", default-features = false, features = ["links", "wayland", "x11"] }
+egui = { version = "0.37.0", features = ["serde"] }
+egui-winit = { version = "0.37.0", default-features = false, features = ["links", "wayland", "x11"], optional = true }
 egui_wgpu_renderer = { path = "../egui_wgpu_renderer" }
-env_logger = "0.10"
+env_logger = { version = "0.10", optional = true }
+epaint = { version = "0.37", features = ["color-hex"] }
+glyphon = "0.12.0"
 image = { version = "0.25.9", default-features = false, features = ["png"] }
+lb-fonts = { git = "https://github.com/lockbook/lb-fonts" }
 resvg = "0.47.0"
 serde = { version = "1.0.171", features = ["derive"] }
 serde_json = "1.0.82"
+sys-locale = "0.3"
+ttf-parser = "0.20"
+unicode-script = "0.5"
+unicode-segmentation = "1.10.0"
 wgpu = "30.0.1"
-winit = "0.30"
-workspace = { path = "../workspace" }
+winit = { version = "0.30", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+memmap2 = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSFont",
+    "NSFontDescriptor",
+    "objc2-core-foundation",
+] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFData",
+    "CFDictionary",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-text = { version = "0.3", default-features = false, features = [
+    "std",
+    "CTFont",
+    "CTFontCollection",
+    "CTFontDescriptor",
+    "CTFontTraits",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Graphics_DirectWrite",
+    "Win32_Globalization",
+    "Win32_System_Com",
+] }

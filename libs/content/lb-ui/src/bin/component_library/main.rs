@@ -13,7 +13,7 @@ mod tech_tree;
 use std::path::Path;
 
 use egui::{pos2, vec2};
-use workspace_rs::theme::palette_v2::Mode;
+use lb_ui::palette_v2::Mode;
 
 use lb_ui::core::FrameInput;
 use lb_ui::host::headless::HeadlessHost;

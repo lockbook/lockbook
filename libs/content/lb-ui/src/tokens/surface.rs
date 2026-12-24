@@ -54,7 +54,7 @@
 //! ```
 
 use egui::{Color32, Rect, Shadow, Stroke, StrokeKind};
-use workspace_rs::theme::palette_v2::Mode;
+use crate::palette_v2::Mode;
 
 use crate::core::PaintCtx;
 use crate::tokens::color::{ColorSystem, Contrast};

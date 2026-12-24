@@ -68,7 +68,7 @@ const BUNDLED_PHOSPHOR_DUOTONE: &[u8] = include_bytes!("../../assets/fonts/Phosp
 const PHOSPHOR_REGULAR: &str = "phosphor";
 const PHOSPHOR_DUOTONE: &str = "phosphor-duotone";
 
-/// Register `lb-ui`'s bundled Phosphor Duotone font alongside `workspace_rs`'s
+/// Register `lb-ui`'s bundled Phosphor Duotone font alongside `lb-ui`'s
 /// Phosphor Regular font. Call once at startup before the UI loop.
 pub fn register_icon_fonts(fonts: &mut FontDefinitions) {
     fonts.font_data.insert(
@@ -156,7 +156,7 @@ pub fn paint_icon_centered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     #[test]
     fn duotone_foreground_advances_pua_codepoint_by_one() {

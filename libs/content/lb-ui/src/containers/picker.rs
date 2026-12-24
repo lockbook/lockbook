@@ -261,7 +261,7 @@ fn group_filtered_by_section<'a, T>(
 /// or in-place [`crate::containers::overlay::popover::PageSlide`] when `compact_touch` is enabled.
 pub mod select {
     use egui::{CursorIcon, Key, Pos2, Rect, pos2, vec2};
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     use crate::containers::overlay::{option_list, popover};
     use crate::controls::value::slider;
@@ -2084,8 +2084,8 @@ pub mod inline {
 #[cfg(test)]
 mod tests {
     use egui::{Key, LayerId, Modifiers, Order, Rect, pos2, vec2};
-    use workspace_rs::style::phosphor;
-    use workspace_rs::theme::palette_v2::Mode;
+    use crate::phosphor;
+    use crate::palette_v2::Mode;
 
     use super::*;
     use crate::containers::overlay::{option_list, popover};
@@ -2097,10 +2097,10 @@ mod tests {
     fn test_ctx() -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
-        workspace_rs::register_fonts(&mut fonts);
+        crate::register_fonts(&mut fonts);
         crate::tokens::register_icon_fonts(&mut fonts);
         ctx.set_fonts(fonts);
-        let _fs = workspace_rs::register_font_system(&ctx);
+        let _fs = crate::register_font_system(&ctx);
         ctx.begin_pass(egui::RawInput::default());
         ctx.end_pass().textures_delta.clear();
         ctx

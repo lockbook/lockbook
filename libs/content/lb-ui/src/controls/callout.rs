@@ -38,7 +38,7 @@ pub use self::callout::{
 #[allow(clippy::module_inception)]
 pub mod callout {
     use egui::{Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize};
     use crate::primitives::{button, status::Tone};
@@ -565,7 +565,7 @@ pub mod callout {
 /// and optional remaining-time bar.
 pub mod toast {
     use egui::{Pos2, Rect, pos2, vec2};
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     use crate::core::{
         FrameEffects, FrameInput, MeasureCtx, PaintCtx, Presence, PresenceStyle, Size as BoxSize,
@@ -938,7 +938,7 @@ pub mod toast {
 /// optional section headers, and click-to-copy row feedback.
 pub mod property_sheet {
     use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize};
     use crate::primitives::{button::FEEDBACK_SECS, interact::Interact, status::Tone};
@@ -1288,8 +1288,8 @@ pub mod property_sheet {
 #[cfg(test)]
 mod tests {
     use egui::{LayerId, Order, Vec2, pos2};
-    use workspace_rs::style::phosphor;
-    use workspace_rs::theme::palette_v2::Mode;
+    use crate::phosphor;
+    use crate::palette_v2::Mode;
 
     use super::*;
     use crate::core::{FrameInput, MeasureCtx, PaintCtx};
@@ -1299,10 +1299,10 @@ mod tests {
     fn test_ctx() -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
-        workspace_rs::register_fonts(&mut fonts);
+        crate::register_fonts(&mut fonts);
         crate::tokens::register_icon_fonts(&mut fonts);
         ctx.set_fonts(fonts);
-        let _fs = workspace_rs::register_font_system(&ctx);
+        let _fs = crate::register_font_system(&ctx);
         ctx.begin_pass(egui::RawInput::default());
         ctx.end_pass().textures_delta.clear();
         ctx

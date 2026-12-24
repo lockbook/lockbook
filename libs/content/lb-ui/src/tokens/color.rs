@@ -59,7 +59,7 @@
 //! ```
 
 use egui::Color32;
-use workspace_rs::theme::palette_v2::{Mode, Palette, Theme, apca, translucent_over};
+use crate::palette_v2::{Mode, Palette, Theme, apca, translucent_over};
 
 /// Minimum APCA contrast for neutral `text_primary` on `canvas` (Standard / High).
 pub const TARGET_PRIMARY_TEXT_LC: f32 = 90.0;

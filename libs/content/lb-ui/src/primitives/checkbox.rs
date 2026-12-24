@@ -35,7 +35,7 @@
 use egui::emath::GuiRounding as _;
 use egui::emath::easing::{back_out, cubic_in, cubic_out};
 use egui::{Color32, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, lerp, pos2, vec2};
-use workspace_rs::theme::palette_v2::Mode;
+use crate::palette_v2::Mode;
 
 use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize};
 use crate::primitives::interact::Interact;
@@ -727,7 +727,7 @@ fn paint_mark(
 #[cfg(test)]
 mod tests {
     use egui::{Key, Modifiers, Vec2};
-    use workspace_rs::theme::palette_v2::{Mode, apca};
+    use crate::palette_v2::{Mode, apca};
 
     use super::*;
     use crate::core::is_activate_key;
@@ -754,7 +754,7 @@ mod tests {
     #[test]
     fn layout_geometry_places_16pt_box_and_label_cleanly() {
         let ctx = egui::Context::default();
-        let _font_system = workspace_rs::register_font_system(&ctx);
+        let _font_system = crate::register_font_system(&ctx);
         let m = MeasureCtx::new(&ctx, 0.0);
 
         // Standalone (unlabeled) checkbox
@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn paint_registers_valid_until_while_animating_and_goes_idle_when_settled() {
         let ctx = egui::Context::default();
-        let _font_system = workspace_rs::register_font_system(&ctx);
+        let _font_system = crate::register_font_system(&ctx);
         let cs = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), Mode::Dark, Contrast::Standard);
         let m = MeasureCtx::new(&ctx, 1.0);
 

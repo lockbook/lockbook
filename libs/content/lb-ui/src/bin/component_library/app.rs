@@ -4,8 +4,8 @@
 //! Right (when a node is selected): Pokédex-style Component Inspector.
 
 use egui::{Color32, Key, Rect, pos2};
-use workspace_rs::style::phosphor;
-use workspace_rs::theme::palette_v2::Mode;
+use lb_ui::phosphor;
+use lb_ui::palette_v2::Mode;
 
 use lb_ui::core::{
     ActionCatalog, ActionId, FrameEffects, FrameInput, KeyChord, MeasureCtx, PaintCtx, ScopeId,

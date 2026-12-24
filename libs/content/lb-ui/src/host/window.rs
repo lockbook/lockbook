@@ -10,7 +10,7 @@ use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
-use workspace_rs::widgets::glyphon_cache::GlyphonCache;
+use crate::glyphon_cache::GlyphonCache;
 
 use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, earliest_time};
 use crate::host::{FrameTelemetry, ThreePhaseApp};
@@ -87,16 +87,16 @@ impl<A: ThreePhaseApp + 'static> ApplicationHandler<UserEvent> for WindowHost<A>
         };
 
         let mut fonts = FontDefinitions::default();
-        workspace_rs::register_fonts(&mut fonts);
+        crate::register_fonts(&mut fonts);
         register_icon_fonts(&mut fonts);
         renderer.context.set_fonts(fonts);
 
-        let font_system = workspace_rs::register_font_system(&renderer.context);
+        let font_system = crate::register_font_system(&renderer.context);
         let sample_count = renderer.backend().sample_count;
         let format =
             RendererState::text_format(&renderer.backend().adapter, &renderer.backend().surface);
         let backend = renderer.backend_mut();
-        workspace_rs::register_render_callback_resources(
+        crate::register_render_callback_resources(
             &backend.device,
             &backend.queue,
             format,
@@ -231,7 +231,7 @@ impl<A: ThreePhaseApp> HostState<A> {
         let kb_focus_visible = &mut self.kb_focus_visible;
 
         let prepared = self.renderer.run_frame(|ctx| {
-            workspace_rs::font::poll(ctx);
+            crate::font::poll(ctx);
             let viewport = ctx.content_rect();
             let now = ctx.input(|i| i.time);
 

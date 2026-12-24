@@ -42,7 +42,7 @@
 //! ```
 
 use egui::{Color32, Shadow};
-use workspace_rs::theme::palette_v2::Mode;
+use crate::palette_v2::Mode;
 
 use crate::core::PaintCtx;
 use crate::tokens::{ColorSystem, Contrast, SurfaceGround, contact_shadow};
@@ -675,7 +675,7 @@ pub mod popover {
 /// (`option_list::{Props, State, Layout, Output, Item, OptionRow, Density}`).
 pub mod option_list {
     use egui::{Color32, CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-    use workspace_rs::style::phosphor;
+    use crate::phosphor;
 
     use crate::containers::scroll;
     use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size};
@@ -2555,8 +2555,8 @@ pub mod tooltip {
 #[cfg(test)]
 mod tests {
     use egui::{Key, Modifiers, Rect, pos2, vec2};
-    use workspace_rs::style::phosphor;
-    use workspace_rs::theme::palette_v2::Mode;
+    use crate::phosphor;
+    use crate::palette_v2::Mode;
 
     use super::*;
     use crate::core::{FrameInput, MeasureCtx, PaintCtx, Size};
@@ -2564,7 +2564,7 @@ mod tests {
 
     fn test_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        let _ = workspace_rs::register_font_system(&ctx);
+        let _ = crate::register_font_system(&ctx);
         ctx
     }
 

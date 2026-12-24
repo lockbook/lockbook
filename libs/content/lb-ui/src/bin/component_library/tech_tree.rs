@@ -11,7 +11,7 @@ use egui::{
     Color32, CursorIcon, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
     epaint::CubicBezierShape, pos2, vec2,
 };
-use workspace_rs::style::phosphor;
+use lb_ui::phosphor;
 
 use lb_ui::core::{AnimChannel, FrameEffects, FrameInput, MeasureCtx, MotionToken, PaintCtx};
 use lb_ui::primitives::{

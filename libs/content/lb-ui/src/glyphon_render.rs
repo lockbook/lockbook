@@ -10,14 +10,13 @@ use glyphon::{
     TextBounds, TextRenderer, Viewport, fontdb,
 };
 
-use super::glyphon_cache::GlyphonCache;
+use crate::glyphon_cache::GlyphonCache;
 
 pub fn register_font_system(ctx: &egui::Context) -> Arc<Mutex<FontSystem>> {
     register(ctx, new_font_system)
 }
 
 /// Registers a [`fixed_font_system`].
-#[cfg(test)]
 pub fn register_fixed_font_system(ctx: &egui::Context) {
     register(ctx, fixed_font_system);
 }
@@ -25,7 +24,6 @@ pub fn register_fixed_font_system(ctx: &egui::Context) {
 /// A font system of [`crate::font::load_fixed`]'s fonts and the listed
 /// fallbacks, read once per process, so text a test lays out is the same
 /// whichever fallbacks other tests read.
-#[cfg(test)]
 pub fn fixed_font_system() -> FontSystem {
     static FIXED: std::sync::OnceLock<fontdb::Database> = std::sync::OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
@@ -200,7 +198,7 @@ impl TextBufferArea {
 /// other shapes.
 pub struct PrintText(pub Vec<TextBufferArea>);
 
-/// Marks a context while a [`crate::tab::Presentation::Print`] tab draws in
+/// Marks a context while a print tab draws in it.
 /// it: its text paints as [`PrintText`].
 #[derive(Clone, Copy)]
 pub struct Printing;

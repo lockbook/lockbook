@@ -49,7 +49,7 @@ pub fn poll(ctx: &egui::Context) {
     }
     if chose || added {
         CHOSEN_SEQ.fetch_add(1, Ordering::Release);
-        crate::widgets::glyphon_render::reload_font_system(ctx);
+        crate::glyphon_render::reload_font_system(ctx);
     }
 }
 
@@ -332,7 +332,7 @@ fn letter_height(faces: &[FaceInfo], letter: char) -> Option<f32> {
     face_letter_height((*system::face_data(face)?).as_ref(), face.index, letter)
 }
 
-pub(crate) fn face_letter_height(data: &[u8], index: u32, letter: char) -> Option<f32> {
+pub fn face_letter_height(data: &[u8], index: u32, letter: char) -> Option<f32> {
     let face = ttf_parser::Face::parse(data, index).ok()?;
     let drawn = face
         .glyph_index(letter)
@@ -526,7 +526,7 @@ pub fn load_fixed(db: &mut Database) {
 /// lists for any script, where it lists them rather than asking the system
 /// per script, so a font system with them searches every face only for
 /// characters none of them draws.
-#[cfg(all(test, not(any(target_vendor = "apple", windows))))]
+#[cfg(not(any(target_vendor = "apple", windows)))]
 pub fn load_listed_fallbacks(db: &mut Database) {
     use cosmic_text::Fallback as _;
     use unicode_script::UnicodeScript as _;
@@ -817,6 +817,123 @@ fn wait_for_fallbacks() {
     }
 }
 
+/// Registers Lockbook's sans/mono/symbol/Phosphor fonts into egui's `FontDefinitions`.
+pub fn register_fonts(fonts: &mut epaint::text::FontDefinitions) {
+    use epaint::text::{FontData, FontFamily, FontTweak};
+
+    let text = text_fonts();
+    let base_scale = text.scale;
+    let mono_scale = MONO_SCALE * base_scale;
+    let mono_y_offset_factor = MONO_Y_OFFSET;
+
+    let super_y_offset_factor = -1. / 4.;
+    let sub_y_offset_factor = 1. / 4.;
+    let super_scale = 3. / 4.;
+    let sub_scale = 3. / 4.;
+
+    let tweaked = |font: &FontData, scale: f32, y_offset_factor: f32| {
+        let mut font = font.clone();
+        font.tweak.scale = scale;
+        font.tweak.y_offset_factor = y_offset_factor;
+        Arc::new(font)
+    };
+    for (name, font, scale, y_offset_factor) in [
+        ("sans", &text.sans, base_scale, 0.),
+        ("bold", &text.bold, base_scale, 0.),
+        ("italic", &text.italic, base_scale, 0.),
+        ("mono", &text.mono, mono_scale, mono_y_offset_factor),
+        ("sans_super", &text.sans, super_scale * base_scale, super_y_offset_factor),
+        ("bold_super", &text.bold, super_scale * base_scale, super_y_offset_factor),
+        (
+            "mono_super",
+            &text.mono,
+            super_scale * mono_scale,
+            super_y_offset_factor + mono_y_offset_factor,
+        ),
+        ("sans_sub", &text.sans, sub_scale * base_scale, sub_y_offset_factor),
+        ("bold_sub", &text.bold, sub_scale * base_scale, sub_y_offset_factor),
+        (
+            "mono_sub",
+            &text.mono,
+            sub_scale * mono_scale,
+            sub_y_offset_factor + mono_y_offset_factor,
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), tweaked(font, scale, y_offset_factor));
+    }
+
+    fonts.font_data.insert("icons".into(), {
+        FontData {
+            tweak: FontTweak { y_offset: -0.1, scale: mono_scale, ..Default::default() },
+            ..FontData::from_static(lb_fonts::NERD_FONTS_MONO_SYMBOLS)
+        }
+        .into()
+    });
+
+    fonts
+        .font_data
+        .insert("phosphor".into(), FontData::from_static(lb_fonts::PHOSPHOR).into());
+
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("Bold")), vec!["bold".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("Italic")), vec!["italic".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("SansSuper")), vec!["sans_super".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("BoldSuper")), vec!["bold_super".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("MonoSuper")), vec!["mono_super".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("SansSub")), vec!["sans_sub".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("BoldSub")), vec!["bold_sub".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("MonoSub")), vec!["mono_sub".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("Icons")), vec!["icons".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(Arc::from("phosphor")), vec!["phosphor".into()]);
+
+    fonts
+        .families
+        .get_mut(&FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "sans".to_string());
+
+    fonts
+        .families
+        .get_mut(&FontFamily::Monospace)
+        .unwrap()
+        .insert(0, "mono".to_string());
+
+    fonts
+        .families
+        .get_mut(&FontFamily::Monospace)
+        .unwrap()
+        .push("icons".to_owned());
+
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .get_mut(&family)
+            .unwrap()
+            .push("phosphor".to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
@@ -886,7 +1003,7 @@ mod tests {
     #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "windows")))]
     #[test]
     fn arrows_sit_on_the_text_axis() {
-        let mut fs = crate::widgets::glyphon_render::new_font_system();
+        let mut fs = crate::glyphon_render::new_font_system();
         let mut buf = Buffer::new(&mut fs, Metrics::new(16., 20.));
         let attrs = Attrs::new().family(Family::SansSerif);
         buf.set_text("=→", &attrs, Shaping::Advanced, None);
@@ -936,7 +1053,7 @@ mod tests {
 
     #[test]
     fn everyday_characters_render() {
-        let mut fs = crate::widgets::glyphon_render::new_font_system();
+        let mut fs = crate::glyphon_render::new_font_system();
         let text = if LINUX {
             format!("{MUST_RENDER} {SYSTEM_SCRIPTS}")
         } else {

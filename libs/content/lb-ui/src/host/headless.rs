@@ -13,7 +13,7 @@ use std::time::Instant;
 use egui::{Context, FontDefinitions, Id, LayerId, Order, RawInput, Rect, Vec2, ViewportId, pos2};
 use egui_wgpu_renderer::egui_wgpu::{self, RendererOptions};
 use egui_wgpu_renderer::{OFFSCREEN_FORMAT, OffscreenFrame, render_offscreen};
-use workspace_rs::widgets::glyphon_cache::GlyphonCache;
+use crate::glyphon_cache::GlyphonCache;
 
 use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, earliest_time};
 use crate::host::{FrameTelemetry, ThreePhaseApp};
@@ -62,9 +62,16 @@ impl RenderedFrame {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let png = workspace_rs::preview::encode_png(self.pixels_rgba.clone(), self.size_px)
+        let img = image::RgbaImage::from_raw(
+            self.size_px[0],
+            self.size_px[1],
+            self.pixels_rgba.clone(),
+        )
+        .ok_or_else(|| "invalid RGBA buffer size".to_owned())?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png)
             .map_err(|e| e.to_string())?;
-        std::fs::write(path, png).map_err(|e| e.to_string())
+        std::fs::write(path, png.into_inner()).map_err(|e| e.to_string())
     }
 }
 
@@ -84,17 +91,17 @@ impl HeadlessHost {
 
         let ctx = Context::default();
         let mut fonts = FontDefinitions::default();
-        workspace_rs::register_fonts(&mut fonts);
+        crate::register_fonts(&mut fonts);
         register_icon_fonts(&mut fonts);
         ctx.set_fonts(fonts);
-        let font_system = workspace_rs::register_font_system(&ctx);
+        let font_system = crate::register_font_system(&ctx);
 
         let mut egui_renderer = egui_wgpu::Renderer::new(
             &device,
             OFFSCREEN_FORMAT,
             RendererOptions { msaa_samples, ..Default::default() },
         );
-        workspace_rs::register_render_callback_resources(
+        crate::register_render_callback_resources(
             &device,
             &queue,
             OFFSCREEN_FORMAT,
@@ -147,7 +154,7 @@ impl HeadlessHost {
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), size_pts);
 
         let full_out = self.ctx.run_pass(raw, |ctx| {
-            workspace_rs::font::poll(ctx);
+            crate::font::poll(ctx);
 
             // ── Phase 1: Input ───────────────────────────────────────────
             let t0 = Instant::now();

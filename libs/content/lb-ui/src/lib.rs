@@ -56,9 +56,23 @@ pub mod compositions;
 pub mod containers;
 pub mod controls;
 pub mod core;
+pub mod font;
+pub mod glyphon_cache;
+pub mod glyphon_label;
+pub mod glyphon_render;
+#[cfg(feature = "host")]
 pub mod host;
+pub mod palette_v2;
+pub mod phosphor;
 pub mod primitives;
 pub mod registry;
 pub mod tokens;
+pub mod type_role;
 
+pub use font::register_fonts;
+pub use glyphon_label::{GlyphonLabel, ShapedLabel, TextOverflow};
+pub use glyphon_render::{
+    GlyphonRenderCallbackResources, GlyphonRendererCallback, Printing, TextBufferArea, paint_text,
+    printing, register_font_system, register_render_callback_resources,
+};
 pub use primitives::checkbox;
