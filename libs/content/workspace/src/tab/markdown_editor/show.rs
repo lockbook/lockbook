@@ -565,9 +565,18 @@ impl MdEdit {
         // A multi-line field shorter than its content (the chat composer at
         // max height) scrolls vertically: wheel here, cursor-follow at the
         // bottom of this fn. `height` is memoized — computing it early is free.
+        // `MeasuredProse` blocks never scroll internally; they size to their
+        // measured height and clip to the host viewport.
         let height = self.renderer.height(root);
         let overflow = height - rect.height();
-        let overflow = if self.renderer.single_line || overflow < 0.5 { 0.0 } else { overflow };
+        let overflow = if self.renderer.single_line
+            || self.mode == super::EditMode::MeasuredProse
+            || overflow < 0.5
+        {
+            0.0
+        } else {
+            overflow
+        };
         if overflow > 0.0 && ui.rect_contains_pointer(rect) {
             let delta = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
             self.overflow_scroll -= delta;
@@ -1548,6 +1557,23 @@ impl MdEdit {
         self.renderer.layout.row_height
     }
 
+    /// Phase 2 measurement: intrinsic wrapped `(width, height)` within `max_width`.
+    ///
+    /// Syncs fonts and theme dark mode so Phase 2 measurement always agrees
+    /// with Phase 3 rendering, and computes the exact wrapped width in a single
+    /// layout pass (no bisection).
+    pub fn measure(&mut self, max_width: f32) -> egui::Vec2 {
+        if !max_width.is_finite() || max_width <= 0.0 {
+            return egui::Vec2::ZERO;
+        }
+        self.renderer.dark_mode = self.renderer.ctx.global_style().visuals.dark_mode;
+        self.renderer.follow_fonts();
+        self.renderer.set_width(max_width);
+        let arena = Arena::new();
+        let root = self.renderer.reparse(&arena);
+        self.renderer.measure_size(root)
+    }
+
     /// Measure the rendered height at the given `width` without drawing.
     /// Chat composers call this between `handle_input` and `show` to size
     /// the composer bubble for this frame — otherwise the bubble tracks
@@ -1555,6 +1581,7 @@ impl MdEdit {
     /// memoized by `LayoutCache`, so the subsequent `show` re-uses the
     /// cached work.
     pub fn measure_height(&mut self, width: f32) -> f32 {
+        self.renderer.dark_mode = self.renderer.ctx.global_style().visuals.dark_mode;
         self.renderer.follow_fonts();
         self.renderer.set_width(width);
         let arena = Arena::new();

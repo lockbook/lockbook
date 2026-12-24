@@ -51,6 +51,28 @@ impl<'ast> MdRender {
         }
     }
 
+    pub fn intrinsic_width_document(&self, node: &'ast AstNode<'ast>) -> f32 {
+        let width = self.width(node);
+        let any_children = node.children().next().is_some();
+        if any_children && self.view == View::Rendered {
+            node.children()
+                .map(|child| self.intrinsic_width(child))
+                .fold(0.0f32, f32::max)
+                .min(width)
+        } else if self.buffer.current.text.is_empty() {
+            0.0
+        } else {
+            (0..self.bounds.source_lines.len())
+                .map(|line_idx| {
+                    let layout = self.layout_source_line(line_idx);
+                    self.compute_layout_from(layout, width, self.layout.row_height)
+                        .content_width()
+                })
+                .fold(0.0f32, f32::max)
+                .min(width)
+        }
+    }
+
     pub fn show_document(&mut self, ui: &mut Ui, node: &'ast AstNode<'ast>, mut top_left: Pos2) {
         let width = self.width(node);
 

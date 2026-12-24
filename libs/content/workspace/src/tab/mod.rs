@@ -1083,6 +1083,8 @@ impl TabContent {
             TabContent::Image(img) => img.settled(),
             TabContent::Pdf(pdf) => pdf.settled(),
             #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => thread.settled(),
+            #[cfg(not(target_family = "wasm"))]
             TabContent::MindMap(mm) => mm.settled(),
             TabContent::SpaceInspector(sv) => sv.settled(),
             _ => true,

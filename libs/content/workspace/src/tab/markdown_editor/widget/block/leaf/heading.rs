@@ -40,6 +40,44 @@ impl<'ast> MdRender {
         text_height + if level == 1 { self.layout.block_spacing } else { 0. }
     }
 
+    pub fn intrinsic_width_heading(&self, node: &'ast AstNode<'ast>, setext: bool) -> f32 {
+        let width = self.width(node);
+        let row_height = self.row_height(node);
+        if setext {
+            let reveal = self.reveal_setext_syntax(node);
+            let last_line_idx = self.node_last_line_idx(node);
+            let mut max_w = 0.0f32;
+            for line_idx in self.node_lines(node).iter() {
+                let line = self.bounds.source_lines[line_idx];
+                let node_line = self.node_line(node, line);
+                let w = if line_idx < last_line_idx {
+                    let layout = self.layout_setext_heading_line(node, node_line, reveal);
+                    self.compute_layout_from(layout, width, row_height)
+                        .content_width()
+                } else if reveal {
+                    self.compute_section_layout_new(
+                        node_line,
+                        width,
+                        row_height,
+                        self.text_format_syntax(),
+                    )
+                    .content_width()
+                } else {
+                    0.0
+                };
+                max_w = max_w.max(w);
+            }
+            max_w
+        } else {
+            let line = self.node_first_line(node);
+            let node_line = self.node_line(node, line);
+            let reveal = self.range_revealed(line, true);
+            let layout = self.layout_atx_heading_line(node, node_line, reveal);
+            self.compute_layout_from(layout, width, row_height)
+                .content_width()
+        }
+    }
+
     /// Build `Layout` for a setext heading's content line (non-underline
     /// row of a setext heading). When syntax is revealed, leading
     /// indentation and the source-line prefix come through as syntax-

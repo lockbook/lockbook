@@ -15,7 +15,6 @@ use crate::tab::markdown_editor::widget::block::drag::TouchReorder;
 use crate::tab::markdown_editor::widget::block::leaf::diagram::Picture;
 use crate::tab::markdown_editor::widget::inline::link::hover::CARD_RADIUS;
 use crate::tab::markdown_editor::widget::inline::link::{LinkMenuAction, fill_link_menu};
-use crate::tab::markdown_editor::widget::inline::tab_embed::tab_embed_title;
 use crate::tab::markdown_editor::widget::utils::NodeValueExt as _;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::{EmbedKind, EmbedSpec, Layout};
@@ -35,8 +34,8 @@ pub fn image_url(node: &AstNode<'_>) -> Option<String> {
     }
 }
 
-/// Whether a wiki title names an image (or a drawing) by its extension.
-fn names_image(title: &str) -> bool {
+/// Whether a title or filename names an image (or a drawing) by its extension.
+pub(crate) fn names_image(title: &str) -> bool {
     let file = wiki_fragment(title).0;
     let ext = file.rsplit_once('.').map_or("", |(_, ext)| ext.trim());
     is_supported_image_fmt(ext) || ext.eq_ignore_ascii_case("svg")
@@ -71,6 +70,9 @@ impl MdRender {
     /// images ([`image_url`]) and link-preview thumbnails/favicons.
     pub fn warm_images<'a>(&self, node: &'a comrak::nodes::AstNode<'a>) {
         for descendant in node.descendants() {
+            if self.is_tab_embed(descendant) {
+                continue;
+            }
             if let Some(url) = image_url(descendant) {
                 self.embeds.prefetch(&url);
                 continue;
@@ -325,6 +327,9 @@ impl<'ast> MdRender {
     ) {
         let parent_base = ui.scope_id();
         for node in root.descendants() {
+            if self.is_tab_embed(node) {
+                continue;
+            }
             let Some(url) = image_url(node) else { continue };
             let node_range = self.node_range(node);
             let salt = Self::image_interaction_id_salt(node_range);
@@ -404,7 +409,7 @@ impl<'ast> MdEdit {
         };
         // an image hidden past the note's scope shows on a tap; shown, the
         // picture says nothing
-        let is_image = image_url(node).is_some();
+        let is_image = image_url(node).is_some() && !self.renderer.is_tab_embed(node);
         let withheld = is_image && self.renderer.embeds.withheld(url);
         let tap = if withheld {
             Event::LoadImage { url: url.to_string() }
@@ -426,7 +431,7 @@ impl<'ast> MdEdit {
             };
             // a block card or a tab embed already shows everything its preview would
             let card = !is_image
-                && (self.renderer.link_renders_as_card(node) || tab_embed_title(node).is_some());
+                && (self.renderer.link_renders_as_card(node) || self.renderer.is_tab_embed(node));
             let preview = (!is_image && !card).then_some((dest, false, wikilink));
             self.renderer
                 .show_link_tip(ui.ctx(), &response, state, preview);
@@ -495,6 +500,9 @@ impl<'ast> MdEdit {
     ) {
         let open = self.embed_tap_opens(ui);
         for node in root.descendants() {
+            if self.renderer.is_tab_embed(node) {
+                continue;
+            }
             let Some(url) = image_url(node) else { continue };
             let node_range = self.renderer.node_range(node);
             let salt = MdRender::image_interaction_id_salt(node_range);

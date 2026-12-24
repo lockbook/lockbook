@@ -19,7 +19,7 @@ use lb_rs::model::text::operation_types::Operation;
 use super::link::LinkMenuAction;
 use super::link::hover::{CARD_PAD, CARD_RADIUS, FILE_CARD, ink_secondary};
 use crate::file_cache::{FilesExt as _, ResolvedLink, split_fragment, wiki_fragment};
-use crate::resolvers::image_embed::wiki_embed_key;
+use crate::resolvers::image_embed::{wiki_embed_key, wiki_embed_title};
 use crate::resolvers::link::rich_spans;
 use crate::show::ElapsedHumanString as _;
 use crate::style::button::Button;
@@ -27,7 +27,7 @@ use crate::style::tree_metrics::INDENT_BASE;
 use crate::style::{FileRow, ROW_H, Space, TypeRole, file_row_icon, parent_crumbs};
 use crate::tab::markdown_editor::fragment::{document_headings, find_heading};
 use crate::tab::markdown_editor::input::Event;
-use crate::tab::markdown_editor::widget::inline::image::image::image_url;
+use crate::tab::markdown_editor::widget::inline::image::image::{image_url, names_image};
 use crate::tab::markdown_editor::widget::utils::NodeValueExt as _;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::{EmbedKind, EmbedSpec, Layout};
 use crate::tab::markdown_editor::{MdEdit, MdRender, TouchTarget};
@@ -43,14 +43,6 @@ use crate::widgets::{GlyphonLabel, TextOverflow};
 pub const EMBED_DEPTH: usize = 3;
 /// A slot's height before its tab has ever been measured at its width.
 const SKELETON_HEIGHT: f32 = 120.0;
-
-/// The title a wiki embed names when it isn't an image's.
-pub fn tab_embed_title(node: &AstNode<'_>) -> Option<String> {
-    match &node.data.borrow().value {
-        NodeValue::WikiLink(wl) if wl.embed && image_url(node).is_none() => Some(wl.url.clone()),
-        _ => None,
-    }
-}
 
 /// The tabs one editor shows in its embed slots and hover cards.
 #[derive(Default)]
@@ -195,17 +187,43 @@ impl TabEmbeds {
         self.slots.borrow_mut().retain(|_, slot| slot.touched);
     }
 
-    /// The place `title` embeds, if it can: a document past no cycle and
-    /// within the depth, while something can build its tab. A note shows a
-    /// heading of its own once: the copy shows none of itself.
+    /// The place `title` (a raw wiki title) embeds, if it can: a document past
+    /// no cycle and within the depth, while something can build its tab. A note
+    /// shows a heading of its own once: the copy shows none of itself.
     fn place(&self, renderer: &MdRender, title: &str) -> Option<Place> {
-        let place = self.reach(renderer, title)?;
+        self.place_for(renderer, &wiki_embed_key(title))
+    }
+
+    /// The place an encoded embed key (`[[title]]` for wiki embeds, or a
+    /// Markdown URL such as `lb://<uuid>` / `paper.pdf#page=2`) embeds, if it
+    /// targets a non-image Lockbook document within [`EMBED_DEPTH`] and free of
+    /// cycles.
+    fn place_for(&self, renderer: &MdRender, key: &str) -> Option<Place> {
+        let place = match wiki_embed_title(key) {
+            Some(title) => self.reach(renderer, title)?,
+            None => self.reach_url(renderer, key)?,
+        };
         let id = place.dest.backing_file()?;
         let shown = self.path.iter().filter(|shown| **shown == id).count();
         let own_heading = shown == 1
             && self.path.last() == Some(&id)
             && matches!(place.fragment, Some(Fragment::Heading(_)));
         (self.path.len() < EMBED_DEPTH && (shown == 0 || own_heading)).then_some(place)
+    }
+
+    /// The document a Markdown URL (`lb://<uuid>`, relative path, `#fragment`)
+    /// embeds when it resolves to a non-image Lockbook document.
+    fn reach_url(&self, renderer: &MdRender, url: &str) -> Option<Place> {
+        let res = self.res.as_ref()?;
+        let ResolvedLink::File(id) = renderer.resolve_link(url)? else { return None };
+        {
+            let files = res.files.read().unwrap();
+            let file = files.get_by_id(id).filter(|f| f.is_document())?;
+            if names_image(&file.name) {
+                return None;
+            }
+        }
+        self.place_of(res, id, split_fragment(url).1)
     }
 
     /// The document `title` names, for a card, which nests nothing.
@@ -349,10 +367,10 @@ impl<'ast> MdEdit {
         let open = self.embed_tap_opens(ui);
         let click = EmbedClick::take(ui.ctx());
         for node in root.descendants() {
-            let Some(title) = tab_embed_title(node) else { continue };
+            let Some(key) = self.renderer.tab_embed_key(node) else { continue };
             let range = self.renderer.node_range(node);
             let salt = MdRender::tab_embed_interaction_id_salt(range);
-            self.handle_embed_tap(root, node, ui, id, ops, &wiki_embed_key(&title), salt, open);
+            self.handle_embed_tap(root, node, ui, id, ops, &key, salt, open);
             // a click on the tab's body, which its editor handed on
             let rects = self
                 .renderer
@@ -364,8 +382,12 @@ impl<'ast> MdEdit {
                 continue;
             };
             EmbedClick::clear(ui.ctx());
+            let (dest, wikilink) = match wiki_embed_title(&key) {
+                Some(title) => (title, true),
+                None => (key.as_str(), false),
+            };
             if self.renderer.readonly || click.command {
-                self.renderer.open_dest(&title, true, ui.ctx());
+                self.renderer.open_dest(dest, wikilink, ui.ctx());
             } else {
                 ui.memory_mut(|m| m.request_focus(id));
                 let select = Event::Select { region: range.into() };
@@ -471,11 +493,19 @@ impl Slot {
         match (content, missing) {
             (_, Some(msg)) => SlotState::Failed(msg),
             (Ok(mut content), None) => {
-                if let TabContent::Markdown(md) = &mut content {
-                    let mut nested = path.to_vec();
-                    nested.extend(dest.backing_file());
-                    md.edit.renderer.tab_embeds.path = nested;
-                    md.edit.renderer.tab_embeds.res = (!card).then(|| res.clone());
+                match &mut content {
+                    TabContent::Markdown(md) => {
+                        let mut nested = path.to_vec();
+                        nested.extend(dest.backing_file());
+                        md.edit.renderer.tab_embeds.path = nested;
+                        md.edit.renderer.tab_embeds.res = (!card).then(|| res.clone());
+                    }
+                    TabContent::Thread(thread) => {
+                        let mut nested = path.to_vec();
+                        nested.extend(dest.backing_file());
+                        thread.set_tab_embed_context(nested, (!card).then(|| res.clone()));
+                    }
+                    _ => {}
                 }
                 let mut tab = Tab::new(dest.clone(), ContentState::Open(content), salt, true);
                 tab.presentation = if crate::printing(&res.ctx) {
@@ -505,18 +535,36 @@ fn missing_heading(place: &Place, content: &TabContent, card: bool) -> Option<St
 }
 
 impl<'ast> MdRender {
+    /// Encoded embed key (`[[title]]` for wiki embeds, raw URL for Markdown
+    /// `![alt](url)` embeds) when `node` embeds a non-image Lockbook tab.
+    pub(crate) fn tab_embed_key(&self, node: &AstNode<'_>) -> Option<String> {
+        match &node.data.borrow().value {
+            NodeValue::WikiLink(wl) if wl.embed && image_url(node).is_none() => {
+                Some(wiki_embed_key(&wl.url))
+            }
+            NodeValue::Image(link) if self.tab_embeds.place_for(self, &link.url).is_some() => {
+                Some(link.url.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_tab_embed(&self, node: &AstNode<'_>) -> bool {
+        self.tab_embed_key(node).is_some()
+    }
+
     /// The place `node`'s embed shows and its slot's size, if it embeds a
     /// tab here: on a line of its own's width in a block that isn't revealed.
     fn tab_embed_slot(
         &self, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
-    ) -> Option<(Place, Vec2)> {
-        let title = tab_embed_title(node)?;
+    ) -> Option<(Place, Vec2, String)> {
+        let key = self.tab_embed_key(node)?;
         let node_range = self.node_range(node);
         let single_line = range.contains_range(&node_range, true, true);
         if self.disable_images || !single_line || self.range_revealed_interior(node_range) {
             return None;
         }
-        let place = self.tab_embeds.place(self, &title)?;
+        let place = self.tab_embeds.place_for(self, &key)?;
         let block = node
             .ancestors()
             .skip(1)
@@ -533,9 +581,9 @@ impl<'ast> MdRender {
         }
         let height = self
             .tab_embeds
-            .content_height(&self.ctx, &title, &place, width - pad, false);
+            .content_height(&self.ctx, &key, &place, width - pad, false);
         let band = self.tab_embed_band_height(&place);
-        Some((place, vec2(width, band + height + pad)))
+        Some((place, vec2(width, band + height + pad), key))
     }
 
     /// What heads a note embed: its file's row, as its hover card shows it,
@@ -544,26 +592,28 @@ impl<'ast> MdRender {
         FileRow::height_for(self.card_folder(place).is_some())
     }
 
-    /// The band atop the note embed of `title` drawn in `rect`: where a
-    /// hold lifts it, the inside being the embedded note's.
-    pub(crate) fn tab_embed_band(&self, title: &str, rect: Rect) -> Option<Rect> {
-        let place = self.tab_embeds.place(self, title)?;
+    /// The band atop the note embed of `key` (or raw wiki title) drawn in
+    /// `rect`: where a hold lifts it, the inside being the embedded note's.
+    pub(crate) fn tab_embed_band(&self, key: &str, rect: Rect) -> Option<Rect> {
+        let place = self
+            .tab_embeds
+            .place_for(self, key)
+            .or_else(|| self.tab_embeds.place(self, key))?;
         Some(rect.with_max_y(rect.top() + self.tab_embed_band_height(&place)))
     }
 
     /// The slot's height for the block-height estimate, if `node` embeds.
     pub fn tab_embed_height(&self, node: &'ast AstNode<'ast>) -> Option<f32> {
         let range = self.node_range(node);
-        self.tab_embed_slot(node, range).map(|(_, size)| size.y)
+        self.tab_embed_slot(node, range).map(|(_, size, _)| size.y)
     }
 
-    /// A slot for the tab a wiki embed names; `false` (caller lays out the
-    /// wiki link) when it can't embed here.
+    /// A slot for the tab an embed names (`![[...]]` or `![...](...)`);
+    /// `false` (caller falls back to link/image) when it can't embed here.
     pub fn layout_tab_embed(
         &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
     ) -> bool {
-        let Some((_, size)) = self.tab_embed_slot(node, range) else { return false };
-        let Some(url) = tab_embed_title(node) else { return false };
+        let Some((_, size, url)) = self.tab_embed_slot(node, range) else { return false };
         let node_range = self.node_range(node);
         layout.interaction_open(Self::tab_embed_interaction_id_salt(node_range), Sense::click());
         layout.push_embed(EmbedSpec {
@@ -583,28 +633,37 @@ impl<'ast> MdRender {
     }
 
     /// Paints the tab an embed slot holds; `range` is its source, whose start
-    /// tells repeated embeds of one title apart. Its band's interaction id
+    /// tells repeated embeds of one target apart. Its band's interaction id
     /// is `scope`'s.
     pub fn paint_tab_embed(
-        &mut self, ui: &mut egui::Ui, title: &str, rect: Rect, range: (Grapheme, Grapheme),
+        &mut self, ui: &mut egui::Ui, embed_key: &str, rect: Rect, range: (Grapheme, Grapheme),
         scope: egui::Id,
     ) {
-        let name = title;
         let at = range.start();
         // one tab shows once a frame; the empty slot covers where it was
         if !self.painting_drag_float && self.lifted_embed == Some(at) {
             return;
         }
-        let Some(place) = self.tab_embeds.place(self, title) else { return };
+        let Some(place) = self.tab_embeds.place_for(self, embed_key) else { return };
         let segs = &self.buffer.current.segs;
         let before = &self.buffer.current.text[..segs.offset_to_byte(at).0];
-        // this title's embeds, not ones whose title it begins
-        let open = format!("![[{title}");
-        let nth = before
-            .match_indices(&open)
-            .filter(|(i, _)| before[i + open.len()..].starts_with([']', '|']))
-            .count();
-        let key = SlotKey { url: title.into(), nth, card: false };
+        let (nth, raw_fragment) = match wiki_embed_title(embed_key) {
+            Some(title) => {
+                // this title's embeds, not ones whose title it begins
+                let open = format!("![[{title}");
+                let nth = before
+                    .match_indices(&open)
+                    .filter(|(i, _)| before[i + open.len()..].starts_with([']', '|']))
+                    .count();
+                (nth, wiki_fragment(title).1)
+            }
+            None => {
+                let needle = format!("]({embed_key})");
+                let nth = before.match_indices(&needle).count();
+                (nth, split_fragment(embed_key).1)
+            }
+        };
+        let key = SlotKey { url: embed_key.into(), nth, card: false };
         let band = self.tab_embed_band_height(&place);
         // the title: the file's row on the secondary ground, a rule under it
         let t = ui.ctx().get_lb_theme();
@@ -620,7 +679,7 @@ impl<'ast> MdRender {
         // touch once a tap on the title shows it, the next tap hiding it.
         // each note keeps its own: two boards embedding one ticket don't share
         let note = self.tab_embeds.path.last().copied();
-        let shown = egui::Id::unique(("md_embed_open", note, name, nth));
+        let shown = egui::Id::unique(("md_embed_open", note, embed_key, nth));
         if self.touch_mode && !self.painting_drag_float {
             // egui takes the tap, not the platform's text view, ahead of the
             // embed's own target under it: the first that holds a point wins
@@ -649,7 +708,7 @@ impl<'ast> MdRender {
         );
         let header_ui = &mut ui.new_child(UiBuilder::new().max_rect(header));
         let folder = self.card_folder(&place);
-        let heading = Self::named_heading(&place, wiki_fragment(name).1);
+        let heading = Self::named_heading(&place, raw_fragment);
         self.card_header(header_ui, &place, heading, folder, header.width());
         let rule = egui::Stroke::new(1.0, t.neutral_bg_tertiary());
         ui.painter().hline(rect.x_range(), title.bottom(), rule);

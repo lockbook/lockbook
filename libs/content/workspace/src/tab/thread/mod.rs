@@ -26,7 +26,7 @@ use crate::file_cache::{FileCache, FilesExt as _};
 use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::resolvers::{LinkResolver, ResolvedLink, ThreadLinkResolver};
 use crate::tab::TabResources;
-use crate::tab::markdown_editor::{MdEdit, MdLabel, MdRender};
+use crate::tab::markdown_editor::{MdEdit, MdRender};
 use crate::widgets::image_cache::ImageCache;
 use crate::workspace::{SendShortcut, ThreadPrefs, WsPersistentStore};
 
@@ -58,6 +58,11 @@ pub struct Thread {
     files: Arc<RwLock<FileCache>>,
     images: ImageCache,
     persistence: WsPersistentStore,
+    /// Resources for live [`crate::tab::markdown_editor::widget::inline::tab_embed::TabEmbeds`]
+    /// inside thread replies and prompts (`None` when disabled by an outer embed card).
+    tab_res: Option<TabResources>,
+    /// Ancestor document chain for `TabEmbeds` cycle and depth guards.
+    tab_embed_path: Vec<Uuid>,
     /// Who and where this is, as the thread's lines name them.
     me: String,
     device: String,
@@ -101,7 +106,7 @@ pub struct Thread {
     artifact_modal: Option<ArtifactModal>,
     asking: Option<Asking>,
     reviewing: Option<Asking>,
-    approval_code: MdLabel,
+    approval_code: MdEdit,
     last_approval: Option<Approval>,
     // TEMP: /note preview approvals
     preview_approvals: Vec<Approval>,
@@ -175,80 +180,6 @@ struct ContinueHereModal {
     picking: Option<Receiver<Option<PathBuf>>>,
 }
 
-struct PromptBox {
-    edit: MdEdit,
-    /// Cached result of [`Self::fit_width`]: `(text, max_bits, dark_mode, fitted_width)`.
-    fit: Option<(String, u32, bool, f32)>,
-}
-
-impl PromptBox {
-    fn new(mut edit: MdEdit) -> Self {
-        edit.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        Self { edit, fit: None }
-    }
-
-    fn sync_text(&mut self, md: &str) {
-        if self.edit.renderer.buffer.current.text != md {
-            let selection = self.edit.renderer.buffer.current.selection;
-            let grown = md.starts_with(self.edit.renderer.buffer.current.text.as_str());
-            self.edit.set_text(md);
-            if grown {
-                self.edit.renderer.buffer.current.selection = selection;
-            }
-            self.fit = None;
-        }
-    }
-
-    fn height(&mut self, md: &str, width: f32) -> f32 {
-        self.sync_text(md);
-        self.edit.measure_height(width)
-    }
-
-    /// The least width, of at most `max`, that `md` draws at in as few rows as it does at
-    /// `max`: what a plate drawn around it is as wide as. Found by measuring with the editor
-    /// itself, so wrapping matches exactly and a short line's last word never orphans.
-    pub(super) fn fit_width(&mut self, md: &str, max: f32) -> f32 {
-        let dark_mode = self.edit.renderer.dark_mode;
-        let max_bits = max.to_bits();
-        if let Some((text, for_max, for_dark, width)) = &self.fit {
-            if text == md && *for_max == max_bits && *for_dark == dark_mode {
-                return *width;
-            }
-        }
-        if !max.is_finite() || max <= 0.0 {
-            return 0.0;
-        }
-        let rows = self.height(md, max);
-        let (mut short, mut fits) = (0.0f32, max);
-        for _ in 0..24 {
-            if fits - short <= 0.5 {
-                break;
-            }
-            let mid = (short + fits) * 0.5;
-            if self.height(md, mid) > rows {
-                short = mid;
-            } else {
-                fits = mid;
-            }
-        }
-        let fitted = fits.ceil().min(max);
-        let _ = self.edit.measure_height(fitted);
-        self.fit = Some((md.to_string(), max_bits, dark_mode, fitted));
-        fitted
-    }
-
-    #[cfg(test)]
-    pub(super) fn rendered_width(&self) -> f32 {
-        let fragments = &self.edit.renderer.fragments;
-        let left = fragments.iter().map(|f| f.rect.left()).reduce(f32::min);
-        let right = fragments.iter().map(|f| f.rect.right()).reduce(f32::max);
-        match (left, right) {
-            (Some(left), Some(right)) => right - left,
-            _ => 0.0,
-        }
-    }
-}
-
 struct InlineEdit {
     turn: Uuid,
     field: MdEdit,
@@ -257,18 +188,42 @@ struct InlineEdit {
 
 struct Row {
     view: TurnView,
-    prompt: PromptBox,
+    prompt: MdEdit,
     answer: MdEdit,
     /// Read-only Markdown renderers for intermediate `Step::Said` assistant messages (keyed by step index).
     said: HashMap<usize, MdEdit>,
     /// Read-only Markdown renderer for `remark` (prior `view.answer` while new text streams).
     remark: Option<MdEdit>,
-    shots: HashMap<String, MdLabel>,
+    shots: HashMap<String, MdEdit>,
     fold: Fold,
     opened: HashSet<String>,
     area: Rect,
     /// Where the open trace drew last frame.
     trace: Rect,
+}
+
+impl Row {
+    fn for_each_reader_mut(&mut self, mut f: impl FnMut(&mut MdEdit)) {
+        f(&mut self.prompt);
+        f(&mut self.answer);
+        for reader in self.said.values_mut() {
+            f(reader);
+        }
+        if let Some(remark) = &mut self.remark {
+            f(remark);
+        }
+        for shot in self.shots.values_mut() {
+            f(shot);
+        }
+    }
+
+    fn any_reader(&self, mut f: impl FnMut(&MdEdit) -> bool) -> bool {
+        f(&self.prompt)
+            || f(&self.answer)
+            || self.said.values().any(&mut f)
+            || self.remark.as_ref().is_some_and(&mut f)
+            || self.shots.values().any(f)
+    }
 }
 
 /// Whether a turn's trace shows. It stays open while the turn runs and folds once when it ends,
@@ -528,8 +483,7 @@ impl Thread {
         };
         let buffer = Buffer::new(bytes);
 
-        let mut composer = MdEdit::empty(res.ctx.clone());
-        composer.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        let mut composer = MdEdit::scrollable_field(res.ctx.clone(), COMPOSER_TEXT_SIZE);
         let composer_resolver = ThreadLinkResolver::from_buffer(
             Arc::clone(&res.files),
             id,
@@ -584,6 +538,8 @@ impl Thread {
             files: Arc::clone(&res.files),
             images: res.images.clone(),
             persistence: res.persistence.clone(),
+            tab_res: Some(res.clone()),
+            tab_embed_path: vec![id],
             me,
             device,
             claude,
@@ -623,7 +579,7 @@ impl Thread {
             artifact_modal: None,
             asking: None,
             reviewing: None,
-            approval_code: MdLabel::new(res.ctx.clone()),
+            approval_code: MdEdit::measured_prose(res.ctx.clone()),
             last_approval: None,
             // TEMP: /note preview approvals
             preview_approvals: Vec::new(),
@@ -673,6 +629,27 @@ impl Thread {
         thread
     }
 
+    pub(crate) fn set_tab_embed_context(&mut self, path: Vec<Uuid>, res: Option<TabResources>) {
+        self.tab_embed_path = path;
+        self.tab_res = res;
+        for row in self.rows.iter_mut().chain(&mut self.sending) {
+            let path = self.tab_embed_path.clone();
+            let res = self.tab_res.clone();
+            row.for_each_reader_mut(|reader| {
+                reader.renderer.tab_embeds.path = path.clone();
+                reader.renderer.tab_embeds.res = res.clone();
+            });
+        }
+    }
+
+    pub fn settled(&self) -> bool {
+        !self
+            .rows
+            .iter()
+            .chain(&self.sending)
+            .any(|row| row.any_reader(|r| r.renderer.tab_embeds.pending()))
+    }
+
     fn thread_link_resolver(&self, turn: Option<Uuid>) -> ThreadLinkResolver {
         ThreadLinkResolver::from_buffer(
             Arc::clone(&self.files),
@@ -705,37 +682,13 @@ impl Thread {
             let mut row = match rows.remove(&turn_id) {
                 Some(mut row) => {
                     row.view = view;
-                    row.prompt.edit.renderer.link_resolver = Box::new(resolver.clone());
-                    row.prompt.edit.renderer.embeds = Box::new(
-                        ImageEmbedResolver::new(self.images.clone(), self.id)
-                            .with_thread_links(resolver.clone(), self.embed_gen),
-                    );
-                    row.answer.renderer.link_resolver = Box::new(resolver.clone());
-                    row.answer.renderer.embeds = Box::new(
-                        ImageEmbedResolver::new(self.images.clone(), self.id)
-                            .with_thread_links(resolver.clone(), self.embed_gen),
-                    );
-                    for reader in row.said.values_mut() {
+                    row.for_each_reader_mut(|reader| {
                         reader.renderer.link_resolver = Box::new(resolver.clone());
                         reader.renderer.embeds = Box::new(
                             ImageEmbedResolver::new(self.images.clone(), self.id)
                                 .with_thread_links(resolver.clone(), self.embed_gen),
                         );
-                    }
-                    if let Some(remark) = &mut row.remark {
-                        remark.renderer.link_resolver = Box::new(resolver.clone());
-                        remark.renderer.embeds = Box::new(
-                            ImageEmbedResolver::new(self.images.clone(), self.id)
-                                .with_thread_links(resolver.clone(), self.embed_gen),
-                        );
-                    }
-                    for shot in row.shots.values_mut() {
-                        shot.renderer.link_resolver = Box::new(resolver.clone());
-                        shot.renderer.embeds = Box::new(
-                            ImageEmbedResolver::new(self.images.clone(), self.id)
-                                .with_thread_links(resolver.clone(), self.embed_gen),
-                        );
-                    }
+                    });
                     row
                 }
                 None => self.row(view),
@@ -746,7 +699,7 @@ impl Thread {
                     render::Step::Tool(tool) => {
                         if !tool.pictures.is_empty() && !row.shots.contains_key(&tool.id) {
                             row.shots
-                                .insert(tool.id.clone(), self.label(SHOT_IMAGE, Some(turn_id)));
+                                .insert(tool.id.clone(), self.shot_reader(Some(turn_id)));
                         }
                     }
                     render::Step::Said(_) => {
@@ -846,67 +799,43 @@ impl Thread {
         });
     }
 
-    fn label(&self, image: f32, turn: Option<Uuid>) -> MdLabel {
-        let mut label = MdLabel::new(self.ctx.clone());
-        let resolver = self.thread_link_resolver(turn);
-        wire(
-            &mut label.renderer,
-            &self.files,
-            &self.images,
-            self.id,
-            image,
-            resolver,
-            self.embed_gen,
-        );
-        label
-    }
-
-    fn prompt_reader(&self, turn: Option<Uuid>) -> MdEdit {
-        let mut reader = MdEdit::empty(self.ctx.clone());
-        reader.renderer.readonly = true;
-        reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        // Read-only thread messages never scroll internally; clip to the thread ScrollArea
-        // viewport so post_render doesn't slice descenders, inline code pills, or link capsules.
-        reader.clip_to_host = true;
+    fn prose_reader(&self, turn: Option<Uuid>, image_cap: f32) -> MdEdit {
+        let mut reader = MdEdit::measured_prose(self.ctx.clone());
         let resolver = self.thread_link_resolver(turn);
         wire(
             &mut reader.renderer,
             &self.files,
             &self.images,
             self.id,
-            PROMPT_IMAGE,
+            image_cap,
             resolver,
             self.embed_gen,
         );
+        reader.renderer.tab_embeds.res = self.tab_res.clone();
+        reader.renderer.tab_embeds.path = self.tab_embed_path.clone();
         reader.file_id = self.id;
+        reader
+    }
+
+    fn shot_reader(&self, turn: Option<Uuid>) -> MdEdit {
+        self.prose_reader(turn, SHOT_IMAGE)
+    }
+
+    fn prompt_reader(&self, turn: Option<Uuid>) -> MdEdit {
+        let mut reader = self.prose_reader(turn, PROMPT_IMAGE);
+        reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
         reader
     }
 
     fn reader(&self, turn: Option<Uuid>) -> MdEdit {
-        let mut reader = MdEdit::empty(self.ctx.clone());
-        reader.renderer.readonly = true;
-        // Read-only thread replies never scroll internally; clip to the thread ScrollArea
-        // viewport so post_render doesn't slice descenders, inline code pills, or link capsules.
-        reader.clip_to_host = true;
-        let resolver = self.thread_link_resolver(turn);
-        wire(
-            &mut reader.renderer,
-            &self.files,
-            &self.images,
-            self.id,
-            ANSWER_IMAGE,
-            resolver,
-            self.embed_gen,
-        );
-        reader.file_id = self.id;
-        reader
+        self.prose_reader(turn, ANSWER_IMAGE)
     }
 
     fn row(&self, view: TurnView) -> Row {
         let turn = Some(view.id);
         Row {
             view,
-            prompt: PromptBox::new(self.prompt_reader(turn)),
+            prompt: self.prompt_reader(turn),
             answer: self.reader(turn),
             said: HashMap::new(),
             remark: None,
@@ -1042,8 +971,7 @@ impl Thread {
 
     fn edit(&mut self, turn: Uuid) {
         let Some(row) = self.rows.iter().find(|row| row.view.id == turn) else { return };
-        let mut field = MdEdit::empty(self.ctx.clone());
-        field.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        let mut field = MdEdit::scrollable_field(self.ctx.clone(), COMPOSER_TEXT_SIZE);
         field.renderer.spell_check = self.composer.renderer.spell_check;
         let resolver = self.thread_link_resolver(Some(turn));
         wire(

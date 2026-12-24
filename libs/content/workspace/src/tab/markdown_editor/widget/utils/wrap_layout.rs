@@ -321,6 +321,18 @@ pub struct WrapUnitLayout {
     pub errors: Vec<(Grapheme, Grapheme)>,
 }
 
+impl WrapUnitLayout {
+    /// Rightmost visual edge across all laid-out rows in this wrap unit.
+    pub fn content_width(&self) -> f32 {
+        self.rows
+            .iter()
+            .flat_map(|row| &row.fragments)
+            .map(|frag| frag.rect.right())
+            .reduce(f32::max)
+            .unwrap_or(0.0)
+    }
+}
+
 /// Per-side padding between a fragment's outer rect and its glyph
 /// content. Under no-coalescing, vertical inset matches `inline_pad`
 /// for backgrounded fragments and zero otherwise; horizontal inset

@@ -66,6 +66,24 @@ impl<'ast> MdRender {
             .height
     }
 
+    pub fn intrinsic_width_paragraph(&self, node: &'ast AstNode<'ast>) -> f32 {
+        if self.height_math_errors(node) > 0.0 {
+            return self.width(node);
+        }
+        let width = self.width(node);
+        let mut max_w = 0.0f32;
+        for line_idx in self.node_lines(node).iter() {
+            let line = self.bounds.source_lines[line_idx];
+            let node_line = self.node_line(node, line);
+            let layout = self.layout_paragraph_line(node, node_line);
+            let w = self
+                .compute_layout_from(layout, width, self.layout.row_height)
+                .content_width();
+            max_w = max_w.max(w);
+        }
+        max_w
+    }
+
     pub fn show_paragraph(&mut self, ui: &mut Ui, node: &'ast AstNode<'ast>, mut top_left: Pos2) {
         for line in self.node_lines(node).iter() {
             let line = self.bounds.source_lines[line];

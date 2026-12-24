@@ -503,6 +503,8 @@ pub struct MdEdit {
     /// Paints within its host's clip, not its own rect: an embed's pad takes
     /// what hangs past it, like a list's numbers.
     pub clip_to_host: bool,
+    /// Explicit presentation contract for standalone uses (`MeasuredProse` vs `ScrollableField`).
+    pub mode: EditMode,
 
     /// Document identity — link completions resolve relative paths against
     /// the current file's parent.
@@ -591,6 +593,7 @@ impl MdEdit {
             moved_after_paint: false,
             takes_focus: true,
             clip_to_host: false,
+            mode: EditMode::Document,
             file_id,
             emoji_completions: Default::default(),
             language_completions: Default::default(),
@@ -609,6 +612,44 @@ impl MdEdit {
             caret_moved: false,
         }
     }
+
+    /// Read-only measured Markdown prose (thread replies, user message bubbles,
+    /// approval command blocks, tool outputs). Never scrolls internally and
+    /// clips to its host viewport (`clip_to_host = true`) so descenders, inline
+    /// code pills, and link capsules are never sliced at the block edge.
+    pub fn measured_prose(ctx: Context) -> Self {
+        let mut edit = Self::empty(ctx);
+        edit.mode = EditMode::MeasuredProse;
+        edit.renderer.readonly = true;
+        edit.clip_to_host = true;
+        edit
+    }
+
+    /// Editable multiline Markdown field clamped to a max height (thread
+    /// composer, inline message edit). Owns internal vertical overflow scroll
+    /// and clips to its own field rect.
+    pub fn scrollable_field(ctx: Context, row_height: f32) -> Self {
+        let mut edit = Self::empty(ctx);
+        edit.mode = EditMode::ScrollableField;
+        edit.renderer.readonly = false;
+        edit.renderer.layout.row_height = row_height;
+        edit.clip_to_host = false;
+        edit
+    }
+}
+
+/// Explicit presentation contract for an [`MdEdit`] instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditMode {
+    /// Full document editor owning its own scroll area and viewport clip.
+    #[default]
+    Document,
+    /// Read-only measured prose block that never scrolls internally and clips
+    /// to its host scroll viewport.
+    MeasuredProse,
+    /// Editable multiline field clamped to a max height with internal overflow
+    /// scrolling and self-clipping.
+    ScrollableField,
 }
 
 pub struct Editor {
@@ -1385,6 +1426,7 @@ impl Editor {
                 moved_after_paint: false,
                 takes_focus: true,
                 clip_to_host: false,
+                mode: EditMode::Document,
                 file_id,
                 emoji_completions: Default::default(),
                 language_completions: Default::default(),

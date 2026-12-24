@@ -202,7 +202,11 @@ impl<'ast> MdRender {
             }
             NodeValue::Highlight => self.layout_highlight(layout, node, range),
             NodeValue::HtmlInline(_) => self.layout_html_inline(layout, node, range),
-            NodeValue::Image(_) => self.layout_image(layout, node, range),
+            NodeValue::Image(_) => {
+                if !self.layout_tab_embed(layout, node, range) {
+                    self.layout_image(layout, node, range);
+                }
+            }
             NodeValue::LineBreak => self.layout_line_break(layout, node, range),
             NodeValue::Link(_) => self.layout_link(layout, node, range),
             NodeValue::Math(_) => self.layout_math(layout, node, range),

@@ -301,7 +301,15 @@ fn a_message_with_markup_gets_a_plate_as_wide_as_its_line() {
     let Some((mut t, _)) = open(&buffer) else { return };
     t.frame();
     t.frame();
-    let wide = thread(&mut t).rows[0].prompt.rendered_width();
+    let wide = {
+        let fragments = &thread(&mut t).rows[0].prompt.renderer.fragments;
+        let left = fragments.iter().map(|f| f.rect.left()).reduce(f32::min);
+        let right = fragments.iter().map(|f| f.rect.right()).reduce(f32::max);
+        match (left, right) {
+            (Some(left), Some(right)) => right - left,
+            _ => 0.0,
+        }
+    };
     assert!(wide > 200.0, "the plate would stop {wide} points in, at the first run of the line");
 }
 
@@ -2144,30 +2152,41 @@ fn a_messages_plate_is_as_wide_as_its_text_wraps_and_is_selectable() {
     t.frame();
     t.frame();
 
-    // Check fit_width across short and wrapped messages.
+    // Check MdEdit::measure across short, single-char, and wrapped messages (no bisection).
     let prompt = &mut thread(&mut t).rows[0].prompt;
-    let row = prompt.height("continue", 500.0);
+    prompt.set_text("continue");
+    let row = prompt.measure(500.0).y;
     for md in [
+        "2",
+        "yes",
         "continue",
         "Perfect, bring in the optional siblings too.",
         "I don't know the exact branches to merge, can you guess? Let me know what you find and we can go from there, no rush on this one.",
         "one line\nand another that is a good deal longer than the first",
     ] {
-        let width = prompt.fit_width(md, 500.0);
-        let tall = prompt.height(md, 500.0);
-        assert!(width <= 500.0, "{md:?} fits in what it's given");
-        assert_eq!(prompt.height(md, width), tall, "{md:?} wraps no more at {width} than at 500");
-        if tall == row {
+        prompt.set_text(md);
+        let measured = prompt.measure(500.0);
+        let tall = prompt.measure_height(500.0);
+        assert!(measured.x > 0.0 && measured.x <= 500.0, "{md:?} fits in what it's given");
+        assert_eq!(measured.y, tall, "{md:?} measure.y matches measure_height at 500");
+        assert_eq!(
+            prompt.measure_height(measured.x),
+            tall,
+            "{md:?} wraps no more at {} than at 500",
+            measured.x
+        );
+        if tall == row && measured.x > prompt.row_height() + 2.0 {
             assert!(
-                prompt.height(md, width - 2.0) > tall,
-                "{md:?} has no room to spare at {width}"
+                prompt.measure_height(measured.x - 2.0) > tall,
+                "{md:?} has no room to spare at {}",
+                measured.x
             );
         }
     }
     // Restore original prompt text and verify dragging selects text inside the user bubble.
     t.frame();
     t.frame();
-    let fragments = &thread(&mut t).rows[0].prompt.edit.renderer.fragments;
+    let fragments = &thread(&mut t).rows[0].prompt.renderer.fragments;
     let first = fragments.first().expect("prompt draws").rect;
     let last = fragments.last().unwrap().rect;
     let (from, to) = (first.left_center(), last.right_center() + egui::vec2(4.0, 0.0));
@@ -2185,7 +2204,7 @@ fn a_messages_plate_is_as_wide_as_its_text_wraps_and_is_selectable() {
     t.frame();
     t.frame();
 
-    let reader = &thread(&mut t).rows[0].prompt.edit;
+    let reader = &thread(&mut t).rows[0].prompt;
     let selection = reader.renderer.buffer.current.selection;
     assert_eq!(&reader.renderer.buffer[selection], "Short message to select.");
 }
@@ -2236,7 +2255,7 @@ fn thread_link_resolver_resolves_vault_file_urls_local_lines_and_artifacts() {
         // Vault recovery works across composer, prompt, and answer.
         for resolver in [
             &chat.composer.renderer.link_resolver,
-            &chat.rows[0].prompt.edit.renderer.link_resolver,
+            &chat.rows[0].prompt.renderer.link_resolver,
             &chat.rows[0].answer.renderer.link_resolver,
         ] {
             assert_eq!(
@@ -2724,24 +2743,51 @@ fn chatgpt_auth_generation_change_kicks_config_reload() {
 }
 
 #[test]
-fn prompt_box_fit_width_terminates_on_non_integer_max() {
-    let t = TestWs::new();
-    let mut prompt = PromptBox::new(MdEdit::empty(t.ctx.clone()));
+fn md_edit_measure_handles_short_words_and_non_integer_max() {
+    let lb = offline_test_lb();
+    let t = TestWs::on(&lb);
+    let mut prompt = MdEdit::measured_prose(t.ctx.clone());
+    prompt.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+
+    // Short words like "yes" previously collapsed to 16pt via binary search hitting
+    // MdRender::height's `width < row_height => 0.0` cliff and wrapped into "y\nes".
+    for short in ["2", "ok", "yes", "no", "- a"] {
+        prompt.set_text(short);
+        for max in [186.8f32, 350.0, 400.0] {
+            let size = prompt.measure(max);
+            let h_at_max = prompt.measure_height(max);
+            assert!(
+                size.x >= COMPOSER_TEXT_SIZE && size.x <= max,
+                "expected {short:?} measured width in [{COMPOSER_TEXT_SIZE}, {max}], got {size:?}"
+            );
+            assert_eq!(size.y, h_at_max, "{short:?} measure.y must match height at {max}");
+            assert_eq!(
+                prompt.measure_height(size.x),
+                h_at_max,
+                "{short:?} must stay on the same row count when laid out at measured width {}",
+                size.x
+            );
+        }
+    }
+
     let md = "Can you summarize the mobile touch ergonomics changes we landed for iPhone?";
+    prompt.set_text(md);
     for max in [186.8f32, 186.3, 186.95, 390.5] {
-        let fitted = prompt.fit_width(md, max);
+        let size = prompt.measure(max);
         assert!(
-            fitted.is_finite() && fitted > 0.0 && fitted <= max,
-            "expected fitted width in (0, {max}], got {fitted}"
+            size.x.is_finite() && size.x > 0.0 && size.x <= max,
+            "expected measured width in (0, {max}], got {}",
+            size.x
         );
         assert_eq!(
-            prompt.height(md, fitted),
-            prompt.height(md, max),
-            "fitted width {fitted} must keep the same wrapped height as {max}"
+            prompt.measure_height(size.x),
+            prompt.measure_height(max),
+            "measured width {} must keep the same wrapped height as {max}",
+            size.x
         );
     }
-    assert_eq!(prompt.fit_width(md, 0.0), 0.0);
-    assert_eq!(prompt.fit_width(md, f32::NAN), 0.0);
+    assert_eq!(prompt.measure(0.0), egui::Vec2::ZERO);
+    assert_eq!(prompt.measure(f32::NAN), egui::Vec2::ZERO);
 }
 
 #[test]
@@ -3186,7 +3232,7 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
             t.frame();
             if let Some(chat) = opened(t) {
                 let row = &chat.rows[0];
-                if !embed_rects(&row.prompt.edit.renderer.fragments).is_empty()
+                if !embed_rects(&row.prompt.renderer.fragments).is_empty()
                     && row
                         .shots
                         .values()
@@ -3206,7 +3252,7 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
         let details = opened(t).map(|chat| {
             let row = &chat.rows[0];
             (
-                embed_rects(&row.prompt.edit.renderer.fragments).len(),
+                embed_rects(&row.prompt.renderer.fragments).len(),
                 row.shots
                     .values()
                     .next()
@@ -3277,7 +3323,7 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
 
     // 3. Return to thread tab and click the embedded vault image in the user prompt bubble.
     reopen_thread(&mut t, "3-prompt-vault");
-    let prompt_imgs = embed_rects(&thread(&mut t).rows[0].prompt.edit.renderer.fragments);
+    let prompt_imgs = embed_rects(&thread(&mut t).rows[0].prompt.renderer.fragments);
     click(&mut t, prompt_imgs[0].center());
     t.frame();
     assert_eq!(
@@ -3871,7 +3917,7 @@ fn thread_readers_clip_to_host_and_do_not_narrow_text_scissor_rect() {
 
     let (answer_h, prompt_h) = {
         let row = &thread(&mut t).rows[0];
-        assert!(row.prompt.edit.clip_to_host, "prompt reader must clip to host viewport");
+        assert!(row.prompt.clip_to_host, "prompt reader must clip to host viewport");
         assert!(row.answer.clip_to_host, "answer reader must clip to host viewport");
         assert!(
             row.said.values().all(|r| r.clip_to_host),
@@ -3895,7 +3941,6 @@ fn thread_readers_clip_to_host_and_do_not_narrow_text_scissor_rect() {
                 .unwrap();
         let p_h = row
             .prompt
-            .edit
             .renderer
             .fragments
             .iter()
@@ -3904,7 +3949,6 @@ fn thread_readers_clip_to_host_and_do_not_narrow_text_scissor_rect() {
             .unwrap()
             - row
                 .prompt
-                .edit
                 .renderer
                 .fragments
                 .iter()
@@ -4126,4 +4170,178 @@ fn folded_turn_keeps_intermediate_said_inside_trace_and_falls_back_when_answer_e
             "expanded intermediate Step::Said ({said_left}) must be indented relative to answer ({answer_left})"
         );
     }
+}
+
+fn minimal_blank_pdf(pages: usize) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", i + 3)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")),
+    ];
+    for _ in 0..pages {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".into());
+    }
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![];
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    let trailer = format!("trailer\n<< /Size {} /Root 1 0 R >>\n", objects.len() + 1);
+    pdf.extend(format!("{trailer}startxref\n{xref}\n%%EOF\n").bytes());
+    pdf
+}
+
+#[test]
+fn short_user_prompt_yes_renders_on_single_line_in_thread_bubble() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 3000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    buf.push(line(now - 2000, "travis", ask(turn, "yes")));
+    buf.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item: said("Done.") }));
+    buf.push(line(now, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let mut t = TestWs::on(&lb);
+    t.size = egui::vec2(1200.0, 800.0);
+    let id = t.doc("yes.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    let prompt = &thread(&mut t).rows[0].prompt;
+    assert_eq!(
+        prompt.renderer.bounds.wrap_lines.len(),
+        1,
+        "'yes' must render on 1 line, not wrap into 'y\\nes': wrap_lines={:?}",
+        prompt.renderer.bounds.wrap_lines
+    );
+}
+
+#[test]
+fn markdown_and_thread_embed_pdf_via_lb_url_and_wiki_syntax() {
+    use crate::tab::markdown_editor::widget::utils::wrap_layout::{EmbedKind, FragmentContent};
+    use lb_rs::model::file_metadata::FileType;
+
+    let lb = offline_test_lb();
+    let mut t = TestWs::on(&lb);
+    t.size = egui::vec2(1200.0, 2400.0);
+    let root = t.ws.core.get_root().unwrap().id;
+    let pdf = t
+        .ws
+        .create_file_at(root, "multiline-math-render.pdf", FileType::Document, false)
+        .unwrap();
+    t.ws.core
+        .write_document(pdf.id, &minimal_blank_pdf(2))
+        .unwrap();
+    let photo = t
+        .ws
+        .create_file_at(root, "photo.png", FileType::Document, false)
+        .unwrap();
+    let png_bytes = crate::widgets::image_cache::encode_png(&egui::ColorImage::new(
+        [2, 2],
+        vec![egui::Color32::from_rgb(80, 120, 200); 4],
+    ))
+    .unwrap();
+    t.ws.core.write_document(photo.id, &png_bytes).unwrap();
+    let fresh = crate::file_cache::FileCache::new(&t.ws.core).unwrap();
+    t.ws.files.write().unwrap().replace(fresh);
+
+    // 1. Markdown note: ![name.pdf](lb://<uuid>) routes to EmbedKind::Tab, while
+    //    ![photo.png](lb://<uuid>) stays on EmbedKind::Image.
+    let note_md = format!(
+        "PDF:\n\n![multiline-math-render.pdf](lb://{})\n\nPhoto:\n\n![photo.png](lb://{})\n",
+        pdf.id, photo.id
+    );
+    let note_id = t.doc("pdf_embed.md", &note_md);
+    t.ws.open_file(note_id, true, true);
+    t.idle(note_id);
+    t.frame();
+    t.frame();
+    {
+        let md = t.ws.current_tab().unwrap().markdown().unwrap();
+        let has_pdf_tab = md.edit.renderer.fragments.iter().any(|f| {
+            matches!(&f.content, FragmentContent::Embed { kind: EmbedKind::Tab, url } if url == &format!("lb://{}", pdf.id))
+        });
+        let has_photo_img = md.edit.renderer.fragments.iter().any(|f| {
+            matches!(&f.content, FragmentContent::Embed { kind: EmbedKind::Image, url } if url == &format!("lb://{}", photo.id))
+        });
+        assert!(has_pdf_tab, "![name.pdf](lb://...) in Markdown must lay out as EmbedKind::Tab");
+        assert!(has_photo_img, "![photo.png](lb://...) in Markdown must remain EmbedKind::Image");
+    }
+
+    // 2. Thread reply: both ![name.pdf](lb://<uuid>) and ![[multiline-math-render.pdf]]
+    //    lay out as EmbedKind::Tab inside the thread reader, and a self-reference is blocked by cycle guard.
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 3000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    buf.push(line(now - 2000, "travis", ask(turn, "Embed the PDF")));
+    let thread_id = t.doc("pdf.thread", "");
+    buf.push(line(
+        now - 1000,
+        "travis",
+        Body::Item {
+            turn,
+            agent: None,
+            item: said(&format!(
+                "Via lb://:\n\n![multiline-math-render.pdf](lb://{})\n\nVia wiki:\n\n![[multiline-math-render.pdf]]\n\nSelf-cycle:\n\n![self](lb://{})\n",
+                pdf.id, thread_id
+            )),
+        },
+    ));
+    buf.push(line(now, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+    t.ws.core
+        .write_document(thread_id, &buf.serialize())
+        .unwrap();
+    let fresh = crate::file_cache::FileCache::new(&t.ws.core).unwrap();
+    t.ws.files.write().unwrap().replace(fresh);
+
+    t.ws.open_file(thread_id, true, true);
+    t.idle(thread_id);
+    for _ in 0..10 {
+        t.frame();
+        if thread(&mut t).settled() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let answer = &thread(&mut t).rows[0].answer;
+    let tab_urls: Vec<String> = answer
+        .renderer
+        .fragments
+        .iter()
+        .filter_map(|f| match &f.content {
+            FragmentContent::Embed { kind: EmbedKind::Tab, url } => Some(url.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tab_urls.iter().any(|u| u == &format!("lb://{}", pdf.id)),
+        "thread reply ![name.pdf](lb://...) must embed via TabEmbeds: {tab_urls:?}"
+    );
+    assert!(
+        tab_urls.iter().any(|u| u == "[[multiline-math-render.pdf]]"),
+        "thread reply ![[name.pdf]] must embed via TabEmbeds: {tab_urls:?}"
+    );
+    assert!(
+        !tab_urls.iter().any(|u| u == &format!("lb://{thread_id}")),
+        "thread self-embed must be blocked by TabEmbeds cycle guard: {tab_urls:?}"
+    );
 }

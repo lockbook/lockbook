@@ -17,7 +17,6 @@ use lb_rs::model::thread::TaskKind;
 use lb_thread::render::{Step, Tool, duration, model_name};
 
 use super::*;
-use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
     HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
@@ -748,7 +747,6 @@ impl Thread {
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         let origin = ui.cursor().min;
-                        let mut areas = Vec::new();
                         let mut marks = Vec::new();
                         let mut y = origin.y + TURN_GAP.max(BARS);
                         if let Some((from, name)) = &self.forked_from {
@@ -841,6 +839,13 @@ impl Thread {
                                 }
                             }
                         }
+                        // Begin TabEmbeds frame across all thread readers so embedded PDFs/notes
+                        // reload on DocumentWritten and close automatically when scrolled away.
+                        for row in self.rows.iter_mut().chain(&mut self.sending) {
+                            row.for_each_reader_mut(|reader| {
+                                reader.renderer.tab_embeds.begin_frame(ui.ctx());
+                            });
+                        }
                         for (at, state) in states.into_iter().enumerate() {
                             running |= !matches!(state, State::Quiet | State::Ended(_));
                             let row = match at.checked_sub(self.rows.len()) {
@@ -887,7 +892,7 @@ impl Thread {
                                 );
                             }
                             let edit = self.editing.as_mut().filter(|edit| edit.turn == id);
-                            y = cx.show(ui, row, y, &mut areas, edit) + TURN_GAP;
+                            y = cx.show(ui, row, y, edit) + TURN_GAP;
                             if let Some(divider_label) = dividers.get(&id) {
                                 y = paint_session_divider(
                                     ui,
@@ -910,7 +915,16 @@ impl Thread {
                             Some(Ask::Fork(turn, reply)) => self.fork_message(turn, reply),
                             None => {}
                         }
-                        crate::paint_text(ui.painter(), ui.clip_rect(), areas);
+                        let mut tab_embeds_pending = false;
+                        for row in self.rows.iter_mut().chain(&mut self.sending) {
+                            row.for_each_reader_mut(|reader| {
+                                reader.renderer.tab_embeds.end_frame();
+                                tab_embeds_pending |= reader.renderer.tab_embeds.pending();
+                            });
+                        }
+                        if tab_embeds_pending {
+                            ui.ctx().request_repaint();
+                        }
                         ui.allocate_rect(
                             Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
                             Sense::hover(),
@@ -1846,7 +1860,8 @@ impl Thread {
 
         let header_h = 20.0;
         let md = Self::approval_code_md(approval);
-        let code_h = (self.approval_code.height(&md, inner_w) + APPROVAL_CODE_BOTTOM_PAD)
+        sync_reader_text(&mut self.approval_code, &md);
+        let code_h = (self.approval_code.measure_height(inner_w) + APPROVAL_CODE_BOTTOM_PAD)
             .min(APPROVAL_CODE_MAX);
         let reason_h = approval.reason.as_ref().map_or(0.0, |reason| {
             let rg = ui.painter().layout(
@@ -1983,10 +1998,12 @@ impl Thread {
             body_child.multiply_opacity((content_opacity / panel_opacity).clamp(0.0, 1.0));
         }
 
-        // Command rendered as a markdown fenced code block (scrollable only when taller than max)
+        // Command rendered as a selectable MeasuredProse fenced code block
+        // (scrollable only when taller than max).
         let md = Self::approval_code_md(approval);
+        sync_reader_text(&mut self.approval_code, &md);
         let full_code_h =
-            self.approval_code.height(&md, body_shifted.width()) + APPROVAL_CODE_BOTTOM_PAD;
+            self.approval_code.measure_height(body_shifted.width()) + APPROVAL_CODE_BOTTOM_PAD;
         let needs_scroll = full_code_h > APPROVAL_CODE_MAX;
         let view_code_h = full_code_h.min(APPROVAL_CODE_MAX);
         let code_rect = Rect::from_min_size(
@@ -2008,27 +2025,13 @@ impl Thread {
                             vec2(body_shifted.width(), full_code_h),
                             Sense::hover(),
                         );
-                        let (text, _) = self.approval_code.paint_at(
-                            ui,
-                            salt,
-                            &md,
-                            slot.min,
-                            body_shifted.width(),
-                        );
-                        crate::paint_text(ui.painter(), code_clip, text);
-                        self.approval_code.paint_over(ui);
+                        let _ = self.approval_code.handle_input(ui.ctx(), salt);
+                        ui.push_id(salt, |ui| self.approval_code.show(ui, slot, salt));
                     });
             });
         } else {
-            let (text, _) = self.approval_code.paint_at(
-                &mut body_child,
-                salt,
-                &md,
-                code_rect.min,
-                body_shifted.width(),
-            );
-            crate::paint_text(body_child.painter(), body_clip, text);
-            self.approval_code.paint_over(&body_child);
+            let _ = self.approval_code.handle_input(body_child.ctx(), salt);
+            body_child.push_id(salt, |ui| self.approval_code.show(ui, code_rect, salt));
         }
         let mut by = code_rect.bottom();
 
@@ -4950,9 +4953,15 @@ enum Click {
     All,
 }
 
-fn blocky(text: &str) -> bool {
-    let led = |line: &str| line.trim_start().starts_with('|');
-    text.contains("```") || text.contains("![") || text.lines().any(led)
+fn sync_reader_text(reader: &mut MdEdit, text: &str) {
+    if reader.renderer.buffer.current.text != text {
+        let selection = reader.renderer.buffer.current.selection;
+        let grown = text.starts_with(reader.renderer.buffer.current.text.as_str());
+        reader.set_text(text);
+        if grown {
+            reader.renderer.buffer.current.selection = selection;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4971,15 +4980,7 @@ impl Turn<'_> {
         &self, ui: &mut Ui, reader: &mut MdEdit, id: Id, text: &str, left: f32, width: f32,
         top: f32,
     ) -> Rect {
-        reader.renderer.dark_mode = ui.style().visuals.dark_mode;
-        if reader.renderer.buffer.current.text != text {
-            let selection = reader.renderer.buffer.current.selection;
-            let grown = text.starts_with(reader.renderer.buffer.current.text.as_str());
-            reader.set_text(text);
-            if grown {
-                reader.renderer.buffer.current.selection = selection;
-            }
-        }
+        sync_reader_text(reader, text);
         let focused = ui.memory(|m| m.has_focus(id));
         let idle =
             reader.in_progress_selection.is_none() && reader.event.internal_events.is_empty();
@@ -4997,10 +4998,7 @@ impl Turn<'_> {
     }
 
     /// Draws the turn from `top` down and returns where it ends.
-    fn show(
-        &self, ui: &mut Ui, row: &mut Row, top: f32, areas: &mut Vec<TextBufferArea>,
-        edit: Option<&mut InlineEdit>,
-    ) -> f32 {
+    fn show(&self, ui: &mut Ui, row: &mut Row, top: f32, edit: Option<&mut InlineEdit>) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let view = &row.view;
         let dim = t.neutral_fg_secondary();
@@ -5202,14 +5200,16 @@ impl Turn<'_> {
                                 .map(|path| format!("![]({path})"))
                                 .collect();
                             let shown = shown.join("\n\n");
-                            let height = shots.height(&shown, width);
-                            let at = pos2(left, y);
-                            if ui.is_rect_visible(Rect::from_min_size(at, vec2(width, height))) {
-                                let salt = self.salt.with(("shots", &tool.id));
-                                let (text, _) = shots.paint_at(ui, salt, &shown, at, width);
-                                areas.extend(text);
-                            }
-                            y += height + Space::Sm.pts();
+                            let rect = self.markdown_prose(
+                                ui,
+                                shots,
+                                self.salt.with(("shots", &tool.id)),
+                                &shown,
+                                left,
+                                width,
+                                y,
+                            );
+                            y = rect.bottom() + Space::Sm.pts();
                         }
                         toggled = match click {
                             Some(Click::Fold) => Some(tool.id.clone()),
@@ -5348,7 +5348,7 @@ impl Turn<'_> {
     }
 
     fn message(
-        &self, ui: &mut Ui, view: &TurnView, prompt: &mut PromptBox, top: f32,
+        &self, ui: &mut Ui, view: &TurnView, prompt: &mut MdEdit, top: f32,
         edit: Option<&mut InlineEdit>,
     ) -> f32 {
         let (t, lay) = (self.t, self.lay);
@@ -5373,25 +5373,21 @@ impl Turn<'_> {
             return self.edit_bubble(ui, edit, pos2(lay.left, y), lay.width);
         }
 
-        // Size the bubble plate to the exact width the markdown editor itself wraps at,
-        // and draw it via readonly MdEdit so user messages are selectable with clear contrast.
+        // Size the bubble plate in a single Phase 2 pass using `MdEdit::measure`,
+        // and draw it via `MeasuredProse` so user messages are selectable with clear contrast.
         let id = self.salt.with("prompt");
-        prompt.edit.renderer.dark_mode = ui.style().visuals.dark_mode;
-        prompt.edit.renderer.code_block_fill = Some(t.neutral_bg());
-        prompt.sync_text(&view.prompt);
+        prompt.renderer.code_block_fill = Some(t.neutral_bg());
+        sync_reader_text(prompt, &view.prompt);
         let focused = ui.memory(|m| m.has_focus(id));
-        let idle = prompt.edit.in_progress_selection.is_none()
-            && prompt.edit.event.internal_events.is_empty();
+        let idle =
+            prompt.in_progress_selection.is_none() && prompt.event.internal_events.is_empty();
         if !focused && idle {
-            let (_, end) = prompt.edit.renderer.buffer.current.selection;
-            prompt.edit.renderer.buffer.current.selection = (end, end);
+            let (_, end) = prompt.renderer.buffer.current.selection;
+            prompt.renderer.buffer.current.selection = (end, end);
         }
-        let text_w = if blocky(&view.prompt) {
-            inner
-        } else {
-            prompt.fit_width(&view.prompt, inner).clamp(16.0, inner)
-        };
-        let text_h = prompt.height(&view.prompt, text_w).max(PROMPT_SIZE);
+        let measured = prompt.measure(inner);
+        let text_w = measured.x.clamp(16.0, inner);
+        let text_h = measured.y.max(PROMPT_SIZE);
 
         let action_size = if self.touch { TOUCH_ACTION_SIZE } else { MESSAGE_ACTION_SIZE };
         let action_width = action_size * (1 + usize::from(self.editable)) as f32;
@@ -5411,8 +5407,8 @@ impl Turn<'_> {
         }
         let content_rect = Rect::from_min_size(plate.min + PLATE_PAD, vec2(text_w, text_h));
         if focused || ui.is_rect_visible(plate) {
-            let _ = prompt.edit.handle_input(ui.ctx(), id);
-            ui.push_id(id, |ui| prompt.edit.show(ui, content_rect, id));
+            let _ = prompt.handle_input(ui.ctx(), id);
+            ui.push_id(id, |ui| prompt.show(ui, content_rect, id));
         }
         self.card(ui, &hit, plate, view);
         y = plate.bottom();

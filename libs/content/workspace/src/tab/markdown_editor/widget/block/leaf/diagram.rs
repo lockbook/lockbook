@@ -191,6 +191,12 @@ impl<'ast> MdRender {
         self.diagram_layout(node, node_code_block).0.height
     }
 
+    pub fn diagram_intrinsic_width(
+        &self, node: &'ast AstNode<'ast>, node_code_block: &NodeCodeBlock,
+    ) -> f32 {
+        self.diagram_layout(node, node_code_block).1
+    }
+
     pub fn show_diagram(
         &mut self, ui: &mut Ui, node: &'ast AstNode<'ast>, top_left: Pos2,
         node_code_block: &NodeCodeBlock,

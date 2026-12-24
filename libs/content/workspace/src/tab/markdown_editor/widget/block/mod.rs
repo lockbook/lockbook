@@ -180,6 +180,72 @@ impl<'ast> MdRender {
         height
     }
 
+    /// Natural rendered width of `node` after wrapping within `self.width(node)`.
+    ///
+    /// Every non-empty leaf block floors its width at `self.layout.row_height` (matching the
+    /// render-minimum threshold in [`Self::height`] and [`Self::show_block`]) so re-laying out
+    /// the document at the measured width never drops tiny single-character lines or nested
+    /// indented items.
+    pub fn intrinsic_width(&self, node: &'ast AstNode<'ast>) -> f32 {
+        let max_w = self.width(node);
+        if max_w < self.layout.row_height || self.hidden_by_fold(node) {
+            return 0.0;
+        }
+        let min_leaf = self.layout.row_height.min(max_w);
+        let value = &node.data.borrow().value;
+        let width = match value {
+            NodeValue::Document => self.intrinsic_width_document(node),
+            NodeValue::List(_) => node
+                .children()
+                .map(|c| self.intrinsic_width(c))
+                .fold(0.0f32, f32::max),
+            NodeValue::Item(_)
+            | NodeValue::TaskItem(_)
+            | NodeValue::BlockQuote
+            | NodeValue::FootnoteDefinition(_) => {
+                let indent = if self.is_gutter_level(node) { self.layout.indent } else { 0.0 };
+                let child_max = node
+                    .children()
+                    .map(|c| self.intrinsic_width(c))
+                    .fold(0.0f32, f32::max);
+                indent + child_max.max(self.layout.row_height)
+            }
+            NodeValue::Paragraph => {
+                let w = self.intrinsic_width_paragraph(node);
+                if w > 0.0 { w.max(min_leaf) } else { 0.0 }
+            }
+            NodeValue::Heading(NodeHeading { setext, .. }) => {
+                let w = self.intrinsic_width_heading(node, *setext);
+                if w > 0.0 { w.max(min_leaf) } else { 0.0 }
+            }
+            NodeValue::CodeBlock(cb) if self.diagram_collapsed(node, cb) => {
+                self.diagram_intrinsic_width(node, cb)
+            }
+            NodeValue::CodeBlock(_)
+            | NodeValue::Alert(_)
+            | NodeValue::HtmlBlock(_)
+            | NodeValue::Table(_)
+            | NodeValue::TableRow(_)
+            | NodeValue::TableCell
+            | NodeValue::ThematicBreak
+            | NodeValue::FrontMatter(_) => max_w,
+            _ => 0.0,
+        };
+        width.min(max_w)
+    }
+
+    /// Phase 2 measurement: intrinsic wrapped `(width, height)` of `node` within `self.width(node)`.
+    ///
+    /// Adds a `0.5pt` ceil guard to the measured width (clamped to `self.width(node)`) so
+    /// re-laying out at the returned width is immune to floating-point wrap boundary drift.
+    pub fn measure_size(&self, node: &'ast AstNode<'ast>) -> egui::Vec2 {
+        let max_w = self.width(node);
+        let raw_w = self.intrinsic_width(node);
+        let width = if raw_w > 0.0 { (raw_w + 0.5).ceil().min(max_w) } else { 0.0 };
+        let height = self.height(node);
+        egui::Vec2::new(width, height)
+    }
+
     /// Cheap height estimate keyed on char count × presumed char
     /// width, no cosmic-text shaping. Drifts from precise layout —
     /// safe for off-screen sizing (scrollbar) only; visible content
