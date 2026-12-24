@@ -1,19 +1,53 @@
-//! Lockbook's core 3-phase `button` primitive (`button::{Props, State, Layout, Output}`)
-//! and compound split button (`button::split`).
+//! Six earned variants, two desktop sizes, circular pills, and compound Split buttons.
 //!
-//! Built strictly from Tier 0 Foundations (`color`, `space`, `typography`,
-//! `icon`, `surface`) and Tier 1 `layout` + `interact` + `focus`:
-//! - **6 earned variants** (no unused Cartesian `Emphasis × Tone` matrix):
-//!   `Primary`, `PrimaryAccent`, `PrimaryDanger`, `Secondary`, `Ghost`, `GhostDanger`.
-//! - **2 desktop sizes**: `Compact (30pt)` for toolbars/sidebars/headers and
-//!   `Default (34pt)` for dialogs/forms.
-//! - **Input (`button::handle_input` / `handle_input_focused`)**: mutates
-//!   [`State`], steps hover/press and optional checkmark feedback, returns
-//!   [`Output`]. Runs without measuring or painting.
-//! - **Measure & Layout (`button::measure` / `layout` / `layout_in`)**: pure
-//!   `&`, shapes label + shortcut tokens once and produces exact placed rects.
-//! - **Paint (`button::paint`)**: pure `&`, draws strictly at [`Layout`] rects
-//!   with zero mutation and zero text re-shaping.
+//! # Goals & Challenges
+//!
+//! Buttons carry almost every commitment in a desktop app—from quiet sidebar
+//! icons to destructive confirmations and split create menus. When a library
+//! exposes an unconstrained Emphasis × Tone × Size grid, unused cells creep in
+//! and dilute hierarchy; when loading or copy-confirmation swaps labels,
+//! neighboring controls jump.
+//!
+//! # Alternatives Considered
+//!
+//! A full 9-cell Emphasis × Tone matrix plus a 38pt web-hero Large size went
+//! unused across Lockbook Desktop—zero sites needed Secondary Accent, Secondary
+//! Danger, Ghost Accent, or Large.
+//!
+//! Hand-drawing the Folder Home split button and circular composer send button
+//! outside the primitive duplicated hit-testing and palette rules.
+//!
+//! Six explicit variants, two desktop heights, a pill flag, and a first-class
+//! Split button cover 100% of real usage with zero dead combinations.
+//!
+//! # Approach
+//!
+//! Collapse to six earned variants—Primary (restrained ink), PrimaryAccent (rare
+//! brand highlight / circular Send), PrimaryDanger (final modal confirmation),
+//! Secondary (neutral plate), Ghost (quiet chrome & sidebar icon toggles with
+//! Duotone icon_morph), and GhostDanger (quiet destructive triggers)—across two
+//! desktop heights: Compact (30pt, ~85% of chrome) and Default (34pt, dialogs &
+//! forms).
+//!
+//! button::split composes two independent Interact hit zones on one shared plate
+//! with an inset hairline divider (Folder Home's New note | ▾). Checkmarks and
+//! spinners stay width-locked, and Props::from_action binds title, shortcut
+//! chord, and enabled state directly from ActionCatalog.
+//!
+//! # Implementation
+//!
+//! button::{Props, State, Layout, Output} and button::split::{Props, State,
+//! Layout, Output} follow the strict 3-phase split with 100% pre-baked
+//! ColorSystem roles: Secondary and Split buttons render as borderless tonal
+//! plates (neutral.fill) in Standard contrast and add crisp 1pt borders in High
+//! Contrast.
+//!
+//! ```ignore
+//! let props = button::Props::from_action(Variant::Primary, &spec);
+//! let out = button::handle_input_focused(&mut btn, &props, last.as_ref(), focused, act, input);
+//! let split_lay = button::split::layout(&split_props, origin, m);
+//! button::split::paint(&split_state, &split_props, &split_lay, cs, p);
+//! ```
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use workspace_rs::style::phosphor;

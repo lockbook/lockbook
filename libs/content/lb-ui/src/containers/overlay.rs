@@ -1,16 +1,45 @@
-//! Tier 3 `overlay` containers (`ComponentId::Overlay`):
-//! - [`popover`]: Elevated floating surface with Floating-UI-style smart
-//!   placement (flip + viewport clamp), dismissal + `restore_focus` signal,
-//!   safe-triangle submenu aiming (`300ms` corridor), and in-place page
-//!   cross-slide ([`popover::PageSlide`]).
-//! - [`option_list`]: Canonical selectable row engine shared by dropdowns,
-//!   cascading menus, slash pickers, completions, and `⌘K` — with separator
-//!   normalization, auto-collapsing icon column, match highlighting, scroll
-//!   integration, and strict pointer-vs-keyboard arbitration.
-//! - [`dialog`]: Modal dialog / bottom-sheet wrapper built on [`popover`] and
-//!   Tier 1 [`crate::primitives::button`] with split-footer actions.
-//! - [`tooltip`]: Quiet delayed hover tooltip (`0.45s` dwell via
-//!   `PaintCtx::invalid_after` for zero-CPU waiting).
+//! Smart-flip popovers, canonical OptionList, split-footer modal dialogs, and delayed tooltips.
+//!
+//! # Goals & Challenges
+//!
+//! Floating menus, tooltips, and confirmation dialogs are where desktop UIs most
+//! easily feel fragile: panels clip off window edges, stationary mice steal
+//! keyboard highlights, stray separators appear at menu edges, and closing a
+//! modal forgets where focus belongs.
+//!
+//! # Alternatives Considered
+//!
+//! Building separate list renderers for context menus, slash pickers, and
+//! command palettes duplicates keyboard roving, scroll-into-view, and match
+//! highlighting.
+//!
+//! Unifying floating surfaces around four composable building blocks—popover,
+//! option_list, dialog, and tooltip—gives every overlay identical flip math,
+//! dismissal occlusion, and row ergonomics.
+//!
+//! # Approach
+//!
+//! Popover computes Floating-UI-style smart placement (prefer, flip when room
+//! runs short, clamp inside viewport margins), emits one-shot restore_focus on
+//! close, and provides SafeTriangle submenu corridors plus PageSlide
+//! cross-slides. OptionList normalizes separators automatically, auto-collapses
+//! the icon gutter when unused, highlights matched substrings, and enforces
+//! strict pointer-vs-keyboard arbitration. Dialog adds a modal scrim and split
+//! Cancel/Confirm footer; Tooltip waits 450ms via invalid_after with zero idle
+//! CPU.
+//!
+//! # Implementation
+//!
+//! All floating plates render borderless elevated surfaces with layered
+//! contact and ambient shadows under Standard contrast, upgrading to 1pt
+//! border_strong under High Contrast. Callers run overlays front-to-back in
+//! handle_input and back-to-front in paint.
+//!
+//! ```ignore
+//! let pop = popover::Props::new(popover::Anchor::below(anchor), size, viewport);
+//! let out = popover::handle_input(&mut st, &pop, lay.as_ref(), input);
+//! popover::paint(&st, &pop, &lay, cs, p, |p| option_list::paint(&lst, &lp, &ll, cs, p));
+//! ```
 
 use egui::{Color32, Shadow};
 use workspace_rs::theme::palette_v2::Mode;
@@ -691,7 +720,7 @@ pub mod option_list {
         }
     }
 
-    /// One entry in an [`option_list`] (`Header`, `Separator`, or `Option`).
+    /// One entry in an [`super::option_list`] (`Header`, `Separator`, or `Option`).
     #[derive(Clone, Copy, Debug)]
     pub enum Item<'a> {
         Header(&'a str),

@@ -1,16 +1,35 @@
-//! Single-line Glyphon text input (`text_input::{Props, State, Layout, Output}`)
-//! and borderless pill `SearchInput` variant (`search_style = true`).
+//! Single-line Glyphon text field and borderless pill SearchInput with SoftGlow focus.
 //!
-//! Strict 3-phase architecture:
-//! - **Input (`handle_input`)**: mutates [`State`] for pointer focus/caret
-//!   placement, clear button, text insertion, selection, word/line jumps,
-//!   `Cmd+A`, `Enter` submit, and `Escape` cancel.
-//! - **Measure & Layout (`measure` / `measure_width` / `layout` / `layout_in`)**:
-//!   pure `&`, shapes text/placeholder/error via Glyphon once, computes exact
-//!   caret & selection geometry, horizontal scroll offset, and char hit table.
-//! - **Paint (`paint`)**: pure `&`, draws strictly at [`Layout`] rects with
-//!   `SoftGlow` focus halo, idle-friendly caret blinking via `invalid_after`,
-//!   and `Contrast::Standard` / `Contrast::High` border discipline.
+//! # Goals & Challenges
+//!
+//! Single-line fields appear everywhere—renaming files, inviting collaborators,
+//! filtering command palettes, and searching vaults. Text inside them must
+//! render with the same crisp Glyphon typography as surrounding chrome, place
+//! the caret accurately on click, scroll horizontally when queries grow long,
+//! and never trigger bare single-key shortcuts while typing.
+//!
+//! # Approach
+//!
+//! Share one 3-phase primitive across standard form fields (tonal surface
+//! shifting to canvas on focus with SoftGlow focus halo and optional inline
+//! error caption) and borderless capsule search bars (leading magnifying glass,
+//! trailing hint badge, and one-click clear button). Layout builds a
+//! character-boundary hit table once per frame so pointer clicks, word jumps,
+//! selections, and caret blink wakeups stay pure and zero-CPU when unfocused.
+//!
+//! # Implementation
+//!
+//! handle_input owns pointer focus, hit-index caret placement, clear button
+//! priority, selection, word/line jumps, and signals consumed_keyboard so
+//! parents gate bare shortcuts cleanly. paint draws strictly from pre-shaped
+//! runs and schedules caret blinks via invalid_after.
+//!
+//! ```ignore
+//! let props = text_input::Props::search("Search vault…").trailing_hint("⌘K");
+//! let out = text_input::handle_input(&mut state, &props, lay.as_ref(), input);
+//! let lay = text_input::layout(&state, &props, origin, width, m);
+//! text_input::paint(&state, &props, &lay, cs, p);
+//! ```
 
 use egui::{CursorIcon, FontId, Key, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use workspace_rs::style::phosphor;

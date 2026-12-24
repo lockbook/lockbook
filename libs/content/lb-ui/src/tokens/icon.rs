@@ -1,9 +1,61 @@
-//! Phosphor iconography with bundled 2-layer Duotone active morphs.
+//! Phosphor Regular + Duotone UI chrome paired with 9 layered SVG vault object icons.
 //!
-//! Resting icons render in Phosphor Regular; opt-in closed-silhouette object
-//! toggles morph cleanly to bundled Phosphor 2.1 Duotone, where even PUA
-//! codepoint `cp` is the translucent background fill (`0.24` alpha) and
-//! `cp + 1` is the crisp foreground outline stroke.
+//! # Goals & Challenges
+//!
+//! Icons do two different jobs in Lockbook. Most are small UI controls—buttons,
+//! menus, and toolbar toggles—that need to read like part of the same sentence
+//! as 14pt text. The other nine are the user's own stuff (root Lockbook mark,
+//! folders, notes, drawings, images, PDFs, code, and threads), scanned hundreds
+//! of times a day in sidebars and tabs.
+//!
+//! Because users also name files with emojis and customize themes, our file
+//! icons need to sit comfortably alongside Twemoji folders, follow the active
+//! theme accent instead of a fixed rainbow, and still tell every file type apart
+//! at 16pt.
+//!
+//! # Alternatives Considered
+//!
+//! Using Phosphor for everything adds zero custom assets, but Phosphor's duotone
+//! folder leaves the main pocket hollow so folders blend into notes.
+//!
+//! Per-type rainbow colors separate file types quickly, but clash with custom
+//! themes and pull focus away from notes.
+//!
+//! Keeping Phosphor for UI controls, keeping our authentic isometric Lockbook
+//! mark at the root, and authoring the 8 file/folder icons in a cohesive
+//! borderless Twemoji-inspired Accent family gives instant 16pt recognition in
+//! any theme.
+//!
+//! # Approach
+//!
+//! UI controls stay 100% in Phosphor 2.1 on our 4pt grid (12, 16, 20, 24pt).
+//! Resting icons use Regular weight in secondary ink so they don't shout louder
+//! than labels. Closed-silhouette active toggles (Pin, History, Comments,
+//! Sidebar) morph to bundled 2-layer Duotone in accent ink; open strokes (+, ×,
+//! chevrons) stay Regular.
+//!
+//! Vault objects follow one visual rule using only pre-baked palette steps (zero
+//! color mixing): containers (Lockbook's isometric brand mark, closed and open
+//! Twemoji-scooped folders) use solid accent tones with guaranteed
+//! top-brighter-than-side lighting, while all six leaf file types (Note,
+//! Drawing, Image, PDF, Code, Thread) sit on mode-native neutral cards—crisp
+//! white in Light mode, quiet dark slate with a subtle rim in Dark mode to
+//! prevent non-OLED white bloom—with one single vivid accent tone.
+//!
+//! # Implementation
+//!
+//! Phosphor Duotone draws two font layers at the same center: the base codepoint
+//! at 24% alpha for the wash, and codepoint + 1 at full alpha for the outline.
+//! Vault object SVGs substitute resolved hex colors from the active ColorSystem,
+//! rasterize once per physical pixel size and theme hash via resvg, and cache as
+//! GPU textures that honor PaintCtx opacity and offset.
+//!
+//! ```ignore
+//! // UI chrome (Phosphor Regular resting / Duotone active):
+//! paint_icon_centered(p, center, phosphor::PUSH_PIN, 16.0, IconVariant::Duotone, Ink::Accent.resolve(cs));
+//! // Vault object (Accent-driven 24x24 SVG, cached GPU texture):
+//! paint_file_icon(p, center, 18.0, FileIcon::Folder, FileIconTone::Color, None, cs);
+//! ```
 
 use std::sync::Arc;
 

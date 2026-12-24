@@ -3293,8 +3293,8 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
         let pad_x = Space::S24.pts();
         let x0 = layout.panel_rect.left() + pad_x;
 
-        // Floating overlay sheet: Contact shadow + subtle ground + crisp 1pt border
-        paint_card(p, layout.panel_rect, Radii::SURFACE, cs.neutral.subtle, true, cs);
+        // Floating overlay sheet: Borderless Contact shadow + subtle ground (1pt border in High Contrast)
+        paint_card(p, layout.panel_rect, Radii::SURFACE, cs.neutral.subtle, cs);
 
         // 1. Pinned Header
         let dot_tone = match spec.status {
@@ -5601,7 +5601,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             p.rect_filled(*elev_stage, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
             let card_r = Radii::inner(Radii::SURFACE, Space::S8.pts());
             for (rect, title, sub, halo) in elev_cards {
-                paint_card(p, *rect, card_r, SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, *rect, card_r, SurfaceGround::Elevated.fill(cs), cs);
                 if *halo {
                     paint_focus_halo(p, *rect, card_r, cs);
                 }
@@ -5659,7 +5659,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             p.rect_stroke(*fade_stage, Radii::SURFACE, hairline(cs), StrokeKind::Inside);
             p.with_clip(*fade_stage, |p| {
                 p.with_presence(&state.motion_fade, |p| {
-                    paint_card(p, *fade_card, card_r, cs.neutral.canvas, true, cs);
+                    paint_card(p, *fade_card, card_r, cs.neutral.canvas, cs);
                     badge::paint(&fade_badge.0, &fade_badge.1, cs, p);
                     button::paint(&state.motion_fade_child, &fade_child_btn.0, &fade_child_btn.1, cs, p);
                 });
@@ -5670,7 +5670,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             p.rect_stroke(*anchored_stage, Radii::SURFACE, hairline(cs), StrokeKind::Inside);
             p.with_clip(*anchored_stage, |p| {
                 p.with_presence(&state.motion_anchored, |p| {
-                    paint_card(p, *anchored_card, card_r, cs.neutral.canvas, true, cs);
+                    paint_card(p, *anchored_card, card_r, cs.neutral.canvas, cs);
                     badge::paint(&anchored_badge.0, &anchored_badge.1, cs, p);
                     button::paint(
                         &state.motion_anchored_child,
@@ -5755,7 +5755,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
                 (*tree_card, tree_active, tree_title, tree_btns, &demo.tree_btns, true),
                 (*editor_card, ed_active, editor_title, editor_btns, &demo.editor_btns, false),
             ] {
-                paint_card(p, card, pane_r, SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, card, pane_r, SurfaceGround::Elevated.fill(cs), cs);
                 let bdr = if active { cs.accent().border_strong } else { cs.neutral.border_subtle };
                 p.rect_stroke(card, pane_r, Stroke::new(1.0, bdr), StrokeKind::Inside);
                 let title_col = if active { cs.accent().ink } else { Ink::Tertiary.resolve(cs) };
@@ -5774,7 +5774,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             // Optional modal overlay drawn strictly in front of panes
             if let Some(mlay) = modal_overlay {
                 p.rect_filled(*stage_rect, Radii::SURFACE, cs.neutral.canvas.gamma_multiply(0.62));
-                paint_card(p, mlay.card, Radii::SURFACE, SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, mlay.card, Radii::SURFACE, SurfaceGround::Elevated.fill(cs), cs);
                 p.rect_stroke(
                     mlay.card,
                     Radii::SURFACE,
@@ -5962,7 +5962,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             button::paint(&d.tip_trigger, &ov.tip_trigger.0, &ov.tip_trigger.1, cs, p);
 
             ov.list_kicker.0.paint_at(p, ov.list_kicker.1, Ink::Tertiary.resolve(cs));
-            paint_card(p, ov.list_card, Radii::SURFACE, SurfaceGround::Elevated.fill(cs), true, cs);
+            paint_card(p, ov.list_card, Radii::SURFACE, SurfaceGround::Elevated.fill(cs), cs);
             let list_props = option_list::Props::new(&[])
                 .width(ov.list.rect.width())
                 .max_height(240.0);
@@ -6072,7 +6072,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
                 button::paint(&d.reset_btn, rp, rl, cs, p);
             }
 
-            paint_card(p, ta.stage_card, Radii::SURFACE, SurfaceGround::Canvas.fill(cs), true, cs);
+            paint_card(p, ta.stage_card, Radii::SURFACE, SurfaceGround::Canvas.fill(cs), cs);
             let items = tool_activity_items(d);
             let props = build_tool_activity_props(d, &items);
             tool_activity::paint(&d.activity, &props, &ta.activity, cs, p);
@@ -6110,7 +6110,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
                 .compact();
             disclosure::paint_header(&d.dts_disc, &dts_props, &tp.dts_disc, cs, p);
             if let (Some(card), Some((code_sh, code_pos))) = (tp.dts_card, &tp.dts_code) {
-                paint_card(p, card, Radii::control(28.0), SurfaceGround::Chrome.fill(cs), false, cs);
+                paint_card(p, card, Radii::control(28.0), SurfaceGround::Chrome.fill(cs), cs);
                 code_sh.paint_at(p, *code_pos, Ink::Secondary.resolve(cs));
             }
 

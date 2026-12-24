@@ -1,9 +1,45 @@
-//! Tier 2 Value Controls: [`switch`], [`segmented`], [`slider`], [`chip`], and [`keycap`].
+//! Switch, RaisedThumb segmented control, discrete step slider, semantic chips, and rebindable keycaps.
 //!
-//! Every control follows Lockbook's strict 3-phase split (`handle_input` →
-//! `measure`/`layout`/`layout_in` → `paint`), module-scoped unqualified types
-//! (`Props`, `State`, `Layout`, `Output`), pure `ColorSystem` tokens, and
-//! idle-zero-CPU `AnimChannel` motion.
+//! # Goals & Challenges
+//!
+//! Settings panes, toolbars, filter bars, and agent model menus all edit compact
+//! discrete values—on/off switches, view-mode tabs, reasoning-effort steps,
+//! removable tag pills, and keyboard shortcut bindings. Each control needs
+//! immediate spring feedback, full keyboard stepping, and clear boundaries in
+//! both Standard and High Contrast.
+//!
+//! # Alternatives Considered
+//!
+//! Wrapping generic framework sliders and toggle widgets splits styling across
+//! ad-hoc color overrides and breaks our strict input/layout/paint split.
+//!
+//! Authoring five focused submodules—switch, segmented, slider, chip, and
+//! keycap—keeps every value editor on shared Interact springs, Focus Halo, and
+//! pre-baked ColorSystem roles.
+//!
+//! # Approach
+//!
+//! Switch pairs a 36×20pt pill track with a spring-animated thumb that subtly
+//! stretches on press. Segmented places a raised elevated thumb sliding across
+//! equal or natural-width tabs. Slider snaps across discrete labeled steps with
+//! a live value readout and an optional inline toggle action (like Reasoning
+//! Effort + Ultrafast). Chips separate body selection from dismiss clicks, and
+//! Keycap supports both static display and a pulsing capture state for
+//! rebinding.
+//!
+//! # Implementation
+//!
+//! Every submodule exposes unqualified Props, State, Layout, and Output plus
+//! handle_input_focused, measure/layout/layout_in, and paint. Closed-form
+//! AnimChannel springs animate thumbs without busy-looping when settled.
+//!
+//! ```ignore
+//! let props = slider::Props::new("Reasoning effort", &["Low", "Medium", "High", "Max"])
+//!     .selected(effort)
+//!     .action(phosphor::LIGHTNING, "Ultrafast", ultrafast);
+//! let out = slider::handle_input(&mut sl, &props, lay.as_ref(), input);
+//! slider::paint(&sl, &props, &lay, cs, p);
+//! ```
 
 /// Animated pill toggle switch (`36×20pt` track, `16pt` thumb).
 pub mod switch {

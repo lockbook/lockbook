@@ -1,15 +1,57 @@
-//! Closed-form motion rules built on a 3-token critically damped spring rhythm.
+//! Three zero-bounce spring speeds, two presence styles, and composable paint transforms.
 //!
-//! Following Foundry's `draw` pattern, animations are stored as pure rules
-//! rather than frame-by-frame counters:
-//! - **Input** only starts or redirects a rule when an actual event arrives,
-//!   capturing both current position and current velocity for C¹ smooth reversals.
-//! - **Paint** (or **Layout** for moving geometry) samples the rule at `now`
-//!   and reports `valid_until: Option<f64>` (`None` = idle, `Some(future)` =
-//!   sleep until then, `Some(now)` = next display refresh).
+//! # Goals & Challenges
 //!
-//! Neither `handle_input` nor `layout` needs to run while a purely visual
-//! animation plays, and the window goes completely idle the frame it lands.
+//! Motion has two jobs: confirming an action and showing where things came from
+//! or went. When every widget picks its own timing, the app feels uneven, and
+//! simple curves snap awkwardly when you reverse them mid-flight.
+//!
+//! Motion also needs to stay out of your way—keyboard shortcuts, folder
+//! switches, and lists should cut instantly—while letting any parent fade or
+//! reveal any child without modifying the child.
+//!
+//! # Alternatives Considered
+//!
+//! Fixed ease-out curves are simple, but reversing mid-flight snaps velocity
+//! backward and leaves a mechanical kink.
+//!
+//! Staggered list cascades and dropping paper exits look lively in demos, but
+//! add lag to everyday keyboard work and feel dated on desktop.
+//!
+//! Closed-form zero-bounce springs with two presence styles stay calm, reverse
+//! smoothly, and keep idle phases asleep.
+//!
+//! # Approach
+//!
+//! Every animated change uses one of three critically damped (zero-bounce)
+//! spring speeds: Quick (120ms) for hover-in, press, and fast exits; Smooth
+//! (220ms) for hover settle, anchored surfaces, and sliding thumbs; and Gentle
+//! (320ms) for larger moves like sidebars and camera glides. Keyboard actions,
+//! folder switches, and tree expansion stay instant (0ms), and spinners wait
+//! 160ms before appearing.
+//!
+//! Showing and hiding uses two styles: Fade (opacity in place for hover chrome,
+//! tooltips, modals, and presence avatars) and Anchored (a 4–6pt slide from its
+//! trigger or screen edge on enter, then a quick in-place fade on exit). The
+//! paint context carries nested opacity and offset so any parent wraps any child
+//! transparently.
+//!
+//! # Implementation
+//!
+//! Each channel stores a closed-form spring rule updated only on real input
+//! events, preserving velocity on reversals. Paint evaluates rules at the frame
+//! clock, applies nested opacity and offset across child shapes and text, and
+//! reports valid_until so input and layout stay asleep while visuals animate.
+//!
+//! ```ignore
+//! // Input (runs only on events):
+//! state.toast.set_open(true, input.time); // or snap_open(true) for 0ms keyboard
+//! // Paint (abstract parent-to-child composition):
+//! p.with_presence(&state.toast, |p| {
+//!     badge::paint(&badge_props, &layout.badge, cs, p);
+//!     button::paint(&state.undo, &btn_props, &layout.undo, cs, p);
+//! });
+//! ```
 
 use std::f32::consts::TAU;
 

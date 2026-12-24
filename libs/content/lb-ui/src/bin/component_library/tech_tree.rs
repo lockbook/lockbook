@@ -819,7 +819,7 @@ pub struct Layout {
                     };
 
                     if !dimmed {
-                        paint_card(p, tile, radius, tile_bg, false, cs);
+                        paint_card(p, tile, radius, tile_bg, cs);
                     } else {
                         p.rect_filled(tile, radius, lerp_color(cs.neutral.canvas, cs.neutral.subtle, 0.5));
                     }
@@ -1189,7 +1189,7 @@ fn paint_node_miniature(
             let card = Rect::from_center_size(tile.center(), vec2(tile.width() * 0.56, tile.height() * 0.52));
             let rad = (Radii::CHIP * z).max(3.0);
             p.with_opacity(alpha, |p| {
-                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
                 if alpha > 0.5 {
                     paint_focus_halo(p, card, rad, cs);
                 }
@@ -1416,7 +1416,7 @@ fn paint_node_miniature(
             let card = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
             let rad = (Radii::CHIP * z).max(3.0);
             p.with_opacity(alpha, |p| {
-                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
                 let r1 = Rect::from_min_size(
                     pos2(card.left() + 4.0 * z, card.top() + 5.0 * z),
                     vec2(card.width() - 8.0 * z, (card.height() - 12.0 * z) * 0.54),
@@ -1457,7 +1457,7 @@ fn paint_node_miniature(
                 let pop_top = trig.bottom() + 3.0 * z;
                 let pop = Rect::from_min_max(pos2(inner.left(), pop_top), inner.max);
                 let pop_r = (Radii::CHIP * z).max(3.0);
-                paint_card(p, pop, pop_r, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, pop, pop_r, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
                 let row_h = (pop.height() * 0.56).max(10.0);
                 let row = Rect::from_min_size(
                     pos2(pop.left() + 3.0 * z, pop.top() + 3.0 * z),
@@ -1523,7 +1523,7 @@ fn paint_node_miniature(
             let card = tile.shrink2(vec2(Space::S8.pts() * z, Space::S8.pts() * z));
             let rad = (Radii::CHIP * z).max(4.0);
             p.with_opacity(alpha, |p| {
-                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
                 prompt.paint_at(
                     p,
                     pos2(card.left() + 7.0 * z, card.top() + 5.0 * z),

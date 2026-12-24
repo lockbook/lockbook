@@ -1,28 +1,45 @@
-//! Tier 4 `composer` composition (`ComponentId::Composer`).
+//! Thread prompt deck separating model picker, Tools switch popover, scope trigger, keycaps, and Send/Stop/Queue.
 //!
-//! Breaks down the Thread prompt composer into intentional, inspectable `lb-ui`
-//! building blocks:
-//! 1. **Composer Plate** — borderless tonal surface in Standard contrast, crisp
-//!    `1pt` hairline border in High Contrast.
-//! 2. **Attachment / Context Chip Strip** — removable [`chip`] row above the draft
-//!    when attachments or imported artifacts are staged.
-//! 3. **Prompt Draft Area** — multi-line text input with placeholder and optional
-//!    fenced code-block cue.
-//! 4. **Left Toolbar Cluster**:
-//!    - **Model & Effort Selector** (`picker::select` + Thinking `slider` + speed toggle)
-//!    - **Tools / Capabilities Trigger** (dedicated compact button + `Popover` with
-//!      interactive [`switch`] rows for `Web search`, `Auto-attach embeds`, etc. —
-//!      cleanly separated from Permissions!)
-//! 5. **Right Toolbar Cluster**:
-//!    - **Permissions / Workspace Trigger** (`picker::select` for coding-harness
-//!      permissions & folder/worktree, or Lockbook vault permissions)
-//!    - **Shortcut Cue** ([`keycap`] `⌘` `Return`, shown only when `CmdEnter` or
-//!      inside an open Markdown code fence)
-//!    - **Unified Send / Stop / Queue Cluster**:
-//!      - `IdleEmpty` → disabled `↑` Send
-//!      - `IdleReady` → solid `↑` Send
-//!      - `RunningEmpty` → single `■` Stop (never a redundant grey spinner beside Stop)
-//!      - `RunningQueued` → `■` Stop beside active `↑` Queue
+//! # Goals & Challenges
+//!
+//! The Thread composer packs prompt authoring, attachment chips, model/effort
+//! selection, tool capabilities (like Web search and Auto-attach embeds),
+//! workspace permissions, and Send/Stop/Queue controls into one compact card.
+//! Overloading the permissions trigger with tool toggles or showing a grey
+//! spinner box beside Stop makes the bar harder to scan.
+//!
+//! # Alternatives Considered
+//!
+//! Folding tool toggles inside the permissions menu keeps the toolbar to two
+//! triggers, but mixes unrelated concerns (access permissions vs. execution
+//! capabilities) and hides active tool modes behind a permissions label.
+//!
+//! Giving Tools its own compact trigger with switch rows and collapsing Stop +
+//! Send into a single contextual action cluster keeps every control honest to
+//! one job.
+//!
+//! # Approach
+//!
+//! Structure the composer into four clear zones: an optional top Chip strip for
+//! attachments, a borderless tonal draft well (gaining a 1pt border under High
+//! Contrast and a subtle code-block well when inside an open fence), a left
+//! toolbar pairing the Model picker with a dedicated Tools & Capabilities switch
+//! popover, and a right toolbar pairing Scope/Permissions, live Keycap cues when
+//! Cmd+Return is required, and a unified action cluster (disabled Send, active
+//! Send, single Stop while running, or Stop + Queue when typing mid-turn).
+//!
+//! # Implementation
+//!
+//! Split paint_body and paint_overlays let anchored Model, Tools, and Scope
+//! popovers float cleanly above scroll viewports while keeping strict 3-phase
+//! input occlusion.
+//!
+//! ```ignore
+//! let out = composer::handle_input(&mut state, &props, lay.as_ref(), input);
+//! let lay = composer::layout(&state, &props, origin, width, m);
+//! composer::paint_body(&state, &props, &lay, cs, p);
+//! composer::paint_overlays(&state, &props, &lay, cs, p);
+//! ```
 
 use egui::{Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;

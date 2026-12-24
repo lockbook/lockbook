@@ -1,18 +1,44 @@
-//! Tier 4 `tool_activity` composition (`ComponentId::ToolActivity`).
+//! Parallel tool wave lanes, collapsible verb-counted batch summaries, and structured run_script inspectors.
 //!
-//! Structured UI for agent tool execution and parallel read-only batches in
-//! Threads:
-//! - Turn-level [`disclosure`] header (`Working for 6s` with live spinner, or
-//!   `Worked for 10s · 2:41 PM` once settled).
-//! - Parallel batch lane group: shows concurrent tool calls bound by a quiet
-//!   vertical rail so parallel fan-out reads as one wave, with each lane
-//!   tracking its own independent status (`Running`, `Done`, `Failed`,
-//!   `WaitingApproval`) and elapsed duration as futures complete out-of-order.
-//! - Settled collapsed batch summary (`4 tool calls · Read 2, Searched 1, Listed 1`
-//!   + quiet `82 ms · 4×` pill), expandable to inspect individual calls.
-//! - Structured `run_script` TypeScript inspector card separating the executed
-//!   **Script** block from clean key/value **Output** rows instead of dumping raw
-//!   single-line JSON.
+//! # Goals & Challenges
+//!
+//! When an agent fans out four read-only vault calls in parallel or executes a
+//! batched TypeScript script, flat lines with identical pulsing dots hide which
+//! calls run concurrently, which finished early, where write barriers wait, and
+//! what a script actually returned.
+//!
+//! # Alternatives Considered
+//!
+//! Rendering every tool call as an independent flat line works for serial runs
+//! but loses wave structure during concurrent fan-out and dumps unreadable
+//! single-line JSON for run_script output.
+//!
+//! Grouping concurrent calls behind a parallel rail with independent per-lane
+//! completion states, collapsing settled waves into one disclosure badge, and
+//! formatting script output as clean key/value rows makes parallelism
+//! immediately legible.
+//!
+//! # Approach
+//!
+//! Compose Disclosure, Status spinners/dots, and Badges into three progressive
+//! views: an in-flight parallel wave bound by a 2pt accent rail where each lane
+//! flips from spinner to green check + exact millisecond timing as it settles, a
+//! settled collapsed Disclosure summary (`4 tool calls · Read 2, Searched 1,
+//! Listed 1` + `82 ms · 4×`), and an expandable detail card separating Script
+//! source from structured Output rows and sequential write barriers.
+//!
+//! # Implementation
+//!
+//! Strict 3-phase handle_input -> layout -> paint owns turn fold, batch fold,
+//! and per-call detail expansion with zero ad-hoc color mixing.
+//!
+//! ```ignore
+//! let props = tool_activity::Props::new("Working for 6s", &items)
+//!     .running(true)
+//!     .parallel_rail(true);
+//! let lay = tool_activity::layout(&state, &props, origin, width, m);
+//! tool_activity::paint(&state, &props, &lay, cs, p);
+//! ```
 
 use egui::{Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;

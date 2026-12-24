@@ -1,20 +1,54 @@
-//! Hierarchical focus ownership, scope paths, keymap chords, and contextual
-//! action dispatch (`Focus & Actions`).
+//! Tree-owned focus slots, bottom-up keymaps, modal trapping, and contextual actions.
 //!
-//! Architecture (Foundry `Container` + `actions()` + responder chain):
-//! - **Focus lives in the ownership tree**, not a separate global registry.
-//!   Each container owns a [`FocusSlot<Id>`] keyed by a stable child ID (never
-//!   a `Vec` index), so reordering, filtering, or deleting siblings never
-//!   silently moves focus to the wrong item.
-//! - **Active Focus Path**: walking from root down each active container yields
-//!   the [`FocusPath`] from outermost to innermost scope. Modal overlays sit
-//!   above the tree without overwriting underlying [`FocusSlot`]s, so closing a
-//!   modal restores deep focus automatically.
-//! - **Single Action Surface**: each active scope pushes its [`ActionSpec`]s
-//!   into an [`ActionCatalog`]. Keyboard dispatch resolves **bottom-up**
-//!   (innermost scope → outermost, stopping at any modal boundary), while the
-//!   context-aware Command Palette lists the exact same catalog **innermost
-//!   first** so shortcuts, buttons, menus, and palette stay permanently in sync.
+//! # Goals & Challenges
+//!
+//! Desktop apps nest panes, file trees, editors, popovers, and dialogs. When
+//! focus lives in a separate global table, reordering a list or closing a modal
+//! easily leaves focus pointing at the wrong control. Meanwhile, duplicating
+//! shortcuts across key handlers, toolbar buttons, menus, and a command palette
+//! guarantees they drift out of sync.
+//!
+//! # Alternatives Considered
+//!
+//! Letting each leaf own a focused flag breaks under nesting: two panes can both
+//! claim focus, and leaves cannot tell whether a modal above them should swallow
+//! Enter or Escape.
+//!
+//! A global focus-ID registry fixes uniqueness, but duplicates tree structure
+//! and breaks when dynamic lists reorder or filter.
+//!
+//! Tree-owned focus slots paired with one contextual action catalog keep focus,
+//! keyboard routing, and the command palette driven by the same active path.
+//!
+//! # Approach
+//!
+//! Each container owns a FocusSlot keyed by a stable child ID (never a slice
+//! index), so sorting or deleting siblings never shifts focus. Walking active
+//! slots from root to leaf builds the active FocusPath. Tab jumps between macro
+//! regions (escaping to the parent at the ends), while composite lists and trees
+//! use roving tabindex—one Tab stop for the whole region, with arrow keys
+//! stepping inside—and modals pass wrap=true to trap focus and occlude input
+//! behind them without touching underlying slots.
+//!
+//! Each active scope registers its contextual actions once into an
+//! ActionCatalog. Key presses resolve bottom-up (skipping bare typing keys when
+//! a text field has focus and stopping at modal barriers), while the Command
+//! Palette lists the exact same catalog innermost-first.
+//!
+//! # Implementation
+//!
+//! `FocusSlot<Id>` handles stable ID reconciliation, roving-tabindex arrow
+//! stepping, pane escape, and modal wrap. ActionCatalog collects ScopeBuilder
+//! layers outermost-to-innermost, resolves KeyChords bottom-up via
+//! resolve_input_gated, and emits deduplicated innermost-first palette_items.
+//!
+//! ```ignore
+//! let mut cat = ActionCatalog::new();
+//! cat.scope(S_APP, "Workspace").action(A_PALETTE, "Command Palette", Some(KeyChord::cmd(Key::K)));
+//! cat.scope(S_TREE, "File Tree").subject("roadmap.md")
+//!     .action(A_DUP, "Duplicate File", Some(KeyChord::cmd(Key::D)));
+//! if let Some(act) = cat.resolve_input(input) { dispatch(act); }
+//! ```
 
 use std::collections::HashSet;
 

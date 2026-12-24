@@ -1,11 +1,32 @@
-//! Tier 3 `disclosure` container (`ComponentId::Disclosure`).
+//! Collapsible section header with leading status atom, guide rail, and metadata slot.
 //!
-//! Quiet collapsible section header + indented body container used across
-//! Thread work traces, parallel tool batches, script inspectors, and advanced
-//! settings groups.
+//! # Goals & Challenges
 //!
-//! Follows Lockbook's strict 3-phase split (`handle_input` → `layout` → `paint`),
-//! pure `ColorSystem` tokens, and zero-CPU idle invalidation.
+//! Thread work traces, collapsed tool batches, script inspectors, and advanced
+//! settings all need a quiet collapsible header that reveals indented details
+//! without hand-rolling chevrons, hover fills, and guide lines in every view.
+//!
+//! # Approach
+//!
+//! Pair a compact single-row header (chevron, optional leading dot/spinner/icon,
+//! title, muted inline summary, and right-aligned mono caption or pill badge)
+//! with an indented body slot and optional hairline guide rail. Hover fills and
+//! keyboard focus halos follow standard SurfaceGround and Contrast rules.
+//!
+//! # Implementation
+//!
+//! handle_input / handle_input_focused step pointer and Space/Enter activation;
+//! layout computes header geometry and optional body_rect; paint_with_body draws
+//! header, guide rail, and caller body content.
+//!
+//! ```ignore
+//! let props = disclosure::Props::new("4 tool calls", open)
+//!     .summary("Read 2, Searched 1, Listed 1")
+//!     .meta_badge("82 ms · 4×", Tone::Neutral)
+//!     .guide_line(true);
+//! let lay = disclosure::layout(&props, origin, width, body_h, m);
+//! disclosure::paint_with_body(&state, &props, &lay, cs, p, |rect, p| paint_rows(rect, p));
+//! ```
 
 use egui::{Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;

@@ -1,19 +1,62 @@
-//! Two-layer perceptual color system derived once from a minimal [`ThemeSeed`]:
+//! Peak-aligned 12-step OKLCH palettes + APCA-verified semantic role layer.
 //!
-//! 1. **Layer 1 — Tidy Monotonic Palettes (`Scale12`)**:
-//!    Each neutral and chromatic hue generates a strictly monotonic 12-step OKLCH
-//!    ladder (`1` = background pole → `12` = foreground pole). Chromatic hues are
-//!    **peak-aligned**—anchoring their core vibrant step at each hue's natural sRGB
-//!    chroma peak (`peak_chroma_l(h_deg)`) so reds stay crimson instead of turning
-//!    salmon and yellows stay gold instead of turning muddy, with zero hardcoded
-//!    hue-name exceptions.
-//! 2. **Layer 2 — Semantic Role Assignments**:
-//!    Every UI role (`canvas`, `subtle`, `fill`, `border`, `solid`/`on_solid`,
-//!    `ink`, and icon lighting steps `icon_back` / `icon_mid` / `icon_front` /
-//!    `icon_highlight`) selects an exact step from that 12-step ladder. APCA
-//!    contrast rules live strictly in the role layer so text contrast never
-//!    distorts the underlying tonal ramp or inverts icon lighting. Components and
-//!    icons perform zero ad-hoc color mixing.
+//! # Goals & Challenges
+//!
+//! Lockbook supports multiple themes, light and dark modes, custom accents, and
+//! per-folder colors. Every surface, border, button, icon, and label must stay
+//! readable across all of them—and no component or icon should ever have to
+//! invent ad-hoc color mixes.
+//!
+//! Two optical traps get in the way. First, pure sRGB hues peak in saturation at
+//! very different lightnesses (yellow peaks near 0.83, while red peaks near
+//! 0.63): forcing every hue onto identical brightness numbers turns red into
+//! pastel salmon or yellow into olive. Second, letting text-contrast rules bend
+//! the underlying palette can invert icon lighting or flatten two-tone folders
+//! on non-OLED screens.
+//!
+//! # Alternatives Considered
+//!
+//! Hand-picking every shade gives full control, but each new theme means
+//! maintaining dozens of colors across both modes.
+//!
+//! Solving standalone roles without a shared ladder works for flat text and
+//! buttons, but forces icons and multi-tone graphics into runtime color mixing
+//! and causes lighting inversions when button contrast pushes solid fills darker
+//! than borders.
+//!
+//! Splitting the system into a tidy monotonic 12-step palette computed once up
+//! front, with semantic role assignments layered on top, gives every component
+//! clean pre-baked tones and keeps contrast rules isolated.
+//!
+//! # Approach
+//!
+//! Each theme supplies only a tiny seed: canvas and ink poles for light and dark
+//! mode, six canonical hue colors, and an accent. From that seed plus a Contrast
+//! setting (Standard for calm non-OLED comfort, High for pitch-black OLED and
+//! crisp edges), ColorSystem builds two layers.
+//!
+//! Layer 1 computes a strictly monotonic 12-step OKLCH ramp (1 = background pole
+//! to 12 = foreground pole) for neutral and each hue. Every chromatic ramp
+//! centers its vibrant core on that hue's natural sRGB chroma band—purely from
+//! gamut math, with zero hardcoded hue names. Layer 2 assigns named roles
+//! directly to steps of that ladder: APCA selects readable text, ink, and
+//! solid/on_solid button pairs (raising contrast floors under High without
+//! cranking neon saturation), while icon lighting roles pick strictly ordered
+//! steps so lit faces stay brighter than shaded sides in every hue.
+//!
+//! # Implementation
+//!
+//! Peak lightness is scanned directly against the sRGB gamut boundary for any
+//! hue angle, then interpolated monotonically to both poles. Role assignment
+//! picks exact indices from Scale12 and verifies APCA contrast across all 6
+//! theme presets and monochrome Ink.
+//!
+//! ```ignore
+//! let pal = cs.accent();
+//! let step9 = pal.scale.step(9);      // Layer 1: monotonic 12-step palette
+//! let fill = pal.solid;               // Layer 2: APCA-verified role
+//! let (top, side) = (pal.icon_front, pal.icon_back);
+//! ```
 
 use egui::Color32;
 use workspace_rs::theme::palette_v2::{Mode, Palette, Theme, apca, translucent_over};

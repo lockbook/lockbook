@@ -1,4 +1,57 @@
-//! Surface grounds, Contact elevation shadows, hairlines, and keyboard Focus Halo.
+//! Ground hierarchy, Borderless + Contact shadows, hairlines, and keyboard Focus Halo.
+//!
+//! # Goals & Challenges
+//!
+//! A writing app has layers—the note canvas, sidebars, floating popovers, and
+//! focused controls—that need to separate cleanly without turning the window
+//! into a busy grid of boxes. Dark and light modes also behave differently: a
+//! soft drop shadow grounds a white card on light chrome, while a dark card on a
+//! dark canvas disappears unless its surface tone steps up.
+//!
+//! Keyboard focus needs to feel just as unified: moving Tab from a text field to
+//! a button or card should show one calm, recognizable ring without shifting any
+//! surrounding layout.
+//!
+//! # Alternatives Considered
+//!
+//! Drawing a 1pt border around every card works in both modes, but makes
+//! sidebars and settings feel boxy and noisy next to long-form prose.
+//!
+//! Wide ambient shadows float cards gently in light mode, but feel hazy over
+//! dense desktop panes and barely register on dark themes.
+//!
+//! Using borderless surfaces with tight Contact shadows—backed by stepped
+//! neutral grounds, reserving 1pt hairlines for pane seams, and upgrading cards
+//! to explicit outlines in High Contrast—keeps standard chrome quiet while
+//! staying razor sharp on OLED blacks.
+//!
+//! # Approach
+//!
+//! Define four named grounds: Canvas (primary reading surface), Chrome (recessed
+//! sidebar/toolbar well), Elevated (white canvas in Light, stepped-up fill in
+//! Dark so floating cards never vanish), and Tinted (soft accent wash). Floating
+//! cards and popovers use Borderless + Contact shadow under Standard contrast
+//! and automatically gain a crisp 1pt border under High contrast where shadows
+//! vanish on pitch-black backgrounds.
+//!
+//! 1pt neutral hairlines are reserved for structural seams between panes rather
+//! than boxing cards. Keyboard-only focus shares one Focus Halo across buttons,
+//! cards, and inputs: a crisp accent border (1pt Standard, 1.5pt High) inside a
+//! soft 3pt outer glow that paints over neighbors without moving layout.
+//!
+//! # Implementation
+//!
+//! Surface helpers paint directly through PaintCtx—automatically inheriting
+//! parent opacity and offset transforms—using resolved ColorSystem roles so Dark
+//! and Light shadows, elevated fills, High Contrast outlines, and focus halos
+//! stay synchronized across every theme preset.
+//!
+//! ```ignore
+//! // Borderless elevated card (auto-outlined in High Contrast):
+//! paint_card(p, rect, Radii::SURFACE, SurfaceGround::Elevated.fill(cs), cs);
+//! // Shared keyboard-only Focus Halo (zero layout shift):
+//! if focused { paint_focus_halo(p, rect, Radii::SURFACE, cs); }
+//! ```
 
 use egui::{Color32, Rect, Shadow, Stroke, StrokeKind};
 use workspace_rs::theme::palette_v2::Mode;
@@ -112,19 +165,17 @@ pub fn tactile_shadow(mode: Mode, press_e: f32) -> Shadow {
     }
 }
 
-/// Paint a raised card / container surface using locked Contact shadow + optional hairline.
+/// Paint a raised card / container surface using Lockbook's locked **Borderless + Contact shadow**
+/// recipe.
 ///
-/// Lockbook's default card recipe is **Borderless + Contact shadow** (`hairline_border = false`).
-/// Under [`Contrast::High`], cards automatically gain a crisp `1pt` `neutral.border` outline so
-/// elevated surfaces stay sharply bounded even over pitch-black OLED backgrounds where drop
-/// shadows disappear.
-pub fn paint_card(p: &mut PaintCtx<'_>, rect: Rect, radius: f32, fill: Color32, hairline_border: bool, cs: &ColorSystem) {
+/// Cards are always borderless under [`Contrast::Standard`] and automatically gain a crisp `1pt`
+/// `neutral.border` outline under [`Contrast::High`] so elevated surfaces stay sharply bounded
+/// even over pitch-black OLED backgrounds where drop shadows disappear.
+pub fn paint_card(p: &mut PaintCtx<'_>, rect: Rect, radius: f32, fill: Color32, cs: &ColorSystem) {
     p.shadow(rect, radius, contact_shadow(cs.mode));
     p.rect_filled(rect, radius, fill);
     if cs.contrast == Contrast::High {
         p.rect_stroke(rect, radius, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
-    } else if hairline_border {
-        p.rect_stroke(rect, radius, hairline(cs), StrokeKind::Inside);
     }
 }
 

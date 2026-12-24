@@ -1,9 +1,34 @@
-//! Leaf pointer interaction shell (`Interact`) shared across interactive controls.
+//! Leaf pointer hover, press capture, drag-off cancel, and spring feel.
 //!
-//! Measure and paint describe *look*; [`crate::core::focus`] owns hierarchical
-//! focus, keyboard routing, and contextual actions; `Interact` owns leaf
-//! pointer *feel* — hover, press capture, drag-off cancel, cursor hints, and
-//! finite spring channels — stepped strictly during the **input** phase.
+//! # Goals & Challenges
+//!
+//! Buttons, list rows, tabs, and icon toggles all need the exact same pointer
+//! feel: pressing then dragging off must cancel a click, hovering or releasing
+//! should ease smoothly without mutating state during paint, and hover physics
+//! must stay isolated from the action surface so multiple controls can bind to
+//! one action independently.
+//!
+//! # Approach
+//!
+//! Keep Interact strictly leaf-scoped with a clean commit boundary: it owns
+//! pointer hover, press capture, cursor hints, and two closed-form spring
+//! channels (Quick on hover-in/press, Smooth on hover-out), while knowing
+//! nothing about ActionIds, shortcuts, or modals. Only two tiny signals cross
+//! the seam: interactive (!disabled) and read-only focused flow down, while
+//! pressed_down (focus claim) and clicked (semantic commit) flow up.
+//!
+//! # Implementation
+//!
+//! handle_input runs strictly in the input phase against the previous frame's
+//! Rect (respecting occluded pointer snapshots from overlays) and returns a
+//! plain interact::Output. Hover and canceled drags stay local; only clicked
+//! crosses into ActionId dispatch.
+//!
+//! ```ignore
+//! let out = state.interact.handle_input(rect, interactive, focused, input);
+//! if out.pressed_down { focus_slot.focus(id); }
+//! if out.clicked { dispatch(action_id); }
+//! ```
 
 use egui::{CursorIcon, Rect};
 

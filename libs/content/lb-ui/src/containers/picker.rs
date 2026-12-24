@@ -1,18 +1,49 @@
-//! Tier 3 `picker` containers (`ComponentId::Picker`):
-//! - [`select`]: Button-triggered anchored select menu with optional embedded
-//!   discrete [`slider`](crate::controls::value::slider) section and 1-level
-//!   cascading submenu (`SafeTriangle` on desktop, in-place `PageSlide` on
-//!   compact touch).
-//! - [`combobox`]: Filterable search-and-pick popover / palette combining
-//!   [`text_input`](crate::controls::text_input) + [`option_list`](crate::containers::overlay::option_list)
-//!   with fuzzy/substring matching and automatic `match_range` highlighting.
-//! - [`inline`]: Caret-anchored `/` slash & completion picker that never steals
-//!   text focus from the host editor or composer.
+//! Trigger select (with slider & cascading submenu), filterable combobox, and inline / slash picker.
 //!
-//! All three flavors share [`popover`](crate::containers::overlay::popover),
-//! [`option_list`](crate::containers::overlay::option_list), and
-//! [`scroll`](crate::containers::scroll) underneath and follow Lockbook's
-//! strict 3-phase architecture (`handle_input` -> `layout` -> `paint`).
+//! # Goals & Challenges
+//!
+//! Lockbook uses three distinct selection patterns: button-triggered menus (like
+//! the Thread model & reasoning-effort picker with cascading submenus),
+//! filterable search palettes for jumping to folders or commands, and
+//! caret-anchored slash/completion menus inside editors that must never steal
+//! text focus.
+//!
+//! # Alternatives Considered
+//!
+//! Forcing slash menus and comboboxes through a single focus-trapping dropdown
+//! breaks typing flow in editors, while building each picker from scratch forks
+//! fuzzy filtering, safe-triangle aiming, and keyboard navigation.
+//!
+//! Composing three thin picker flavors on top of shared popover, option_list,
+//! text_input, and slider primitives keeps interaction contracts crisp and
+//! consistent.
+//!
+//! # Approach
+//!
+//! picker::select pairs a trigger button with an anchored option_list, an
+//! optional non-closing discrete slider section, and a 1-level cascading submenu
+//! guarded by SafeTriangle (falling back to in-place PageSlide on compact
+//! viewports). picker::combobox keeps a search TextInput focused while
+//! ↑/↓/Home/End rove live-filtered matches with automatic match_range
+//! highlighting and two-stage Esc (clear query, then close). picker::inline
+//! anchors to the live text caret and intercepts only navigation/accept/Esc
+//! keys, passing all typing straight through to the host editor.
+//!
+//! # Implementation
+//!
+//! Shared Unicode-safe fuzzy/substring ranking (filter_options / filter_items)
+//! computes exact UTF-8 byte ranges for option_list highlighting and groups
+//! sections without duplicate headers. select exposes split paint_trigger and
+//! paint_overlay passes so floating menus paint unclipped above scroll
+//! containers.
+//!
+//! ```ignore
+//! let out = picker::combobox::handle_input(&mut cb, &props, lay.as_ref(), input);
+//! if let Some(id) = out.activated { run_command(id); }
+//! if let Some(lay) = picker::combobox::layout(&cb, &props, m) {
+//!     picker::combobox::paint(&cb, &props, &lay, cs, p);
+//! }
+//! ```
 
 use crate::containers::overlay::option_list;
 
@@ -226,8 +257,8 @@ fn group_filtered_by_section<'a, T>(
 ///
 /// Supports an optional embedded discrete [`slider`](crate::controls::value::slider)
 /// section (e.g., Reasoning Effort + `Ultrafast` toggle) and an optional
-/// 1-level cascading submenu guarded by [`popover::SafeTriangle`] on desktop
-/// or in-place [`popover::PageSlide`] when `compact_touch` is enabled.
+/// 1-level cascading submenu guarded by [`crate::containers::overlay::popover::SafeTriangle`] on desktop
+/// or in-place [`crate::containers::overlay::popover::PageSlide`] when `compact_touch` is enabled.
 pub mod select {
     use egui::{CursorIcon, Key, Pos2, Rect, pos2, vec2};
     use workspace_rs::style::phosphor;
@@ -1089,7 +1120,7 @@ pub mod select {
 /// Filterable combobox / command palette popover (`combobox::{Props, State, Layout, Output, Item}`).
 ///
 /// Combines a focused top search [`text_input`](crate::controls::text_input) with
-/// a live-filtered [`option_list`](crate::containers::overlay::option_list) and
+/// a live-filtered [`option_list`] and
 /// automatic matched-substring highlighting. Typing never loses focus while
 /// `↑`/`↓`/`Home`/`End` rove the results list; `Enter` activates the highlighted
 /// match; `Esc` clears a non-empty query first and dismisses when empty.
@@ -1107,7 +1138,7 @@ pub mod combobox {
     const DEFAULT_MAX_LIST_HEIGHT: f32 = 256.0;
     const DIVIDER_GAP: f32 = Space::S4.pts();
 
-    /// One searchable option inside a [`combobox`].
+    /// One searchable option inside a [`super::combobox`].
     #[derive(Clone, Copy, Debug)]
     pub struct Item<'a> {
         pub id: usize,
@@ -1660,7 +1691,7 @@ pub mod inline {
     const DEFAULT_WIDTH: f32 = 276.0;
     const DEFAULT_MAX_HEIGHT: f32 = 240.0;
 
-    /// One command or completion entry in an [`inline`] caret picker.
+    /// One command or completion entry in an [`super::inline`] caret picker.
     #[derive(Clone, Copy, Debug)]
     pub struct InlineItem<'a> {
         pub id: usize,
@@ -1886,7 +1917,7 @@ pub mod inline {
         pub match_count: usize,
     }
 
-    /// Strip only the keys owned by an open [`inline`] picker so a host editor
+    /// Strip only the keys owned by an open [`super::inline`] picker so a host editor
     /// can safely receive every other key and typed character in the same frame.
     pub fn strip_consumed_keys(input: &FrameInput) -> FrameInput {
         let mut out = input.clone();

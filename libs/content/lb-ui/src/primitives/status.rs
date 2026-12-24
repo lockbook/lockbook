@@ -1,8 +1,31 @@
-//! Tier 1 Status & Feedback atoms: [`badge`], [`paint_status_dot`],
-//! [`paint_progress_bar`], [`paint_spinner`], and [`paint_spinner_delayed`].
+//! Quiet-at-rest status dots, tinted pills, progress bars, and delayed spinners.
 //!
-//! Pure 2-phase (measure -> paint) display atoms — zero interaction state —
-//! designed to be composed by sync indicators, tier tags, and live Presence.
+//! # Goals & Challenges
+//!
+//! Sync health, quota usage, badges, and loading indicators need to stay legible
+//! at a glance without turning the chrome into a dashboard of flashing lights.
+//! Short local operations also shouldn't flash a spinner for two frames before
+//! finishing.
+//!
+//! # Approach
+//!
+//! Use quiet tinted pill badges (tint_fill + ink, upgrading to a crisp 1pt
+//! border in High Contrast) with optional 6pt status dots or 12pt icons across
+//! six semantic tones. Progress bars use rounded pill tracks with solid fills,
+//! and paint_spinner_delayed honors Motion's 160ms grace period—sleeping via
+//! invalid_after until work actually takes noticeable time.
+//!
+//! # Implementation
+//!
+//! Pure 2-phase (measure -> paint) display atoms with zero interaction state:
+//! badge::{Props, Layout, measure, layout, paint}, paint_status_dot,
+//! paint_progress_bar, paint_spinner, and paint_spinner_delayed.
+//!
+//! ```ignore
+//! let props = badge::Props::new("Synced", status::Tone::Success).with_dot();
+//! let lay = badge::layout(&props, origin, m);
+//! badge::paint(&props, &lay, cs, p);
+//! ```
 
 use std::f32::consts::TAU;
 

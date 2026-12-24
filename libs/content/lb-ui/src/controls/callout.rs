@@ -1,10 +1,33 @@
-//! Tier 2 Feedback & Quiet Surfaces: [`callout`] (with [`empty_state`]),
-//! [`toast`], and [`property_sheet`].
+//! Accent-rail callouts, empty states, Presence-animated toasts, and tonal property sheets.
 //!
-//! `callout::*` is also re-exported at this module root so both
-//! `controls::callout::{Props, State, Layout, Output}` and
-//! `controls::callout::{callout, empty_state, toast, property_sheet}` work
-//! cleanly with module-scoped naming.
+//! # Goals & Challenges
+//!
+//! Status notices, blank views, transient confirmations, and file-metadata
+//! tables need to communicate clearly without looking like heavy alert boxes or
+//! interrupting reading flow. Narrow containers also need callout actions to
+//! wrap cleanly instead of crushing prose.
+//!
+//! # Approach
+//!
+//! Inline callouts use a tinted surface anchored by a 3pt solid tone rail and
+//! automatically stack their action button below body copy when width drops
+//! below 200pt. EmptyState centers an icon plate, heading, description, and
+//! primary action inside any viewport. Toast wraps an elevated pill with
+//! Presence entrance/exit, Undo action, and optional progress bar. PropertySheet
+//! renders a quiet tonal key/value card with click-to-copy checkmark feedback.
+//!
+//! # Implementation
+//!
+//! Four composable submodules (callout, empty_state, toast, property_sheet)
+//! reuse Tier 1 Button, Status Tone, and Presence while maintaining zero-CPU
+//! idle invalidation.
+//!
+//! ```ignore
+//! let props = callout::Props::new(Tone::Warning, "Offline changes pending")
+//!     .body("3 notes will sync automatically.").with_default_icon().action_label("Retry");
+//! let lay = callout::layout(&props, origin, width, m);
+//! callout::paint(&state, &props, &lay, cs, p);
+//! ```
 
 pub use self::callout::{
     Layout, Output, Props, State, empty_state, handle_input, handle_input_focused, layout,
@@ -877,7 +900,7 @@ pub mod toast {
         p: &mut PaintCtx<'_>,
     ) {
         p.with_presence(&state.presence, |p| {
-            paint_card(p, layout.rect, layout.radius, SurfaceGround::Elevated.fill(cs), false, cs);
+            paint_card(p, layout.rect, layout.radius, SurfaceGround::Elevated.fill(cs), cs);
 
             let (_, _, ink, solid) = props.tone.colors(cs);
             if let Some(c) = layout.indicator_center {

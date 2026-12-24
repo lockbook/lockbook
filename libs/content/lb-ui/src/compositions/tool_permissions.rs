@@ -1,26 +1,51 @@
-//! Tier 4 `tool_permissions` composition (`ComponentId::ToolPermissions`).
+//! Grouped 3-way (Allow / Ask / Deny) policy matrix for the lb.* TypeScript API with mixed-group summaries and mobile-first stacking.
 //!
-//! Mobile-first & desktop-native permission matrix for Lockbook's `lb.*`
-//! TypeScript agent API. Each method maps 1:1 to a logical `lb-rs` capability
-//! with a 3-way [`Policy`] (`Allow` / `Ask` / `Deny`), organized into
-//! collapsible capability groups:
+//! # Goals & Challenges
 //!
-//! - **No awkward indeterminate 4th state on a 3-way segmented bar**: group
-//!   headers show a compact [`picker::select`] summary trigger (`Allow`, `Ask`,
-//!   `Deny`, or an explicit count like `1 Allow · 3 Ask` / `Mixed`) that snaps
-//!   the whole group in one tap, while clicking the row body expands the 1:1
-//!   `lb.*` functions underneath.
-//! - **Single-function groups** (like `Delete` → `lb.delete`) render directly
-//!   as a flat row with an inline 3-way [`segmented`] control — no redundant
-//!   chevron or mixed state.
-//! - **Adaptive mobile layout** (`width < 430pt`): child rows stack their
-//!   description above a full-width, thumb-friendly 3-way `Allow | Ask | Deny`
-//!   bar so nothing ever clips at `390pt`.
-//! - **Hard security floor**: an optional footer reminds users that private
-//!   keys and recovery phrases are never exposed to agents.
+//! Lockbook's TypeScript agent API maps 1:1 onto logical lb-rs capabilities,
+//! each needing an Allow, Ask, or Deny policy (plus an is_admin-gated section).
+//! Users shouldn't have to scroll 25 raw toggles on a 390pt phone screen, nor
+//! fight a confusing indeterminate 4th state on a 3-way segmented bar when
+//! functions inside a group have mixed settings.
 //!
-//! Follows Lockbook's strict 3-phase split (`handle_input` → `layout` →
-//! `paint_body` + `paint_overlays`) with pure `ColorSystem` tokens.
+//! # Alternatives Considered
+//!
+//! Putting a 3-way Allow/Ask/Deny segmented control directly on each group
+//! header forces an awkward indeterminate state whenever children disagree and
+//! cramps mobile row labels.
+//!
+//! Showing a compact summary pill on multi-function group headers (`Allow`,
+//! `Ask`, `Deny`, or explicit counts like `1 Allow · 3 Ask` / `Mixed`) that
+//! opens a 3-choice bulk menu, flattening single-function groups like `Delete`,
+//! and stacking full-width segmented bars on mobile keeps every state
+//! unambiguous.
+//!
+//! # Approach
+//!
+//! Group logical lb.* methods into scannable 1-line collapsible sections on a
+//! borderless raised surface card (gaining a 1pt border in High Contrast).
+//! Multi-function headers separate row-tap expand/collapse from a right-aligned
+//! pill trigger (`[ • Allow ⌄ ]`, `[ •• 1 Allow · 3 Ask ⌄ ]`) with policy dots
+//! inside the pill opening a 1-line bulk menu (`Allow all`, `Ask for all`, `Deny
+//! all`, unchecked when mixed). Single-function groups skip the chevron
+//! entirely. Expanded child rows show plain-English 1-line descriptions,
+//! stacking a thumb-friendly full-width `Allow | Ask | Deny` bar below 430pt. A
+//! permanent footer anchors the hard security floor (private keys and recovery
+//! phrases are never toggleable).
+//!
+//! # Implementation
+//!
+//! Pure 3-phase handle_input -> layout -> paint_body + paint_overlays keeps
+//! group bulk popovers floating above ScrollView clips, matches per-corner card
+//! radii on top/bottom hover washes, and computes GroupSummary purely from child
+//! policies.
+//!
+//! ```ignore
+//! let out = tool_permissions::handle_input(&mut state, &props, lay.as_ref(), input);
+//! let lay = tool_permissions::layout(&state, &props, origin, width, m);
+//! tool_permissions::paint_body(&state, &props, &lay, cs, p);
+//! tool_permissions::paint_overlays(&state, &props, &lay, cs, p);
+//! ```
 
 use egui::{CornerRadius, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;
@@ -872,7 +897,7 @@ pub fn paint_body(
     let hc = cs.contrast == Contrast::High;
 
     // Borderless elevated card with Contact shadow in Standard mode; automatic 1pt border in High Contrast.
-    paint_card(p, layout.rect, radius, SurfaceGround::Elevated.fill(cs), false, cs);
+    paint_card(p, layout.rect, radius, SurfaceGround::Elevated.fill(cs), cs);
 
     let divider_pad = if layout.compact_width { Space::S12.pts() } else { Space::S16.pts() };
     let last_group_idx = props.groups.len().saturating_sub(1);

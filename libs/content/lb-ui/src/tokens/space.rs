@@ -1,6 +1,32 @@
-//! 4pt-base spacing scale, Soft corner radii, and stable content centering.
+//! Standard 4pt spacing ramp and Soft concentric corner radii.
 //!
-//! Pure geometric tokens — zero `egui::Ui` coupling.
+//! # Goals & Challenges
+//!
+//! Gaps, padding, and rounded corners need to look sharp on both normal and
+//! scaled displays and line up with our icons and text. Lockbook's older 5pt
+//! scale landed on half-pixels at 1.5x scaling and didn't match 16/20/24pt
+//! icons. Corners also need to feel softer than sharp developer tools without
+//! looking bubbly, and nested boxes shouldn't clash at the corners.
+//!
+//! # Approach
+//!
+//! Use a standard 4pt spacing scale (plus a 2pt nudge for tight pairs) that
+//! lines up cleanly with 16/20/24pt icons and 20/24pt text lines. Corner radii
+//! grow gently with control height—6pt for compact controls, 8pt for default,
+//! 10pt for large, and 12pt for cards and sheets. When a box sits inside another
+//! rounded box, its radius shrinks by the padding between them (down to 4pt) so
+//! the curves stay parallel.
+//!
+//! # Implementation
+//!
+//! Spacing and corner sizes live as plain numbers and helpers with no UI
+//! framework dependencies, so layout math stays simple and repeatable.
+//!
+//! ```ignore
+//! let pad = Insets::vh(Space::S8.pts(), Space::S16.pts());
+//! let radius = Radii::control(34.0); // 8pt
+//! let inner = Radii::inner(Radii::SURFACE, Space::S8.pts()); // 4pt
+//! ```
 
 use egui::{Rect, pos2};
 

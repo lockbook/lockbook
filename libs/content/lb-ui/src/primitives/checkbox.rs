@@ -1,23 +1,36 @@
-//! Lockbook's core 3-phase `checkbox` primitive (`checkbox::{Props, State, Layout, Output}`)
-//! matched to the markdown editor's task checkbox motion and geometry.
+//! Tri-state editor-matched checkbox with spring pop, checkmark draw-in, and focus halo.
 //!
-//! Built strictly from Tier 0 Foundations (`color`, `space`, `typography`,
-//! `surface`) and Tier 1 `layout` + `interact` + `focus`:
-//! - **Three check states**: [`CheckState::Unchecked`], [`CheckState::Checked`],
-//!   and [`CheckState::Indeterminate`] (`Unchecked <-> Checked`,
-//!   `Indeterminate -> Checked`).
-//! - **Editor-matched motion** (`CheckboxAnim` / `CheckboxLook`): press shrink
-//!   (`0.90x`), overshoot pop (`0.90 -> 1.10 -> 1.00` over `220ms`), centered
-//!   fill bloom (`140ms`), delayed progressive checkmark/dash draw-in (`40ms`
-//!   delay), collapsing uncheck fill, and faint hover ghost checkmark — sampled
-//!   purely at `PaintCtx::time` with exact `valid_until` invalidation so idle
-//!   frames consume zero CPU.
-//! - **Zero ad-hoc color math**: every border, fill, checkmark ink, ghost
-//!   preview, and disabled color resolves directly from [`ColorSystem`].
-//! - **Strict 3-phase split**:
-//!   - Input (`checkbox::handle_input` / `handle_input_focused`): `&mut State`
-//!   - Measure & Layout (`checkbox::measure` / `layout` / `layout_in`): pure `&`
-//!   - Paint (`checkbox::paint`): pure `&State`, `&Layout`
+//! # Goals & Challenges
+//!
+//! Checkboxes appear across Lockbook's task lists, artifact import drawers, and
+//! settings forms. They should share the exact tactile feel of the markdown
+//! editor's task checkbox—press shrink, spring overshoot pop, centered fill
+//! bloom, progressive checkmark draw-in, and faint hover ghost preview—while
+//! supporting tri-state indeterminate parents, keyboard activation, and crisp
+//! High Contrast boundaries.
+//!
+//! # Approach
+//!
+//! Model the checkbox as a strict 3-phase primitive (checkbox::{Props, State,
+//! Layout, Output}) with a 16pt box (4pt radius) inside a 24pt hit row.
+//! CheckboxAnim stores a closed-form transition timestamp updated only during
+//! input and sampled purely during paint via valid_until, so idle checkboxes
+//! consume zero frames. Every border, fill, checkmark ink, ghost preview, and
+//! disabled token resolves strictly from ColorSystem roles.
+//!
+//! # Implementation
+//!
+//! Unchecked boxes draw a crisp 1pt neutral.border_strong outline that shifts
+//! toward accent on hover with a faint ghost checkmark. Checking runs the 220ms
+//! pop and 140ms fill/draw curves; unchecking collapses the fill over 140ms
+//! while preserving the outgoing check or indeterminate dash.
+//!
+//! ```ignore
+//! let props = checkbox::Props::new(state).label("Sync offline");
+//! let out = checkbox::handle_input_focused(&mut cb, &props, lay.as_ref(), focused, act, input);
+//! if out.toggled { state = out.next_state; }
+//! checkbox::paint(&cb, &props, &lay, cs, p);
+//! ```
 
 use egui::emath::GuiRounding as _;
 use egui::emath::easing::{back_out, cubic_in, cubic_out};

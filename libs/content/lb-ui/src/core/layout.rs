@@ -1,18 +1,54 @@
-//! Pure parent-partitioning geometry helpers.
+//! Parent-owned layout trees, component-specific measurement, and partitioning math.
 //!
-//! Layout discipline (component-specific, parent-owned geometry):
-//! 1. **Component-specific measure/layout faces**: no universal `Offer`
-//!    constraint solver. Intrinsic controls expose `measure` / `layout_in`,
-//!    width-forced rows and text blocks take a width, viewports take a `Rect`,
-//!    and overlays take an anchor + viewport.
-//! 2. **Parent owns the typed `Layout` tree**: `layout(&self, ...) -> MyLayout`
-//!    is pure `&self` and returns placed rects + shaped text as plain data held
-//!    by the host between frames (atomic consistency, zero stale `self.rect`
-//!    caches, disjoint `&mut self` + `&Layout` loans during input).
-//! 3. **Back-to-front paint, front-to-back input**: disjoint partitions live as
-//!    struct fields; overlapping layers live in one canonical back-to-front
-//!    order walked forward in `paint` and reversed in `handle_input` with
-//!    [`crate::core::FrameInput::occlude_pointer`] / `occlude_all`.
+//! # Goals & Challenges
+//!
+//! Immediate-mode UIs often paint a child before knowing how big its neighbors
+//! are, which leads to one-frame flicker, right-alignment jumps, and hit-testing
+//! that drifts out of sync with what's on screen. Meanwhile, per-widget cached
+//! rects invite stale ghost hits whenever a modal closes or a panel hides.
+//!
+//! # Alternatives Considered
+//!
+//! A universal Offer or flexbox protocol pretends every widget negotiates space
+//! the same way, when buttons have discrete heights, file rows take a forced
+//! width, text blocks derive height from width, scroll views fill a viewport,
+//! and popovers anchor-flip.
+//!
+//! Storing rects inside widgets forces mutation during layout and causes Rust
+//! dual-borrow conflicts when hit-testing while mutating state.
+//!
+//! Parent-owned typed Layout trees with component-specific measurement keep
+//! layout and paint pure &self, guarantee atomic frame consistency, and match
+//! each widget's real geometry.
+//!
+//! # Approach
+//!
+//! Each component exposes the exact layout face its geometry speaks
+//! (Button::measure / layout_in, width-forced rows, viewport-filling containers,
+//! anchored overlays) and returns a plain Layout struct owned by its parent. The
+//! host retains last_layout between frames and threads sub-layouts back down
+//! hierarchically so handle_input gets disjoint &mut self and &Layout loans.
+//!
+//! Disjoint siblings live as struct fields partitioned with col_place,
+//! row_place, and pad. Overlapping layers (popovers, sticky headers, modals)
+//! live in one canonical back-to-front list—walked forward in paint and reversed
+//! in handle_input with FrameInput::occlude_* so paint and hit order never
+//! drift.
+//!
+//! # Implementation
+//!
+//! core::layout stays intentionally thin: pure Rect arithmetic (Size, Insets,
+//! pad, center_in, col_place, row_place). Each component module names its
+//! recurring types unqualified (button::Layout, editor::Layout, sidebar::Layout)
+//! rather than repeating prefixes. Clipped viewports pair PaintCtx::with_clip
+//! with FrameInput::occlude_outside so off-screen rows never catch clicks.
+//!
+//! ```ignore
+//! let rows = col_place(pad(viewport, Insets::uniform(Space::S12.pts())), Space::S8.pts(), &[Slot::Fixed(34.0), Slot::Grow(1.0)]);
+//! let btn: button::Layout = button::layout_in(&props, rows[0], m);
+//! // Paint back->front: base, then overlays.iter()
+//! // Input front->back: overlays.iter().rev() with input.occlude_*()
+//! ```
 
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 

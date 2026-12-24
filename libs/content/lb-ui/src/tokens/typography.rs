@@ -1,8 +1,33 @@
-//! Five UI typographic roles, Glyphon shaping during `layout()`, and
-//! zero-reshape colorized painting during `paint()`.
+//! Five UI text roles in platform UI sans + monospace, 12pt floor.
 //!
-//! All UI chrome stays in the platform UI sans (plus monospace for machine
-//! data); the markdown editor owns the user's Note font separately.
+//! # Goals & Challenges
+//!
+//! UI text needs clear hierarchy without dozens of nearly identical styles, and
+//! a user's note font should never spill into buttons or sidebars. Earlier
+//! 11–12.5pt labels felt tiny next to modern desktop apps. Centering text by its
+//! full line box also looked slightly off inside buttons because the empty space
+//! above and below letters isn't even.
+//!
+//! # Approach
+//!
+//! Stick to five UI styles in the system sans font plus monospace: Title
+//! (24/28), Heading (16/20), Body (14/20), Caption (12/16), and Mono (12/16),
+//! with nothing smaller than 12pt. Instead of adding more sizes, we create
+//! hierarchy with three text colors (primary, secondary, muted) and two weights
+//! (regular and bold). Labels are centered using real letter height rather than
+//! the outer line box.
+//!
+//! # Implementation
+//!
+//! Each label is laid out once through Lockbook's Glyphon text shaper, saving
+//! its real baseline and letter height so painting only applies color without
+//! reshaping.
+//!
+//! ```ignore
+//! let label = shape_role(m, TextRole::Body, None, "Save", 240.0, 1);
+//! let top = label.metrics.box_top_for_optical_center(center_y);
+//! label.paint_at(p, pos2(x, top), Ink::Primary.resolve(cs));
+//! ```
 
 use egui::{Color32, Pos2, Rect, pos2};
 use workspace_rs::widgets::{GlyphonLabel, ShapedLabel, TextOverflow};

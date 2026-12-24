@@ -1,16 +1,33 @@
-//! Tier 3 `scroll` container (`ComponentId::ScrollView`,
-//! `scroll::{Props, State, Layout, Output}`).
+//! 1:1 wheel/trackpad scroller with open-edge fade masks, OnHover bar, and scroll_into_view.
 //!
-//! 1:1 wheel/trackpad vertical scroll container with:
-//! - Strict 3-phase split: [`handle_input`] (`&mut State`) -> [`layout`] (`&`)
-//!   -> [`paint_clipped`] / [`paint_chrome`] (`&`).
-//! - Open-edge fade masks (`fade_edges`) that ramp smoothly as content scrolls
-//!   past the top or bottom edge.
-//! - Sleek rounded floating OnHover vertical scrollbar with thumb drag and
-//!   track jump-scroll, driven by a closed-form [`AnimChannel`] (zero CPU when
-//!   settled).
-//! - [`State::scroll_into_view`] for keyboard-roving lists like
-//!   [`crate::containers::overlay::option_list`].
+//! # Goals & Challenges
+//!
+//! Lists, menus, sidebars, and inspector panels must scroll 1:1 with macOS
+//! trackpads without stealing space for permanent scroll gutters, while still
+//! signaling when more content sits above or below and never letting
+//! scrolled-off rows receive phantom clicks.
+//!
+//! # Approach
+//!
+//! Clip children to the viewport rect while masking pointer input outside it via
+//! child_input. Open edges blend smoothly into the enclosing SurfaceGround with
+//! soft 16pt vertical fade masks whenever content extends past the top or bottom
+//! edge. A 6pt floating pill scrollbar fades in on hover or scroll via a
+//! closed-form spring, supports direct thumb dragging and track jump-scroll, and
+//! exposes scroll_into_view for keyboard roving lists.
+//!
+//! # Implementation
+//!
+//! handle_input updates offset, thumb drag, and scrollbar spring opacity; layout
+//! computes clipped viewport and thumb geometry; paint_clipped draws scrolled
+//! children and paint_chrome overlays edge fades and scrollbar chrome.
+//!
+//! ```ignore
+//! let props = scroll::Props::new(viewport.height(), content_h);
+//! let out = scroll::handle_input(&mut sc, &props, lay.as_ref(), input);
+//! scroll::paint_clipped(&lay, p, |p| paint_rows(p));
+//! scroll::paint_chrome(&sc, &props, &lay, SurfaceGround::Canvas, cs, p);
+//! ```
 
 use egui::{Color32, CursorIcon, Mesh, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
