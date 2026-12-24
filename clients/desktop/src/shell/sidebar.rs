@@ -14,6 +14,7 @@ use workspace_rs::style::layout::PadContent;
 use workspace_rs::tab::Destination;
 
 use lb_ui::primitives::button::{Size as ButtonSize, Variant as BtnVariant};
+use lb_ui::primitives::status::Tone as StatusTone;
 use lb_ui::tokens::{Space, SurfaceGround, Weight};
 
 use crate::components::domain::footer;
@@ -21,14 +22,15 @@ use crate::components::domain::import_card::ImportCard;
 use crate::components::domain::nudge_card::NudgeCard;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::controls::MenuEntry,
-    kit::feedback::{StatusTone, paint_spinner, paint_status_dot},
     kit::file_icons::FileIcon,
     kit::file_row::{FileRow, FileRowState},
     kit::sidebar::SidebarAnim,
 };
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
-use crate::components::foundation::ui_host::{activated, show_icon_button};
+use crate::components::foundation::ui_host::{
+    activated, paint_spinner, paint_status_dot, show_icon_button,
+};
 use crate::components::{
     LIST_PAD, Space as OldSpace, Spacer, Theme, phosphor, show_sync_footer, show_tree, ui_width,
     with_h_pad,
@@ -767,15 +769,12 @@ pub fn show_collapsed_rail(
             .rect_filled(dot_r, ds.el().corner.control_radius(btn_sz), hov_fill);
     }
     if footer::is_syncing(app) {
-        let now = ui.ctx().input(|i| i.time);
-        ui.ctx().request_repaint();
         paint_spinner(
-            ui.painter(),
+            ui,
             dot_r.center(),
             5.0,
-            now,
             ds.cs.success().solid,
-            ds.cs.neutral.border_subtle,
+            Some(ds.cs.neutral.border_subtle),
         );
     } else {
         let (tone, ring) = footer::status_tone(app);
@@ -783,7 +782,7 @@ pub fn show_collapsed_rail(
             ui.painter()
                 .circle_filled(dot_r.center(), 3.5, ds.cs.neutral.text_muted);
         } else {
-            paint_status_dot(ui.painter(), dot_r.center(), 3.5, &ds.cs, tone, ring, None);
+            paint_status_dot(ui, dot_r.center(), 3.5, tone, &ds.cs, ring);
         }
     }
     if !footer::is_popover_open(app) {

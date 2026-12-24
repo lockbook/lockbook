@@ -13,10 +13,12 @@ use egui::{
 };
 use lb_ui::tokens::TextRole;
 
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::ui_host::show_segmented;
 use crate::components::{
     Button, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, centered_sheet_origin, control_height,
-    phosphor, plate_content_shadow, segmented, sense_click, sheet_band_centered, sheet_dim,
-    sheet_panel_fit, sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
+    phosphor, plate_content_shadow, sense_click, sheet_band_centered, sheet_dim, sheet_panel_fit,
+    sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
 };
 
 use super::ShellApp;
@@ -74,8 +76,18 @@ pub fn show_backup_key(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue
                     BackupKeyTab::Qr => 0usize,
                     BackupKeyTab::Phrase => 1usize,
                 };
-                sheet_band_centered(ui, control_height(), |ui| {
-                    if segmented(ui, t, &["QR code", "24 words"], &mut seg).changed() {
+                let ds = DesktopDs::resolve(ui.ctx());
+                sheet_band_centered(ui, lb_ui::controls::value::segmented::HEIGHT_COMPACT, |ui| {
+                    if show_segmented(
+                        ui,
+                        ui.make_persistent_id("backup_key_seg"),
+                        &["QR code", "24 words"],
+                        &mut seg,
+                        true,
+                        &ds.cs,
+                    )
+                    .changed()
+                    {
                         let next = if seg == 0 { BackupKeyTab::Qr } else { BackupKeyTab::Phrase };
                         queue.push(A::BackupKeySetTab(next));
                     }

@@ -9,6 +9,7 @@ pub use workspace_rs::style::{chrome, color, interact, layout, space, spacer, ty
 pub use workspace_rs::style::{overlay, tree_metrics};
 
 pub mod ds;
+pub mod menu;
 pub mod style;
 pub(crate) mod text_paint;
 pub mod ui_host;

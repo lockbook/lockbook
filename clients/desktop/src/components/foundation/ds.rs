@@ -21,17 +21,15 @@ use lb_ui::tokens::{
     Accent, ColorSystem, Contrast, Hue, Space, SurfaceGround, TextRole, ThemeSeed, Weight,
 };
 
-use kit::controls::{
-    ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, MenuSwatch, SettingsGroup, SwatchCue,
-    SwatchLayout, SwatchShape, ValueInk, measure_menu_height, menu_width, normalize_menu_entries,
-    paint_menu_at,
+use super::menu::{
+    MenuEntry, MenuSwatch, measure_menu_height, menu_width, normalize_menu_entries, paint_menu_at,
 };
 use kit::dnd::{DndStyle, DragGlowStyle};
 use kit::elements::{
-    CornerStyle, DesignElements, FileIconPalette, FocusRingStyle, GlowLift, KbdStyle, MotionAttack,
-    PressFeel, SelectionBorder, StackStagger, SurfaceBorder, SurfaceShadow, SurfaceStyle,
+    CornerStyle, DesignElements, FileIconPalette, FocusRingStyle, GlowLift, KbdStyle,
+    ListGrouping, MotionAttack, PressFeel, SelectionBorder, StackStagger, SurfaceBorder,
+    SurfaceShadow, SurfaceStyle,
 };
-use kit::feedback::{CalloutStyle, FeedbackStyle, ProgressShape};
 use kit::file_icons::FileIcon;
 use kit::file_row::{
     FileStyle, IndentGuides, PresenceAvatar, StickySeparator, StickySurface, SubtitleGap,
@@ -65,8 +63,6 @@ pub struct DesktopDs {
     pub input: InputStyle,
     pub file: FileStyle,
     pub sidebar: SidebarStyle,
-    pub controls: ControlStyle,
-    pub feedback: FeedbackStyle,
     pub overlays: OverlayStyle,
     pub scroll: ScrollStyle,
     pub dnd: DndStyle,
@@ -140,26 +136,6 @@ impl DesktopDs {
             if is_dark { StickySurface::Elevated } else { StickySurface::MatchGround };
         let sticky_separator = StickySeparator::ShadowAndRule;
 
-        let controls = ControlStyle {
-            value_ink: ValueInk::Accent,
-            settings_group: SettingsGroup::Tiles,
-            swatch_layout: SwatchLayout::Row,
-            swatch_shape: SwatchShape::Dot,
-            swatch_cue: SwatchCue::Plate,
-            // Intentional product override over lab's older `Muted`: every context
-            // menu item receives a consistent icon so menus never look half-iconed.
-            menu_icons: MenuIconStyle::Full,
-            menu_check: kit::controls::MenuCheck::Row,
-            menu_motion: MenuMotion::Paper,
-            ..ControlStyle::default()
-        };
-
-        let feedback = FeedbackStyle {
-            progress_shape: ProgressShape::Medium,
-            callout: CalloutStyle::AccentRail,
-            ..FeedbackStyle::default()
-        };
-
         let overlays = OverlayStyle {
             tooltip_surface: TooltipSurface::Matched,
             scrim: ScrimStyle::Quiet,
@@ -187,7 +163,7 @@ impl DesktopDs {
             selection_border,
             glow_lift: GlowLift::Classic,
             surface: SurfaceStyle { border: surface_border, shadow: SurfaceShadow::Contact },
-            list_grouping: controls.settings_group,
+            list_grouping: ListGrouping::Tiles,
             overlay_border: overlays.border,
             scroll,
             scroll_under: sticky_separator,
@@ -214,15 +190,11 @@ impl DesktopDs {
             mask_glyph: MaskGlyph::Asterisk,
             focus_entry: FocusEntry::SelectAll,
         };
-        Self { cs, el, input, file, sidebar, controls, feedback, overlays, scroll, dnd }
+        Self { cs, el, input, file, sidebar, overlays, scroll, dnd }
     }
 
     pub const fn el(&self) -> DesignElements {
         self.el
-    }
-
-    pub fn ctl(&self) -> Ctl<'_> {
-        Ctl::new(&self.cs, self.el, self.input, self.controls).on(self.sidebar_ground())
     }
 
     pub fn sidebar_fill(&self) -> Color32 {
@@ -815,7 +787,7 @@ pub fn show_popup_menu(
 
     let pass = ctx.cumulative_pass_nr();
     let bounds = ctx.content_rect().shrink(6.0);
-    let ctl = ds.ctl();
+    let el = ds.el();
     let norm = normalize_menu_entries(entries);
     if norm.is_empty() {
         close_popup(ctx);
@@ -866,8 +838,7 @@ pub fn show_popup_menu(
     }
 
     let now = ctx.input(|i| i.time);
-    let motion = ds.controls.menu_motion;
-    let dur = motion.duration_secs(ds.el());
+    let dur = if matches!(el.motion_attack, MotionAttack::Instant) { 0.0 } else { 0.140_f32 };
     let u = if dur <= 0.001 {
         1.0
     } else {
@@ -876,23 +847,23 @@ pub fn show_popup_menu(
     if u < 1.0 {
         ctx.request_repaint();
     }
-    let (alpha, dy) = motion.enter_sample(u);
+    let ease = 1.0 - (1.0 - u).powi(4);
+    let (alpha, dy) = (ease, -(1.0 - ease) * 6.0);
 
-    let est_h = measure_menu_height(&norm, ds.controls.menu_density);
+    let est_h = measure_menu_height(&norm);
     let est_w = active.measured_w.max(min_width);
     let base_origin = compute_popup_origin(active.anchor, active.trigger_rect, est_w, est_h, bounds);
     let origin = pos2(base_origin.x, base_origin.y + dy);
 
     let mut clicked = kb_clicked;
     let mut root_rect = Rect::NOTHING;
-    let mut sub_rect: Option<Rect> = None;
 
     Area::new(id.with("ds_popup_area"))
         .order(Order::Foreground)
         .fixed_pos(origin)
         .fade_in(false)
         .show(ctx, |ui| {
-            let actual_w = menu_width(ui, &ctl, &norm, min_width);
+            let actual_w = menu_width(ui, el, &norm, min_width);
             if (actual_w - active.measured_w).abs() > 0.5 {
                 active.measured_w = actual_w;
                 ctx.request_repaint();
@@ -906,20 +877,16 @@ pub fn show_popup_menu(
             if alpha < 0.999 {
                 ui.multiply_opacity(alpha);
             }
-            let out = paint_menu_at(ui, &ctl, id, origin, min_width, &norm, bounds, active.kb_selected);
-            if let Some(sr) = out.submenu_rect {
-                ui.allocate_rect(sr, Sense::click_and_drag());
-            }
+            let out = paint_menu_at(ui, &ds.cs, el, id, origin, min_width, &norm, active.kb_selected);
             if clicked.is_none() {
                 clicked = out.clicked_id;
             }
             root_rect = out.root_rect;
-            sub_rect = out.submenu_rect;
         });
 
     // Absorb wheel scroll while pointer hovers the menu so the list underneath stays put.
     if let Some(ptr) = ctx.pointer_hover_pos() {
-        if root_rect.contains(ptr) || sub_rect.is_some_and(|sr| sr.contains(ptr)) {
+        if root_rect.contains(ptr) {
             ctx.input_mut(|i| {
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             });
@@ -935,9 +902,7 @@ pub fn show_popup_menu(
     let outside_press = !same_pass
         && ctx.input(|i| i.pointer.any_pressed())
         && ctx.pointer_interact_pos().is_some_and(|p| {
-            !root_rect.contains(p)
-                && !sub_rect.is_some_and(|sr| sr.contains(p))
-                && !active.trigger_rect.is_some_and(|tr| tr.contains(p))
+            !root_rect.contains(p) && !active.trigger_rect.is_some_and(|tr| tr.contains(p))
         });
 
     if clicked.is_some() || esc || lost_focus || outside_press {
@@ -978,7 +943,6 @@ mod tests {
         assert_eq!(dark.el().selection_border, SelectionBorder::None);
         assert_eq!(dark.el().motion_attack, MotionAttack::Smooth);
         assert_eq!(dark.el().stack_stagger, StackStagger::Relaxed);
-        assert_eq!(dark.controls.value_ink, ValueInk::Accent);
         assert_eq!(dark.scroll.bar, Scrollbar::OnHover);
         assert_eq!(dark.dnd.glow, DragGlowStyle::AmbientShadow);
         assert_eq!(dark.el().file_icon_palette, FileIconPalette::Accent);

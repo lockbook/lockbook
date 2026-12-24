@@ -22,7 +22,6 @@ use crate::components::domain::pins;
 use crate::components::ds::{
     self, DesktopDs,
     kit::chrome::{indent_guide_hover_alpha, paint_indent_guides},
-    kit::controls::MenuEntry,
     kit::dnd::{
         DragPayload, DropAction, SPRING_FOLDER_DELAY_SECS, paint_drag_preview_card,
         paint_drop_container,
@@ -34,6 +33,7 @@ use crate::components::ds::{
         sticky_layout, viewport_sticky_cap,
     },
 };
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::paint_role;
 use crate::components::{LIST_PAD, Theme, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;

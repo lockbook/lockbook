@@ -48,13 +48,13 @@ use workspace_rs::widgets::image_cache::{ImageKey, ImageState};
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::controls::MenuEntry,
     kit::elements::{SelectionBorder, SurfaceShadow, SurfaceStyle, paint_icon_centered},
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
 };
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::foundation::ui_host::{
     activated, measure_button, show_button, show_button_at, show_icon_button,

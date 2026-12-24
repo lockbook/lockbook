@@ -28,7 +28,7 @@ use super::elements::{
     paint_icon_centered,
 };
 use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon, paint_thread_badge_dot};
-use super::feedback::StatusTone;
+use lb_ui::primitives::status::Tone as StatusTone;
 use super::overlays::{OverlayStyle, show_floating_tooltip};
 
 /// Lightweight live collaborator entry painted in Lockbook's unified `O1` Live Ring Stack.
@@ -1511,13 +1511,14 @@ impl<'a> FileRow<'a> {
                 let ph = 17.0;
                 let pw = (b_sh.width() + 11.0).max(ph);
                 let pr = Rect::from_min_size(pos2(right_edge - pw, cy - ph * 0.5), vec2(pw, ph));
-                ui.painter().rect_filled(pr, ph * 0.5, badge_tone.tint_bg(cs));
+                let (tint_bg, _, ink, _) = badge_tone.colors(cs);
+                ui.painter().rect_filled(pr, ph * 0.5, tint_bg);
                 paint_on_baseline(
                     ui.painter(),
                     &b_sh,
                     pr.center().x - b_sh.width() * 0.5,
                     cy + b_sh.metrics.ascender_h * 0.5,
-                    badge_tone.ink(cs),
+                    ink,
                 );
                 right_edge -= pw + Space::S8.pts();
             }

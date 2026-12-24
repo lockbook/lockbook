@@ -326,7 +326,17 @@ pub(crate) fn show_share(
                 show_lb_text(ui, TextRole::Body, None, "Access", t.neutral_fg_secondary(), 1);
                 ui.add(Spacer::new(Space::Xs));
                 let labels = ["Can edit", "Can view"];
-                if crate::components::segmented(ui, t, &labels, &mut mode_buf).changed() {
+                let ds = crate::components::ds::DesktopDs::resolve(ui.ctx());
+                if crate::components::foundation::ui_host::show_segmented(
+                    ui,
+                    ui.make_persistent_id("share_access_seg"),
+                    &labels,
+                    &mut mode_buf,
+                    true,
+                    &ds.cs,
+                )
+                .changed()
+                {
                     queue.push(A::ShareMode(mode_buf));
                 }
 

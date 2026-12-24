@@ -1,5 +1,5 @@
 //! Transient bottom-of-window toasts backed by Lockbook's Design System
-//! (`DesktopDs` + `kit::overlays` + `kit::feedback::StatusTone`).
+//! (`DesktopDs` + `kit::overlays` + `lb_ui::primitives::status::Tone`).
 //!
 //! - **Non-focusable** (no sticky-field fights).
 //! - **Auto-dismiss** after a short lifetime with a quiet bottom countdown hairline.
@@ -12,14 +12,12 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use crate::components::Theme;
+use lb_ui::controls::callout::callout::default_icon as tone_default_icon;
 use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize};
+use lb_ui::primitives::status::Tone as StatusTone;
 use lb_ui::tokens::{Ink, Space as DsSpace, TextRole};
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::elements::paint_icon_centered,
-    kit::feedback::StatusTone,
-};
+use crate::components::ds::{DesktopDs, kit::elements::paint_icon_centered};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{activated, show_button};
 use super::action::Action;
@@ -283,9 +281,10 @@ impl ToastHost {
                 ToastKind::Error => Ink::Danger,
                 ToastKind::Info => Ink::Primary,
             };
+            let (_, tone_border, tone_ink, tone_solid) = tone.colors(&ds.cs);
             let card_fill = el.surface.card_fill(&ds.cs);
             let card_stroke = match it.kind {
-                ToastKind::Error => Stroke::new(1.0, tone.border_subtle(&ds.cs)),
+                ToastKind::Error => Stroke::new(1.0, tone_border),
                 ToastKind::Info => el.overlay_stroke(&ds.cs),
             };
             let has_action = it.action.is_some();
@@ -333,10 +332,10 @@ impl ToastHost {
                                 paint_icon_centered(
                                     ui.painter(),
                                     ic_r.center(),
-                                    tone.icon(),
+                                    tone_default_icon(tone),
                                     14.5,
                                     el.icon_style,
-                                    tone.ink(&ds.cs),
+                                    tone_ink,
                                 );
                                 let (msg_r, _) = ui.allocate_exact_size(
                                     vec2(msg_sh.width(), row_h),
@@ -390,7 +389,7 @@ impl ToastHost {
                         shapes.push(Shape::rect_filled(
                             bar_r,
                             CornerRadius::same(1),
-                            tone.solid(&ds.cs).gamma_multiply(0.55),
+                            tone_solid.gamma_multiply(0.55),
                         ));
                     }
                     ui.painter().set(bg_idx, Shape::Vec(shapes));

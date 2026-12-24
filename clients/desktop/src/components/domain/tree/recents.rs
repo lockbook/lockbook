@@ -12,11 +12,11 @@ use lb_ui::tokens::{Space, SurfaceGround, TextRole, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::controls::MenuEntry,
     kit::file_row::{FileRow, FileRowState},
     kit::scroll::{Edge, Extent, ScrollView},
     kit::sticky::RowGeom,
 };
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{LIST_PAD, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;

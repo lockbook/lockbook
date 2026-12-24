@@ -1,5 +1,5 @@
 //! The import card above the sync footer backed by Lockbook's Design System
-//! (`DesktopDs` + `kit::feedback::paint_progress_bar` + `lb_ui::primitives::button`).
+//! (`DesktopDs` + `lb_ui::primitives::status` + `lb_ui::primitives::button`).
 
 use std::sync::Arc;
 
@@ -12,16 +12,14 @@ use workspace_rs::import::{JobView, Phase};
 use workspace_rs::style::layout::PadContent;
 
 use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
+use lb_ui::primitives::status::Tone as StatusTone;
 use lb_ui::tokens::{TextRole, Weight};
 
-use crate::components::ds::{
-    self, DesktopDs,
-    kit::elements::paint_icon_centered,
-    kit::feedback::{StatusTone, paint_progress_bar},
-};
+use crate::components::ds::{self, DesktopDs, kit::elements::paint_icon_centered};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{
-    activated, show_button, show_button_at, show_icon_button, show_icon_button_at,
+    activated, paint_progress_bar, show_button, show_button_at, show_icon_button,
+    show_icon_button_at,
 };
 use crate::components::{Space, Theme, TypeRole, phosphor, place_at};
 use crate::shell::action::Action as A;
@@ -125,7 +123,7 @@ impl ImportCard<'_> {
 
     fn measure_parts(&self, ui: &Ui, ds: &DesktopDs, width: f32) -> Metrics {
         let mark = TypeRole::Body.line_height();
-        let bar_h = ds.feedback.progress_shape.bar_height();
+        let bar_h = 6.0;
         let (p, g) = (PAD.pts(), GAP.pts());
         let x_col = if self.running() { 0.0 } else { mark + g };
         let text_w = (width - 2.0 * p - mark - g - x_col).max(1.0);
@@ -176,13 +174,14 @@ impl PadContent for ImportCard<'_> {
         let top = rect.top() + p;
         let left = rect.left() + p;
         let tone = self.tone();
+        let (_, _, tone_ink, _) = tone.colors(&ds.cs);
         paint_icon_centered(
             ui.painter(),
             pos2(left + m.mark * 0.5, top + m.mark * 0.5),
             self.icon(),
             15.0,
             el.icon_style,
-            tone.ink(&ds.cs),
+            tone_ink,
         );
 
         let text_left = left + m.mark + g;
@@ -213,12 +212,10 @@ impl PadContent for ImportCard<'_> {
             let track = Rect::from_min_max(pos2(text_left, y), pos2(rect.right() - p, y + m.bar_h));
             paint_progress_bar(
                 ui,
-                &ds.cs,
-                ds.feedback,
                 track,
-                Some(self.view.fraction.clamp(0.0, 1.0)),
-                Some(StatusTone::Accent),
-                false,
+                self.view.fraction.clamp(0.0, 1.0),
+                StatusTone::Accent,
+                &ds.cs,
             );
             y += m.bar_h;
         }

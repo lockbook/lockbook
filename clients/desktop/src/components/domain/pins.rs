@@ -19,10 +19,10 @@ use lb_ui::tokens::Space;
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::controls::MenuEntry,
     kit::file_row::{FileRow, FileRowState},
     kit::scroll::{Edge, Extent, ScrollView},
 };
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::{LIST_PAD, phosphor, ui_width};
 
 use crate::shell::action::Action;

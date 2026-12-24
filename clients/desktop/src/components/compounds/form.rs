@@ -1,5 +1,5 @@
 //! Settings-style form primitives backed by Lockbook's Design System (`DesktopDs`
-//! + `kit::controls::{switch, checkbox}` and `lb_ui::tokens`).
+//! + `lb_ui` controls via `ui_host` and `lb_ui::tokens`).
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -7,13 +7,13 @@ use egui::{
     TextFormat, Ui, pos2, vec2,
 };
 
-use lb_ui::tokens::{Ink, SurfaceGround, TextRole, Weight};
+use lb_ui::controls::value::switch as lb_switch;
+use lb_ui::primitives::checkbox::{CheckState, Props as CheckboxProps};
+use lb_ui::tokens::{Ink, TextRole, Weight};
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::controls::{CheckState, Ctl, checkbox, switch},
-};
+use crate::components::ds::DesktopDs;
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
+use crate::components::foundation::ui_host::{show_checkbox, show_segmented, show_switch};
 use crate::components::foundation::chrome::control_height;
 use crate::components::foundation::color::Theme;
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
@@ -32,9 +32,9 @@ pub mod metrics {
     pub const PAD_R: Space = Space::Sm;
     pub const PAD_GROUP_Y: Space = Space::Sm;
     pub const DETAIL_GAP: Space = Space::Xs;
-    /// Switch track dimensions matching `kit::controls::switch`.
-    pub const TOGGLE_H: f32 = 22.0;
-    pub const TOGGLE_W: f32 = 38.0;
+    /// Switch track dimensions matching `lb_ui::controls::value::switch`.
+    pub const TOGGLE_H: f32 = lb_switch::ROW_HEIGHT;
+    pub const TOGGLE_W: f32 = lb_switch::TRACK_W;
 }
 
 fn form_row_seq_id(ui: &Ui) -> Id {
@@ -53,23 +53,14 @@ fn form_row_before(ui: &mut Ui) {
     }
 }
 
-// ── Toggle (delegated to `kit::controls::switch`) ───────────────────────────
+// ── Toggle (delegated to `lb_ui::controls::value::switch`) ──────────────────
 
 /// Design System toggle switch. Writes `*on` on click; returns response (`.changed()`).
 pub fn toggle(ui: &mut Ui, _t: &Theme, on: &mut bool) -> Response {
     let ds = DesktopDs::resolve(ui.ctx());
-    let ctl = Ctl::new(&ds.cs, ds.el(), ds.input, ds.controls).on_card();
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
-    let mut changed = false;
-    let inner = ui.scope(|ui| {
-        changed = switch(ui, &ctl, id, on);
-    });
-    let mut resp = inner.response;
-    if changed {
-        resp.mark_changed();
-    }
-    resp
+    show_switch(ui, id, on, &ds.cs)
 }
 
 // ── Group / section ─────────────────────────────────────────────────────────
@@ -287,9 +278,11 @@ pub fn form_toggle_detail(
 pub fn form_segmented(
     ui: &mut Ui, t: &Theme, label: &str, options: &[&str], selected: &mut usize,
 ) -> Response {
+    let ds = DesktopDs::resolve(ui.ctx());
     let mut out = None;
     form_row(ui, t, label, |ui| {
-        out = Some(crate::components::atoms::segmented::segmented(ui, t, options, selected));
+        let id = ui.make_persistent_id(("form_seg", label));
+        out = Some(show_segmented(ui, id, options, selected, true, &ds.cs));
     });
     out.expect("form_row always runs trailing")
 }
@@ -297,9 +290,11 @@ pub fn form_segmented(
 pub fn form_segmented_detail(
     ui: &mut Ui, t: &Theme, label: &str, detail: &str, options: &[&str], selected: &mut usize,
 ) -> Response {
+    let ds = DesktopDs::resolve(ui.ctx());
     let mut out = None;
     form_row_detail(ui, t, label, detail, |ui| {
-        out = Some(crate::components::atoms::segmented::segmented(ui, t, options, selected));
+        let id = ui.make_persistent_id(("form_seg", label));
+        out = Some(show_segmented(ui, id, options, selected, true, &ds.cs));
     });
     out.expect("form_row_detail always runs trailing")
 }
@@ -317,18 +312,17 @@ pub fn form_picker(
 /// DS checkbox + wrapping copy; the whole row toggles (logout / key-backup ack).
 pub fn ack_row(ui: &mut Ui, _t: &Theme, label: &str, on: &mut bool) {
     let ds = DesktopDs::resolve(ui.ctx());
-    let ctl = Ctl::new(&ds.cs, ds.el(), ds.input, ds.controls).on(SurfaceGround::Canvas);
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
     let max_w = ui_width(ui).max(40.0);
     let gap = Space::Sm.pts();
     let text_w = (max_w - 20.0 - gap).max(40.0);
-    let state = if *on { CheckState::Checked } else { CheckState::Unchecked };
+    let cb_props = CheckboxProps::new(CheckState::from_bool(*on));
     let mut toggled = false;
     let resp = ui
         .horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, 0.0);
-            if checkbox(ui, &ctl, id, state, "") {
+            if show_checkbox(ui, id, &cb_props, &ds.cs).changed() {
                 toggled = true;
             }
             let r = ui

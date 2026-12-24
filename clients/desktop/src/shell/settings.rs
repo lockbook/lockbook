@@ -18,15 +18,17 @@
 //! ```
 
 use lb_ui::primitives::button::Props as BtnProps;
-use lb_ui::tokens::{Contrast, Hue, Weight};
+use lb_ui::tokens::{Contrast, Hue, SurfaceGround, Weight};
 
 use crate::components::ds::{
     DesktopDs,
-    kit::controls::{Ctl, Swatch, swatch_group},
+    kit::chrome::SelectionChrome,
     kit::scroll::{Edge, Extent, ScrollView},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
-use crate::components::foundation::ui_host::{activated, show_button};
+use crate::components::foundation::ui_host::{
+    activated, keyboard_focus_visible, show_button,
+};
 use crate::components::{
     Button, FixedPadContent, NavItem, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
     TypeRole, control_height, form_group, form_picker, form_row, form_segmented,
@@ -413,13 +415,12 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             Palette::Magenta,
         ];
         let ds = DesktopDs::resolve(ui.ctx());
-        let ctl = Ctl::new(&ds.cs, ds.el(), ds.input, ds.controls).on_card();
-        let sw_list: [Swatch; 7] = ACCENTS.map(|p| {
+        let sw_list: [egui::Color32; 7] = ACCENTS.map(|p| {
             let sc = match p {
                 Palette::Black | Palette::White => ds.cs.ink_accent,
                 other => ds.cs.hue(Hue::from_palette(other)),
             };
-            Swatch { solid: sc.solid, on_solid: sc.on_solid, tint: sc.tint_fill, ink: sc.ink }
+            sc.solid
         });
         let cur_palette = match t.accent_hue {
             Palette::White => Palette::Black,
@@ -433,9 +434,9 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             ACCENTS.iter().position(|&p| p == cur_palette).unwrap_or(5)
         };
         form_row(ui, t, "Accent", |ui| {
-            if swatch_group(
+            if accent_swatch_group(
                 ui,
-                &ctl,
+                &ds,
                 ui.make_persistent_id("settings_accent_swatches"),
                 &sw_list,
                 &mut hue,
@@ -602,6 +603,60 @@ fn font_list(
 
 /// The font slots by the fonts that fill them, then on request every
 /// installed family; returns the new choice, where `None` is the platform's.
+fn accent_swatch_group(
+    ui: &mut Ui, ds: &DesktopDs, id: Id, swatches: &[egui::Color32], selected: &mut usize,
+) -> bool {
+    const CELL: f32 = 24.0;
+    let el = ds.el();
+    let cs = &ds.cs;
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    let mut changed = false;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+        for n in 0..swatches.len() {
+            let idx = if rtl { swatches.len() - 1 - n } else { n };
+            let solid = swatches[idx];
+            let (cell, _) = ui.allocate_exact_size(vec2(CELL, CELL), Sense::hover());
+            let resp = ui.interact(cell, id.with(idx), Sense::click());
+            let hovered = resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() && *selected != idx {
+                *selected = idx;
+                changed = true;
+            }
+            let active = *selected == idx;
+            let dur = if hovered {
+                el.motion_attack.duration_secs()
+            } else {
+                el.motion_settle.duration_secs()
+            };
+            let hover_t = ui
+                .ctx()
+                .animate_bool_with_time(id.with(("swatch_hover", idx)), hovered, dur);
+            let cell_r = el.corner.control_radius(CELL);
+
+            if active {
+                SelectionChrome::resolve_static(cs, el, SurfaceGround::Elevated, cs.accent())
+                    .paint(ui.painter(), cell, cell_r);
+            } else if hover_t > 0.01 {
+                ui.painter()
+                    .rect_filled(cell, cell_r, cs.neutral.fill_hover.gamma_multiply(hover_t));
+            }
+
+            let r = 6.5 + hover_t;
+            ui.painter().circle_filled(cell.center(), r, solid);
+
+            if resp.has_focus() && keyboard_focus_visible(ui.ctx()) {
+                el.focus_ring.paint(ui.painter(), cell, cell_r, cs);
+            }
+        }
+    });
+    changed
+}
+
 fn text_font_picker(ui: &mut Ui, t: &Theme, chosen: &Option<String>) -> Option<Option<String>> {
     use workspace_rs::font::slot::Slot;
     let slots: Vec<&'static str> = Slot::shown().map(Slot::drawn_family).collect();

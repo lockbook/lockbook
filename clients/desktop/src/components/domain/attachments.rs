@@ -21,18 +21,21 @@ use workspace_rs::show::DocType;
 use workspace_rs::tab::{Destination, Place};
 
 use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
+use lb_ui::primitives::checkbox::{CheckState, Props as CheckboxProps};
+use lb_ui::primitives::status::{Tone as StatusTone, badge as lb_badge};
 use lb_ui::tokens::{TextRole, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::controls::{CheckState, checkbox, switch},
-    kit::feedback::{Badge, StatusTone},
     kit::file_icons::{FileIconVariant, paint_file_icon},
     kit::scroll::{Edge, Extent, ScrollView},
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
-use crate::components::foundation::ui_host::{activated, measure_button, show_button_at};
-use crate::components::{STROKE_HAIRLINE, phosphor, place_at};
+use crate::components::foundation::ui_host::{
+    activated, measure_badge, measure_button, show_badge_at, show_button_at, show_checkbox_at,
+    show_switch_at,
+};
+use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
 use crate::shell::prefs::format_bytes;
@@ -1607,7 +1610,7 @@ fn show_thread_attachments_popover(
 
     let el = ds.el();
     let card_fill = el.surface.card_fill(&ds.cs);
-    let pop_radius = ds::kit::controls::overlay_radius(el);
+    let pop_radius = el.corner.surface_radius();
 
     let area_resp = Area::new(Id::unique("shell_attachments_popover_area"))
         .order(Order::Foreground)
@@ -1766,23 +1769,17 @@ fn show_thread_attachments_popover(
                 );
                 let mut auto_on = auto_attach_embeds;
                 let sw_rect = Rect::from_center_size(
-                    pos2(toggle_rect.right() - 20.0, tcy),
-                    vec2(40.0, 26.0),
+                    pos2(toggle_rect.right() - 18.0, tcy),
+                    vec2(36.0, 24.0),
                 );
-                let ctl = ds.ctl();
-                let (sw_changed, _) = place_at(
+                let sw_changed = show_switch_at(
                     ui,
+                    ui.make_persistent_id(("thread_auto_attach_sw", doc_id)),
                     sw_rect,
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        switch(
-                            ui,
-                            &ctl,
-                            ui.make_persistent_id(("thread_auto_attach_sw", doc_id)),
-                            &mut auto_on,
-                        )
-                    },
-                );
+                    &mut auto_on,
+                    &ds.cs,
+                )
+                .changed();
                 if sw_changed {
                     queue.push(A::SetThreadAutoAttachEmbeds { doc_id, enabled: auto_on });
                 }
@@ -1965,41 +1962,24 @@ fn paint_thread_referenced_row(
 
     let cy = rect.center().y;
     let pad_x = 6.0;
-    let cb_rect = Rect::from_center_size(pos2(rect.left() + pad_x + 10.0, cy), vec2(20.0, 26.0));
-    let mut ctl = ds.ctl();
-    ctl.disabled = !selectable;
-    let cb_state = if is_checked { CheckState::Checked } else { CheckState::Unchecked };
-    let (cb_clicked, _) = place_at(
+    let cb_rect = Rect::from_center_size(pos2(rect.left() + pad_x + 10.0, cy), vec2(20.0, 24.0));
+    let cb_props = CheckboxProps::new(CheckState::from_bool(is_checked)).disabled(!selectable);
+    let cb_clicked = show_checkbox_at(
         ui,
+        ui.make_persistent_id(("thread_ref_cb", doc_id, idx)),
         cb_rect,
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            checkbox(
-                ui,
-                &ctl,
-                ui.make_persistent_id(("thread_ref_cb", doc_id, idx)),
-                cb_state,
-                "",
-            )
-        },
-    );
+        &cb_props,
+        &ds.cs,
+    )
+    .changed();
 
     // Semantic DS status badge(s) on the right.
     let badges = thread_candidate_badges(cand);
     let mut rx = rect.right() - pad_x;
     for badge_kind in badges.iter().rev() {
-        let b = Badge::new(badge_kind.label())
-            .tone(badge_kind.tone())
-            .style(ds.feedback);
-        let bw = b.measure_width(ui, &ds.cs);
-        let bh = Badge::height();
-        let br = Rect::from_center_size(pos2(rx - bw * 0.5, cy), vec2(bw, bh));
-        let _ = place_at(
-            ui,
-            br,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| b.show(ui, &ds.cs, ds.el()),
-        );
+        let props = lb_badge::Props::new(badge_kind.label(), badge_kind.tone());
+        let bw = measure_badge(ui.ctx(), &props).x;
+        let br = show_badge_at(ui, pos2(rx - bw * 0.5, cy), &props, &ds.cs);
         rx = br.left() - 6.0;
     }
 
@@ -2144,7 +2124,7 @@ fn show_attachments_popover(
 
     let el = ds.el();
     let card_fill = el.surface.card_fill(&ds.cs);
-    let pop_radius = ds::kit::controls::overlay_radius(el);
+    let pop_radius = el.corner.surface_radius();
 
     let area_resp = Area::new(Id::unique("shell_attachments_popover_area"))
         .order(Order::Foreground)

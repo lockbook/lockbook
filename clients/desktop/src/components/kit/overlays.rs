@@ -22,16 +22,17 @@ use lb_ui::tokens::{
 
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 
+use lb_ui::controls::callout::callout::default_icon as tone_default_icon;
 use lb_ui::primitives::button as lb_button;
-use crate::components::foundation::ui_host::{activated, show_button, show_icon_button};
+use lb_ui::primitives::status::{Tone as StatusTone, badge as lb_badge};
+use crate::components::foundation::ui_host::{
+    activated, capacity_tone, paint_spinner, paint_status_dot, show_badge, show_button,
+    show_icon_button, show_progress_bar,
+};
 
 use super::chrome::AnimChannel;
 pub use super::elements::OverlayBorder;
 use super::elements::{DesignElements, RevealStyle, paint_icon_centered};
-use super::feedback::{
-    Badge, FeedbackStyle, StatusTone, UsageSegment, paint_spinner, paint_status_dot,
-    paint_usage_bar, progress_bar, usage_legend,
-};
 
 fn paint_hairline(ui: &mut Ui, cs: &ColorSystem, width: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
@@ -485,6 +486,7 @@ fn paint_toast_card_alpha(
     let pad_y = 10.0;
 
     let inverted = ov.toast_surface == ToastSurface::Inverted;
+    let (tone_tint, tone_border, tone_ink, tone_solid) = item.tone.colors(cs);
     let (fill, stroke, title_ink, detail_ink, icon_ink, badge_bg, badge_ink) =
         match ov.toast_surface {
             ToastSurface::ElevatedCard => (
@@ -492,9 +494,9 @@ fn paint_toast_card_alpha(
                 ov.border.stroke(el.surface, cs.neutral.border),
                 cs.neutral.text_primary,
                 cs.neutral.text_secondary,
-                item.tone.ink(cs),
-                item.tone.tint_bg(cs),
-                item.tone.ink(cs),
+                tone_ink,
+                tone_tint,
+                tone_ink,
             ),
             ToastSurface::Inverted => {
                 // High-contrast HUD polarity flip derived from semantic palette tokens.
@@ -503,7 +505,7 @@ fn paint_toast_card_alpha(
                 let sub = fg.lerp_to_gamma(bg, 0.30);
                 let ic = match item.tone {
                     StatusTone::Neutral => fg,
-                    _ => item.tone.solid(cs),
+                    _ => tone_solid,
                 };
                 (
                     bg,
@@ -516,13 +518,13 @@ fn paint_toast_card_alpha(
                 )
             }
             ToastSurface::Tinted => (
-                item.tone.soft_bg(cs),
-                ov.border.stroke(el.surface, item.tone.border_subtle(cs)),
+                tone_tint,
+                ov.border.stroke(el.surface, tone_border),
                 cs.neutral.text_primary,
                 cs.neutral.text_secondary,
-                item.tone.ink(cs),
-                item.tone.tint_bg(cs),
-                item.tone.ink(cs),
+                tone_ink,
+                tone_tint,
+                tone_ink,
             ),
         };
     let (title_ink, detail_ink, icon_ink, badge_ink) = if alpha < 0.999 {
@@ -570,7 +572,7 @@ fn paint_toast_card_alpha(
                 paint_icon_centered(
                     ui.painter(),
                     ir.center(),
-                    item.tone.icon(),
+                    tone_default_icon(item.tone),
                     16.5,
                     el.icon_style,
                     icon_ink,
@@ -743,7 +745,7 @@ fn paint_toast_card_alpha(
             let bar_col = if inverted {
                 title_ink.gamma_multiply(0.45)
             } else {
-                item.tone.solid(cs).gamma_multiply(0.65)
+                tone_solid.gamma_multiply(0.65)
             };
             ui.painter()
                 .with_clip_rect(rect)
@@ -1292,17 +1294,12 @@ pub struct SyncInspectorResponse {
 /// "what's in flight or stuck?", and "what's my next step?" in one calm panel.
 #[allow(clippy::too_many_arguments)]
 pub fn show_sync_inspector(
-    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, fb: FeedbackStyle,
-    mode: SyncInspectorMode, show_diag: &mut bool, width: f32,
+    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, mode: SyncInspectorMode,
+    show_diag: &mut bool, width: f32,
 ) -> SyncInspectorResponse {
     let radius = el.corner.surface_radius();
     let pad = 14.0;
-    let now = ui.ctx().input(|i| i.time);
     let insp_rect_id = ui.make_persistent_id("sync_inspector_hover_rect");
-    let insp_hovered = ui
-        .ctx()
-        .data(|d| d.get_temp::<Rect>(insp_rect_id))
-        .is_some_and(|r| ui.rect_contains_pointer(r));
     let mut clicked_action: Option<&'static str> = None;
 
     let bg_idx = ui.painter().add(Shape::Noop);
@@ -1366,29 +1363,21 @@ pub fn show_sync_inspector(
                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                 let (mr, _) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
                 if mode == SyncInspectorMode::Syncing {
-                    let spin_t = if insp_hovered {
-                        ui.ctx().request_repaint();
-                        now
-                    } else {
-                        0.35
-                    };
                     paint_spinner(
-                        ui.painter(),
+                        ui,
                         mr.center(),
                         6.5,
-                        spin_t,
                         cs.accent().solid,
-                        cs.neutral.border_subtle,
+                        Some(cs.neutral.border_subtle),
                     );
                 } else {
                     paint_status_dot(
-                        ui.painter(),
+                        ui,
                         mr.center(),
                         4.0,
-                        cs,
                         tone,
+                        cs,
                         mode == SyncInspectorMode::Error || mode == SyncInspectorMode::OutOfSpaceOwn,
-                        None,
                     );
                 }
                 ui.vertical(|ui| {
@@ -1415,18 +1404,15 @@ pub fn show_sync_inspector(
                         });
                     });
                     ui.add_space(Space::S8.pts());
-                    progress_bar(ui, cs, fb, w_in, Some(18.4 / 30.0), None, true);
+                    let frac = 18.4 / 30.0;
+                    show_progress_bar(ui, w_in, 6.0, frac, capacity_tone(frac), cs);
                     ui.add_space(Space::S12.pts());
                     ui.horizontal(|ui| {
                         ui.set_width(w_in);
                         paint_role(ui, cs, TextRole::Caption, Ink::Tertiary, None, "@travis · encrypted vault", 170.0, 1);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            Badge::new("PRO")
-                                .tone(StatusTone::Accent)
-                                .mono(true)
-                                .pill(false)
-                                .style(fb)
-                                .show(ui, cs, el);
+                            let props = lb_badge::Props::new("PRO", StatusTone::Accent);
+                            show_badge(ui, &props, cs);
                         });
                     });
                 }
@@ -1435,7 +1421,7 @@ pub fn show_sync_inspector(
                     ui.add_space(Space::S8.pts());
                     paint_inspector_file_row(ui, cs, el, w_in, "demo-recording.mov", "Uploading · 64%", StatusTone::Accent);
                     ui.add_space(Space::S4.pts());
-                    progress_bar(ui, cs, fb, w_in, Some(0.64), Some(StatusTone::Accent), false);
+                    show_progress_bar(ui, w_in, 6.0, 0.64, StatusTone::Accent, cs);
                     ui.add_space(Space::S8.pts());
                     paint_inspector_file_row(ui, cs, el, w_in, "Roadmap Q3.md", "Pushing", StatusTone::Success);
                     paint_inspector_file_row(ui, cs, el, w_in, "Design Review.md", "Pulling", StatusTone::Info);
@@ -1448,34 +1434,7 @@ pub fn show_sync_inspector(
                     paint_inspector_file_row(ui, cs, el, w_in, "Meeting notes.md", "New file", StatusTone::Warning);
                 }
                 SyncInspectorMode::OutOfSpaceOwn => {
-                    let segs = [
-                        UsageSegment {
-                            fraction: 0.72,
-                            tone: StatusTone::Accent,
-                            soft: false,
-                            label: "Synced",
-                            value: "25.4 GB",
-                        },
-                        UsageSegment {
-                            fraction: 0.13,
-                            tone: StatusTone::Warning,
-                            soft: false,
-                            label: "Unsynced",
-                            value: "+4.6 GB",
-                        },
-                        UsageSegment {
-                            fraction: 0.08,
-                            tone: StatusTone::Danger,
-                            soft: false,
-                            label: "Over",
-                            value: "2.4 GB",
-                        },
-                    ];
-                    let uh = fb.progress_shape.usage_height();
-                    let (track, _) = ui.allocate_exact_size(vec2(w_in, uh), Sense::hover());
-                    paint_usage_bar(ui, cs, fb, track, &segs, Some(0.85));
-                    ui.add_space(Space::S8.pts());
-                    usage_legend(ui, cs, w_in, &segs);
+                    show_progress_bar(ui, w_in, 10.0, 1.0, StatusTone::Danger, cs);
                 }
                 SyncInspectorMode::OutOfSpaceShared => {
                     paint_role(
@@ -1638,7 +1597,7 @@ fn paint_inspector_file_row(
     let h = 24.0;
     let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let cy = r.center().y;
-    paint_status_dot(ui.painter(), pos2(r.left() + 4.0, cy), 3.0, cs, tone, false, None);
+    paint_status_dot(ui, pos2(r.left() + 4.0, cy), 3.0, tone, cs, false);
 
     let n_sh = prepare_custom(
         ui.ctx(),
@@ -2061,19 +2020,15 @@ mod tests {
     }
 
     #[test]
-    fn instant_attack_zeroes_overlay_menu_and_progress_motion() {
+    fn instant_attack_zeroes_overlay_motion() {
         use super::super::elements::MotionAttack;
         let mut el = DesignElements::default();
         assert!(OverlayMotion::Paper.duration_secs(el) > 0.0);
         assert!(OverlayMotion::Paper.exit_secs(el) > 0.0);
-        assert!(super::super::controls::MenuMotion::Paper.duration_secs(el) > 0.0);
-        assert!(super::super::feedback::ProgressMotion::Smooth.duration_secs(el) > 0.0);
 
         el.motion_attack = MotionAttack::Instant;
         assert_eq!(OverlayMotion::Paper.duration_secs(el), 0.0);
         assert_eq!(OverlayMotion::Paper.exit_secs(el), 0.0);
         assert_eq!(OverlayMotion::Fade.duration_secs(el), 0.0);
-        assert_eq!(super::super::controls::MenuMotion::Paper.duration_secs(el), 0.0);
-        assert_eq!(super::super::feedback::ProgressMotion::Smooth.duration_secs(el), 0.0);
     }
 }

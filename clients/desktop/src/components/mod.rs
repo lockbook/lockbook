@@ -28,7 +28,7 @@ pub use foundation::{
 
 pub use atoms::{
     Button, Chip, ChipHue, EqualCells, Field, NavItem, PersonRow, PersonTone, icon_button,
-    measure_file_name, paint_file_name, person_row_height, segmented, segmented_h,
+    measure_file_name, paint_file_name, person_row_height,
 };
 
 pub use compounds::{

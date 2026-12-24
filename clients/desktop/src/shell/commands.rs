@@ -14,7 +14,7 @@ use lb_ui::compositions::thread::machine::ThreadCommand;
 use serde::{Deserialize, Serialize};
 use workspace_rs::tab::{Destination, Place};
 
-use crate::components::ds::kit::controls::MenuEntry;
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::phosphor;
 
 use super::action::Action;

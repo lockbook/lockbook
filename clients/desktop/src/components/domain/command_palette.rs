@@ -448,11 +448,7 @@ pub fn show(
         let y = screen.top() + (screen.height() * 0.14).clamp(52.0, 112.0) + dy;
         (w, x, y)
     };
-    let radius = if anchored.is_some() {
-        crate::components::ds::kit::controls::overlay_radius(el)
-    } else {
-        el.corner.surface_radius()
-    };
+    let radius = el.corner.surface_radius();
     let target_label = state
         .snapshot
         .scopes

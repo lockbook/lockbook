@@ -1,5 +1,5 @@
 //! Sidebar sync footer (`F1 · QuietAtRest`) & anchored Sync Popover built on
-//! Lockbook's Design System (`kit::feedback`, `lb_ui::primitives::button`, `kit::overlays`,
+//! Lockbook's Design System (`lb_ui::primitives::{button, status}`, `kit::overlays`,
 //! `lb_ui::tokens`).
 //!
 //! Usage bar stays inside the popover while healthy and surfaces above the
@@ -9,18 +9,17 @@ use egui::{Align2, Area, Color32, Id, Key, Order, Rect, Sense, Stroke, Ui, pos2,
 use lb::model::api::FREE_TIER_USAGE_SIZE;
 use lb::subscribers::status::Status;
 use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
+use lb_ui::primitives::status::{Tone as StatusTone, badge as lb_badge};
 use lb_ui::tokens::{Ink, Space, SurfaceGround, TextRole, Weight};
 
-use crate::components::ds::{
-    self, DesktopDs,
-    kit::feedback::{
-        Badge, StatusTone, paint_progress_bar, paint_spinner, paint_status_dot, progress_bar,
-    },
-};
+use crate::components::ds::{self, DesktopDs};
 use crate::components::foundation::text_paint::{
     paint_custom, paint_on_baseline, paint_role, prepare_custom,
 };
-use crate::components::foundation::ui_host::{activated, show_button, show_icon_button};
+use crate::components::foundation::ui_host::{
+    activated, capacity_tone, paint_progress_bar, paint_spinner, paint_status_dot, show_badge,
+    show_button, show_icon_button, show_progress_bar,
+};
 use crate::components::{phosphor, ui_width};
 
 use crate::shell::ShellApp;
@@ -412,8 +411,12 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             pos2(footer_rect.left() + PAD_X, footer_rect.top() + top),
             vec2((footer_rect.width() - 2.0 * PAD_X).max(0.0), BAR_H),
         );
-        let tone_override = (raw == SyncIndicator::OutOfSpace).then_some(StatusTone::Danger);
-        paint_progress_bar(ui, &ds.cs, ds.feedback, track, Some(frac), tone_override, true);
+        let bar_tone = if raw == SyncIndicator::OutOfSpace {
+            StatusTone::Danger
+        } else {
+            capacity_tone(frac)
+        };
+        paint_progress_bar(ui, track, frac, bar_tone, &ds.cs);
     }
 
     let row_rect = Rect::from_min_size(
@@ -440,9 +443,9 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
 
     let radius = ds.el().corner.control_radius(ROW_H);
     let bg_fill = match raw {
-        SyncIndicator::Offline => StatusTone::Warning.tint_bg(&ds.cs),
+        SyncIndicator::Offline => StatusTone::Warning.colors(&ds.cs).0,
         SyncIndicator::OutOfSpace | SyncIndicator::UpdateRequired | SyncIndicator::SyncError => {
-            StatusTone::Danger.tint_bg(&ds.cs)
+            StatusTone::Danger.colors(&ds.cs).0
         }
         SyncIndicator::Synced | SyncIndicator::Pending | SyncIndicator::Syncing => {
             if hov_t > 0.01 {
@@ -464,14 +467,12 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     let cy = status_rect.center().y;
     let mut x = status_rect.left() + Space::S8.pts();
     if spinning {
-        let now = ui.ctx().input(|i| i.time);
         paint_spinner(
-            ui.painter(),
+            ui,
             pos2(x + 5.0, cy),
             4.75,
-            now,
             ds.cs.success().solid,
-            ds.cs.neutral.border_subtle,
+            Some(ds.cs.neutral.border_subtle),
         );
         x += 17.0;
     } else {
@@ -485,15 +486,15 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             ui.painter()
                 .circle_filled(dot_center, 3.25, ds.cs.neutral.text_muted);
         } else {
-            paint_status_dot(ui.painter(), dot_center, 3.25, &ds.cs, dot_tone, ring, None);
+            paint_status_dot(ui, dot_center, 3.25, dot_tone, &ds.cs, ring);
         }
         x += 14.0;
     }
 
     let msg_ink = match raw {
-        SyncIndicator::Offline => StatusTone::Warning.ink(&ds.cs),
+        SyncIndicator::Offline => StatusTone::Warning.colors(&ds.cs).2,
         SyncIndicator::OutOfSpace | SyncIndicator::UpdateRequired | SyncIndicator::SyncError => {
-            StatusTone::Danger.ink(&ds.cs)
+            StatusTone::Danger.colors(&ds.cs).2
         }
         SyncIndicator::Synced | SyncIndicator::Pending | SyncIndicator::Syncing => {
             if hot { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary }
@@ -626,12 +627,11 @@ fn show_sync_popover(
                         let (mr, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
                         if spinning {
                             paint_spinner(
-                                ui.painter(),
+                                ui,
                                 mr.center(),
                                 5.5,
-                                now,
                                 ds.cs.success().solid,
-                                ds.cs.neutral.border_subtle,
+                                Some(ds.cs.neutral.border_subtle),
                             );
                         } else {
                             let ring = matches!(
@@ -641,13 +641,12 @@ fn show_sync_popover(
                                     | SyncIndicator::SyncError
                             );
                             paint_status_dot(
-                                ui.painter(),
+                                ui,
                                 mr.center(),
                                 3.75,
-                                &ds.cs,
                                 raw.popover_dot_tone(),
+                                &ds.cs,
                                 ring,
-                                None,
                             );
                         }
                         ui.vertical(|ui| {
@@ -757,9 +756,12 @@ fn show_sync_popover(
                             );
                         }
                         ui.add_space(Space::S8.pts());
-                        let tone_override =
-                            (raw == SyncIndicator::OutOfSpace).then_some(StatusTone::Danger);
-                        progress_bar(ui, &ds.cs, ds.feedback, w_in, Some(*frac), tone_override, true);
+                        let bar_tone = if raw == SyncIndicator::OutOfSpace {
+                            StatusTone::Danger
+                        } else {
+                            capacity_tone(*frac)
+                        };
+                        show_progress_bar(ui, w_in, 6.0, *frac, bar_tone, &ds.cs);
                         ui.add_space(Space::S12.pts());
                     }
 
@@ -779,12 +781,11 @@ fn show_sync_popover(
                             false,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            Badge::new(if tier_free { "FREE" } else { "PRO" })
-                                .tone(if tier_free { StatusTone::Neutral } else { StatusTone::Accent })
-                                .mono(true)
-                                .pill(false)
-                                .style(ds.feedback)
-                                .show(ui, &ds.cs, el);
+                            let props = lb_badge::Props::new(
+                                if tier_free { "FREE" } else { "PRO" },
+                                if tier_free { StatusTone::Neutral } else { StatusTone::Accent },
+                            );
+                            show_badge(ui, &props, &ds.cs);
                         });
                     });
 

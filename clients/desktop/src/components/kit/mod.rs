@@ -4,16 +4,13 @@
 #![allow(dead_code)]
 
 pub mod chrome;
-pub mod controls;
 pub mod dnd;
 pub mod elements;
 pub mod emoji_gray;
-pub mod feedback;
 pub mod file_icons;
 pub mod file_row;
 pub mod input;
 pub mod overlays;
 pub mod scroll;
-pub mod select;
 pub mod sidebar;
 pub mod sticky;

@@ -1,16 +1,14 @@
 //! The setup checklist card above the sync footer ("Getting started · 1 / 3" → "2 / 3"),
-//! backed by Lockbook's Design System (`DesktopDs` + `kit::feedback::paint_progress_bar`).
+//! backed by Lockbook's Design System (`DesktopDs` + `lb_ui::primitives::status`).
 
 use egui::{Color32, CornerRadius, CursorIcon, Id, Rect, Stroke, StrokeKind, Ui, pos2};
+use lb_ui::primitives::status::Tone as StatusTone;
 use lb_ui::tokens::{TextRole, Weight};
 use workspace_rs::style::layout::PadContent;
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::elements::paint_icon_centered,
-    kit::feedback::{StatusTone, paint_progress_bar},
-};
+use crate::components::ds::{DesktopDs, kit::elements::paint_icon_centered};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::paint_progress_bar;
 use crate::components::{Theme, phosphor, sense_click};
 use crate::shell::action::Action as A;
 
@@ -104,12 +102,10 @@ impl PadContent for NudgeCard<'_> {
         let track = Rect::from_min_max(pos2(x0, bar_y), pos2(x1, bar_y + BAR_H));
         paint_progress_bar(
             ui,
-            &ds.cs,
-            ds.feedback,
             track,
-            Some(if self.has_files { 2.0 / 3.0 } else { 1.0 / 3.0 }),
-            Some(if self.has_files { StatusTone::Accent } else { StatusTone::Neutral }),
-            false,
+            if self.has_files { 2.0 / 3.0 } else { 1.0 / 3.0 },
+            if self.has_files { StatusTone::Accent } else { StatusTone::Neutral },
+            &ds.cs,
         );
 
         let row_r = CornerRadius::same(el.corner.control_radius(ROW_H).round() as u8);

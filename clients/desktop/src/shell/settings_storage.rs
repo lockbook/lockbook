@@ -1,22 +1,23 @@
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align2, Color32, FontId, Galley, Rect, Response, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Galley, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use lb::Uuid;
 use lb::model::api::FREE_TIER_USAGE_SIZE;
 use lb::model::usage::bytes_to_human;
 use lb::service::usage::UsageMetrics;
+use lb_ui::controls::callout as lb_callout;
+use lb_ui::primitives::status::Tone as StatusTone;
+use lb_ui::tokens::{ColorSystem, Space as DsSpace, Weight};
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::feedback::{Callout, StatusTone, UsageSegment, paint_usage_bar, usage_legend},
-};
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+use crate::components::foundation::ui_host::{show_callout, show_segmented};
 use crate::components::interact::interact_fill_response;
 use crate::components::interact::quiet_canvas_fills;
 use crate::components::{
     Radius, Space, Spacer, Theme, TypeRole, control_height, display_file_name, file_row_icon,
-    footnote, form_group, phosphor, phosphor_ui_font_id, section_label, segmented, sense_click,
-    ui_width,
+    footnote, form_group, phosphor, phosphor_ui_font_id, section_label, sense_click, ui_width,
 };
 
 use super::ShellApp;
@@ -90,7 +91,14 @@ pub(crate) fn page_storage(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
 
     ui.add(Spacer::new(Space::Lg));
     section_label(ui, t, "Breakdown");
-    segmented(ui, t, &TABS, &mut app.storage.tab);
+    show_segmented(
+        ui,
+        ui.make_persistent_id("storage_breakdown_tabs"),
+        &TABS,
+        &mut app.storage.tab,
+        true,
+        &ds.cs,
+    );
     ui.add(Spacer::new(Space::Sm));
     form_group(ui, t, |ui| match app.storage.tab {
         0 => folders(ui, t, &inks, &report, &mut app.storage.folder, queue),
@@ -193,14 +201,14 @@ fn summary(ui: &mut Ui, t: &Theme, ds: &DesktopDs, inks: &Inks, usage: &UsageMet
         }
 
         let cap_frac = cap.filter(|&c| scale > c).map(|c| c / scale);
-        let bar_h = ds.feedback.progress_shape.usage_height().max(BAR_H);
+        let bar_h = BAR_H;
         ui.add(Spacer::new(Space::Sm));
         let (band, _) = ui.allocate_exact_size(vec2(w, bar_h), Sense::hover());
         let track = Rect::from_min_max(
             pos2(band.left() + pad, band.top()),
             pos2(band.right() - pad, band.bottom()),
         );
-        paint_usage_bar(ui, &ds.cs, ds.feedback, track, &segs, cap_frac);
+        paint_usage_bar(ui, &ds.cs, track, &segs, cap_frac);
 
         ui.add(Spacer::new(Space::Sm));
         ui.horizontal(|ui| {
@@ -208,6 +216,124 @@ fn summary(ui: &mut Ui, t: &Theme, ds: &DesktopDs, inks: &Inks, usage: &UsageMet
             usage_legend(ui, &ds.cs, (w - pad * 2.0).max(80.0), &segs);
         });
     });
+}
+
+/// One segment in a stacked capacity bar (Synced / Unsynced / Freed / Over cap).
+#[derive(Clone, Copy, Debug)]
+struct UsageSegment<'a> {
+    fraction: f32,
+    tone: StatusTone,
+    soft: bool,
+    label: &'a str,
+    value: &'a str,
+}
+
+impl UsageSegment<'_> {
+    fn color(&self, cs: &ColorSystem) -> Color32 {
+        let (_, _, _, solid) = self.tone.colors(cs);
+        if self.soft { solid.gamma_multiply(0.35) } else { solid }
+    }
+}
+
+fn paint_usage_bar(
+    ui: &Ui, cs: &ColorSystem, track: Rect, segments: &[UsageSegment<'_>],
+    cap_fraction: Option<f32>,
+) {
+    let h = track.height().max(4.0);
+    let cr = CornerRadius::same((h * 0.5).round() as u8);
+    let painter = ui.painter();
+    painter.rect_filled(track, cr, cs.neutral.fill_active);
+
+    let total_w = track.width().max(0.0);
+    let mut rects = Vec::with_capacity(segments.len());
+    let mut cursor = track.left();
+    let max_right = track.right();
+    for (idx, seg) in segments.iter().enumerate() {
+        let frac = seg.fraction.clamp(0.0, 1.0);
+        if frac <= 0.0 || cursor >= max_right {
+            continue;
+        }
+        let seg_w = (total_w * frac).min(max_right - cursor);
+        if seg_w < 1.0 {
+            continue;
+        }
+        let right = (cursor + seg_w).min(max_right);
+        rects.push((idx, Rect::from_min_max(pos2(cursor, track.top()), pos2(right, track.bottom()))));
+        cursor = right;
+    }
+    if !rects.is_empty() {
+        let filled_right = rects.last().map(|(_, r)| r.right()).unwrap_or(track.left());
+        let filled_pill = Rect::from_min_max(track.min, pos2(filled_right, track.bottom()));
+        for (idx, seg_r) in rects {
+            painter
+                .with_clip_rect(seg_r.intersect(track))
+                .rect_filled(filled_pill, cr, segments[idx].color(cs));
+        }
+    }
+
+    if let Some(cap_frac) = cap_fraction {
+        if cap_frac > 0.0 && cap_frac < 1.0 {
+            let cx = track.left() + track.width() * cap_frac;
+            painter.vline(
+                cx,
+                (track.top() - 3.0)..=(track.bottom() + 3.0),
+                Stroke::new(1.5, cs.neutral.text_primary),
+            );
+        }
+    }
+}
+
+fn usage_legend(ui: &mut Ui, cs: &ColorSystem, width: f32, segments: &[UsageSegment<'_>]) {
+    let swatch = 8.0;
+    let gap = 6.0;
+    let item_gap = DsSpace::S16.pts();
+    let row_h = 18.0;
+
+    let mut shaped = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let l_sh = prepare_custom(ui.ctx(), seg.label, 12.0, 16.0, Weight::Regular, 160.0, 1, false);
+        let v_sh = prepare_custom(ui.ctx(), seg.value, 12.0, 16.0, Weight::Strong, 100.0, 1, true);
+        let item_w = swatch + gap + l_sh.width() + gap + v_sh.width();
+        shaped.push((seg.color(cs), l_sh, v_sh, item_w));
+    }
+
+    let mut places = Vec::with_capacity(shaped.len());
+    let (mut x, mut y) = (0.0_f32, 0.0_f32);
+    for (_, _, _, item_w) in &shaped {
+        if x > 0.0 && x + item_w > width {
+            x = 0.0;
+            y += row_h + 4.0;
+        }
+        places.push(pos2(x, y));
+        x += item_w + item_gap;
+    }
+
+    let total_h = y + row_h;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
+    let painter = ui.painter();
+
+    for ((col, l_sh, v_sh, _), at) in shaped.into_iter().zip(places) {
+        let cy = rect.top() + at.y + row_h * 0.5;
+        let mut cx = rect.left() + at.x;
+        let sw_r = Rect::from_center_size(pos2(cx + swatch * 0.5, cy), vec2(swatch, swatch));
+        painter.rect_filled(sw_r, CornerRadius::same(2), col);
+        cx += swatch + gap;
+        paint_on_baseline(
+            painter,
+            &l_sh,
+            cx,
+            cy + l_sh.metrics.ascender_h * 0.5,
+            cs.neutral.text_secondary,
+        );
+        cx += l_sh.width() + gap;
+        paint_on_baseline(
+            painter,
+            &v_sh,
+            cx,
+            cy + v_sh.metrics.ascender_h * 0.5,
+            cs.neutral.text_primary,
+        );
+    }
 }
 
 fn callout(
@@ -256,11 +382,17 @@ fn callout(
     let Some((tone, title, detail)) = message else { return };
 
     ui.add(Spacer::new(Space::Md));
-    let mut c = Callout::new(tone, title).body(&detail);
+    let mut props = lb_callout::Props::new(tone, title).body(&detail).with_default_icon();
     if free_tier {
-        c = c.action("Upgrade", egui::Id::unique("storage_callout_upgrade"));
+        props = props.action_label("Upgrade");
     }
-    let res = c.show(ui, &ds.cs, ds.el(), ds.feedback, ui_width(ui).max(160.0));
+    let res = show_callout(
+        ui,
+        egui::Id::unique("storage_callout_upgrade"),
+        ui_width(ui).max(160.0),
+        &props,
+        &ds.cs,
+    );
     if res.action_clicked {
         queue.push(A::OpenUpgrade);
     }

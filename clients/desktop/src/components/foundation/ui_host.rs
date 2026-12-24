@@ -7,10 +7,13 @@
 //! so existing egui tooltips, focus, layer occlusion, and headless tests work
 //! seamlessly.
 
-use egui::{Context, CursorIcon, Id, Key, Rect, Response, Sense, Ui, Vec2, vec2};
+use egui::{Color32, Context, CursorIcon, Id, Key, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
+use lb_ui::controls::callout;
+use lb_ui::controls::value::{segmented, slider, switch};
 use lb_ui::core::{FrameInput, MeasureCtx, PaintCtx, earliest_time};
-use lb_ui::primitives::button;
+use lb_ui::primitives::{button, checkbox, status};
 use lb_ui::tokens::ColorSystem;
+use workspace_rs::theme::palette_v2::Mode;
 
 const KB_FOCUS_VISIBLE_KEY: &str = "design_lab_kb_focus_visible";
 
@@ -290,6 +293,676 @@ fn run_button(
     resp
 }
 
+// ---------------------------------------------------------------------------
+// Checkbox (`lb_ui::primitives::checkbox`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RetainedCheckbox {
+    state: checkbox::State,
+    layout: Option<checkbox::Layout>,
+}
+
+fn checkbox_state_key(id: Id) -> Id {
+    id.with("lb_ui_cb_state")
+}
+
+/// Render an `lb-ui` checkbox in egui flow layout.
+/// Marks the returned `Response` as `.changed()` when toggled.
+pub fn show_checkbox(
+    ui: &mut Ui, id: Id, props: &checkbox::Props<'_>, cs: &ColorSystem,
+) -> Response {
+    run_checkbox(ui, id, None, props, cs)
+}
+
+/// Render an `lb-ui` checkbox placed inside `rect`.
+/// Marks the returned `Response` as `.changed()` when toggled.
+pub fn show_checkbox_at(
+    ui: &mut Ui, id: Id, rect: Rect, props: &checkbox::Props<'_>, cs: &ColorSystem,
+) -> Response {
+    run_checkbox(ui, id, Some(rect), props, cs)
+}
+
+fn run_checkbox(
+    ui: &mut Ui, id: Id, slot: Option<Rect>, props: &checkbox::Props<'_>, cs: &ColorSystem,
+) -> Response {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let interactive = !props.disabled;
+    let sense = if interactive { Sense::click() } else { Sense::hover() };
+
+    let key = checkbox_state_key(id);
+    let mut retained = ctx
+        .data(|d| d.get_temp::<RetainedCheckbox>(key))
+        .unwrap_or_default();
+    let base_input = frame_input(&ctx);
+
+    let focused_prev = interactive && ctx.memory(|m| m.has_focus(id));
+    let kb_activate = focused_prev
+        && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+
+    let mut out = if let Some(prev_layout) = retained.layout.as_ref() {
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), prev_layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input.clone()
+        } else {
+            base_input.occlude_pointer()
+        };
+        checkbox::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(prev_layout),
+            focused_prev,
+            kb_activate,
+            &eff_input,
+        )
+    } else {
+        checkbox::Output::default()
+    };
+
+    let m = MeasureCtx::new(&ctx, now);
+    let layout = if let Some(slot_r) = slot {
+        checkbox::layout_in(props, slot_r, &m)
+    } else {
+        let measured = checkbox::measure(props, &m);
+        let (_, rect) = ui.allocate_space(measured.size().to_vec2());
+        measured.at(rect.min)
+    };
+
+    let mut resp = ui.interact(layout.rect, id, sense);
+
+    if retained.layout.is_none() {
+        let focused = interactive && resp.has_focus();
+        let kb_act =
+            focused && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input
+        } else {
+            base_input.occlude_pointer()
+        };
+        out = checkbox::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(&layout),
+            focused,
+            kb_act,
+            &eff_input,
+        );
+    }
+
+    if out.toggled {
+        resp.mark_changed();
+    } else if interactive && resp.clicked() {
+        retained.state.anim.trigger(props.state.toggled(), now);
+        ctx.request_repaint();
+        resp.mark_changed();
+    }
+
+    out.effects.apply_to_egui(&ctx);
+    if out.effects.needs_repaint {
+        ctx.request_repaint();
+    }
+    if interactive && resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    checkbox::paint(&retained.state, props, &layout, cs, &mut pctx);
+
+    schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), pctx.valid_until));
+
+    retained.layout = Some(layout);
+    ctx.data_mut(|d| d.insert_temp(key, retained));
+
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Switch (`lb_ui::controls::value::switch`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RetainedSwitch {
+    state: switch::State,
+    layout: Option<switch::Layout>,
+}
+
+fn switch_state_key(id: Id) -> Id {
+    id.with("lb_ui_sw_state")
+}
+
+/// Render an `lb-ui` toggle switch in egui flow layout.
+/// Updates `*on` and marks the returned `Response` as `.changed()` when toggled.
+pub fn show_switch(ui: &mut Ui, id: Id, on: &mut bool, cs: &ColorSystem) -> Response {
+    let props = switch::Props::new(*on);
+    let resp = run_switch(ui, id, None, &props, cs);
+    if resp.changed() {
+        *on = !*on;
+    }
+    resp
+}
+
+/// Render an `lb-ui` toggle switch placed inside `rect`.
+/// Updates `*on` and marks the returned `Response` as `.changed()` when toggled.
+pub fn show_switch_at(
+    ui: &mut Ui, id: Id, rect: Rect, on: &mut bool, cs: &ColorSystem,
+) -> Response {
+    let props = switch::Props::new(*on);
+    let resp = run_switch(ui, id, Some(rect), &props, cs);
+    if resp.changed() {
+        *on = !*on;
+    }
+    resp
+}
+
+fn run_switch(
+    ui: &mut Ui, id: Id, slot: Option<Rect>, props: &switch::Props<'_>, cs: &ColorSystem,
+) -> Response {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let interactive = !props.disabled;
+    let sense = if interactive { Sense::click() } else { Sense::hover() };
+
+    let key = switch_state_key(id);
+    let mut retained = ctx
+        .data(|d| d.get_temp::<RetainedSwitch>(key))
+        .unwrap_or_default();
+    let base_input = frame_input(&ctx);
+
+    let focused_prev = interactive && ctx.memory(|m| m.has_focus(id));
+    let kb_activate = focused_prev
+        && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+
+    let mut out = if let Some(prev_layout) = retained.layout.as_ref() {
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), prev_layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input.clone()
+        } else {
+            base_input.occlude_pointer()
+        };
+        switch::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(prev_layout),
+            focused_prev,
+            kb_activate,
+            &eff_input,
+        )
+    } else {
+        switch::Output::default()
+    };
+
+    let m = MeasureCtx::new(&ctx, now);
+    let layout = if let Some(slot_r) = slot {
+        switch::layout_in(props, slot_r, &m)
+    } else {
+        let measured = switch::measure(props, &m);
+        let (_, rect) = ui.allocate_space(measured.size().to_vec2());
+        measured.at(rect.min)
+    };
+
+    let mut resp = ui.interact(layout.rect, id, sense);
+
+    if retained.layout.is_none() {
+        let focused = interactive && resp.has_focus();
+        let kb_act =
+            focused && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input
+        } else {
+            base_input.occlude_pointer()
+        };
+        out = switch::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(&layout),
+            focused,
+            kb_act,
+            &eff_input,
+        );
+    }
+
+    if out.toggled || (interactive && resp.clicked()) {
+        resp.mark_changed();
+    }
+
+    out.effects.apply_to_egui(&ctx);
+    if out.effects.needs_repaint {
+        ctx.request_repaint();
+    }
+    if interactive && resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    switch::paint(&retained.state, props, &layout, cs, &mut pctx);
+
+    schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), pctx.valid_until));
+
+    retained.layout = Some(layout);
+    ctx.data_mut(|d| d.insert_temp(key, retained));
+
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Segmented (`lb_ui::controls::value::segmented`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RetainedSegmented {
+    state: segmented::State,
+    layout: Option<segmented::Layout>,
+}
+
+fn segmented_state_key(id: Id) -> Id {
+    id.with("lb_ui_seg_state")
+}
+
+/// Render an `lb-ui` `RaisedThumb` segmented control in egui flow layout.
+/// Updates `*selected` and marks the returned `Response` as `.changed()` on change.
+pub fn show_segmented(
+    ui: &mut Ui, id: Id, options: &[&str], selected: &mut usize, compact: bool, cs: &ColorSystem,
+) -> Response {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let key = segmented_state_key(id);
+    let mut retained = ctx
+        .data(|d| d.get_temp::<RetainedSegmented>(key))
+        .unwrap_or_default();
+    let base_input = frame_input(&ctx);
+
+    let init_props = segmented::Props::new(options).selected(*selected).compact(compact);
+    let focused_prev = ctx.memory(|m| m.has_focus(id));
+
+    let mut out = if let Some(prev_layout) = retained.layout.as_ref() {
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), prev_layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input.clone()
+        } else {
+            base_input.occlude_pointer()
+        };
+        segmented::handle_input_focused(
+            &mut retained.state,
+            &init_props,
+            Some(prev_layout),
+            focused_prev,
+            &eff_input,
+        )
+    } else {
+        segmented::Output::default()
+    };
+
+    let mut changed = out.changed;
+    if changed {
+        *selected = out.selected;
+    }
+
+    let props = segmented::Props::new(options).selected(*selected).compact(compact);
+    let m = MeasureCtx::new(&ctx, now);
+    let measured = segmented::measure(&props, &m);
+    let (_, rect) = ui.allocate_space(measured.size().to_vec2());
+    let layout = measured.at(rect.min);
+
+    let mut resp = ui.interact(layout.rect, id, Sense::click());
+
+    if retained.layout.is_none() {
+        let focused = resp.has_focus();
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input
+        } else {
+            base_input.occlude_pointer()
+        };
+        out = segmented::handle_input_focused(
+            &mut retained.state,
+            &props,
+            Some(&layout),
+            focused,
+            &eff_input,
+        );
+        if out.changed {
+            *selected = out.selected;
+            changed = true;
+        }
+    }
+
+    if changed {
+        resp.mark_changed();
+    }
+
+    out.effects.apply_to_egui(&ctx);
+    if out.effects.needs_repaint {
+        ctx.request_repaint();
+    }
+    if resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let final_props = segmented::Props::new(options).selected(*selected).compact(compact);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    segmented::paint(&retained.state, &final_props, &layout, cs, &mut pctx);
+
+    schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), pctx.valid_until));
+
+    retained.layout = Some(layout);
+    ctx.data_mut(|d| d.insert_temp(key, retained));
+
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Discrete step slider (`lb_ui::controls::value::slider`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RetainedSlider {
+    state: slider::State,
+    layout: Option<slider::Layout>,
+}
+
+/// Output from [`show_slider`].
+#[allow(dead_code)]
+pub struct SliderOutput {
+    pub response: Response,
+    pub changed: bool,
+    pub selected: usize,
+    pub action_toggled: bool,
+}
+
+/// Render an `lb-ui` discrete step slider at `width`.
+#[allow(dead_code)]
+pub fn show_slider(
+    ui: &mut Ui, id: Id, width: f32, props: &slider::Props<'_>, cs: &ColorSystem,
+) -> SliderOutput {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let interactive = !props.disabled;
+    let sense = if interactive { Sense::click_and_drag() } else { Sense::hover() };
+
+    let key = id.with("lb_ui_slider_state");
+    let mut retained = ctx
+        .data(|d| d.get_temp::<RetainedSlider>(key))
+        .unwrap_or_default();
+    let base_input = frame_input(&ctx);
+    let focused_prev = interactive && ctx.memory(|m| m.has_focus(id));
+
+    let mut out = if let Some(prev_layout) = retained.layout.as_ref() {
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), prev_layout.rect);
+        let eff_input = if ptr_unoccluded || retained.state.dragging {
+            base_input.clone()
+        } else {
+            base_input.occlude_pointer()
+        };
+        slider::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(prev_layout),
+            focused_prev,
+            &eff_input,
+        )
+    } else {
+        slider::Output { selected: props.selected, ..Default::default() }
+    };
+
+    let m = MeasureCtx::new(&ctx, now);
+    let measured = slider::measure_width(props, width, &m);
+    let (_, rect) = ui.allocate_space(measured.size().to_vec2());
+    let layout = measured.at(rect.min);
+
+    let mut resp = ui.interact(layout.rect, id, sense);
+
+    if retained.layout.is_none() {
+        let focused = interactive && resp.has_focus();
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input
+        } else {
+            base_input.occlude_pointer()
+        };
+        out = slider::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(&layout),
+            focused,
+            &eff_input,
+        );
+    }
+
+    if out.changed {
+        resp.mark_changed();
+    }
+    out.effects.apply_to_egui(&ctx);
+    if out.effects.needs_repaint {
+        ctx.request_repaint();
+    }
+
+    let paint_props = props.selected(out.selected);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    slider::paint(&retained.state, &paint_props, &layout, cs, &mut pctx);
+
+    schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), pctx.valid_until));
+
+    retained.layout = Some(layout);
+    ctx.data_mut(|d| d.insert_temp(key, retained));
+
+    SliderOutput {
+        response: resp,
+        changed: out.changed,
+        selected: out.selected,
+        action_toggled: out.action_toggled,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status primitives (`lb_ui::primitives::status`)
+// ---------------------------------------------------------------------------
+
+/// Capacity warning threshold (80%, matching storage warnings).
+pub const CAPACITY_WARN_FRAC: f32 = 0.80;
+/// Capacity over-limit threshold (100%).
+pub const CAPACITY_DANGER_FRAC: f32 = 1.00;
+
+/// Resolve the semantic tone of a capacity bar from its fill fraction.
+pub const fn capacity_tone(fraction: f32) -> status::Tone {
+    if fraction >= CAPACITY_DANGER_FRAC {
+        status::Tone::Danger
+    } else if fraction >= CAPACITY_WARN_FRAC {
+        status::Tone::Warning
+    } else {
+        status::Tone::Accent
+    }
+}
+
+/// Paint a semantic status dot via `lb_ui::primitives::status::paint_status_dot`,
+/// with an optional soft halo ring for error/out-of-space attention states.
+pub fn paint_status_dot(
+    ui: &Ui, center: Pos2, radius: f32, tone: status::Tone, cs: &ColorSystem, ring: bool,
+) {
+    let now = ui.ctx().input(|i| i.time);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    if ring {
+        let (_, _, _, solid) = tone.colors(cs);
+        let halo_alpha = if cs.mode == Mode::Dark { 0.24 } else { 0.18 };
+        pctx.circle_filled(center, radius + 2.5, solid.gamma_multiply(halo_alpha));
+    }
+    status::paint_status_dot(&mut pctx, center, radius, tone, cs);
+}
+
+/// Paint a continuously animating vector arc spinner via `lb_ui::primitives::status::paint_spinner`.
+pub fn paint_spinner(
+    ui: &Ui, center: Pos2, radius: f32, color: Color32, track: Option<Color32>,
+) {
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    status::paint_spinner(&mut pctx, center, radius, now, color, track);
+    schedule_valid_until(ctx, now, pctx.valid_until);
+}
+
+/// Paint a determinate progress bar into `rect` via `lb_ui::primitives::status::paint_progress_bar`.
+pub fn paint_progress_bar(
+    ui: &Ui, rect: Rect, fraction: f32, tone: status::Tone, cs: &ColorSystem,
+) {
+    let now = ui.ctx().input(|i| i.time);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    status::paint_progress_bar(&mut pctx, rect, fraction, tone, cs);
+}
+
+/// Allocate and paint a determinate progress bar at `width × height`.
+pub fn show_progress_bar(
+    ui: &mut Ui, width: f32, height: f32, fraction: f32, tone: status::Tone, cs: &ColorSystem,
+) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(16.0), height), Sense::hover());
+    paint_progress_bar(ui, rect, fraction, tone, cs);
+    rect
+}
+
+/// Pure measurement of an `lb-ui` pill badge.
+pub fn measure_badge(ctx: &Context, props: &status::badge::Props<'_>) -> Vec2 {
+    let now = ctx.input(|i| i.time);
+    let m = MeasureCtx::new(ctx, now);
+    status::badge::measure(props, &m).size().to_vec2()
+}
+
+/// Render an `lb-ui` pill badge in egui flow layout.
+pub fn show_badge(ui: &mut Ui, props: &status::badge::Props<'_>, cs: &ColorSystem) -> Response {
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let m = MeasureCtx::new(ctx, now);
+    let measured = status::badge::measure(props, &m);
+    let (_, rect) = ui.allocate_space(measured.size().to_vec2());
+    let layout = measured.at(rect.min);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    status::badge::paint(props, &layout, cs, &mut pctx);
+    ui.interact(layout.rect, ui.next_auto_id(), Sense::hover())
+}
+
+/// Paint an `lb-ui` pill badge centered at `center`, returning its bounding rect.
+pub fn show_badge_at(
+    ui: &Ui, center: Pos2, props: &status::badge::Props<'_>, cs: &ColorSystem,
+) -> Rect {
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let m = MeasureCtx::new(ctx, now);
+    let measured = status::badge::measure(props, &m);
+    let origin = pos2(
+        center.x - measured.rect.width() * 0.5,
+        center.y - measured.rect.height() * 0.5,
+    );
+    let layout = measured.at(origin);
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    status::badge::paint(props, &layout, cs, &mut pctx);
+    layout.rect
+}
+
+// ---------------------------------------------------------------------------
+// Callout (`lb_ui::controls::callout::callout`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RetainedCallout {
+    state: callout::State,
+    layout: Option<callout::Layout>,
+}
+
+/// Output from [`show_callout`].
+pub struct CalloutOutput {
+    #[allow(dead_code)]
+    pub response: Response,
+    pub action_clicked: bool,
+}
+
+/// Render an `lb-ui` accent-rail inline callout at `width`.
+pub fn show_callout(
+    ui: &mut Ui, id: Id, width: f32, props: &callout::Props<'_>, cs: &ColorSystem,
+) -> CalloutOutput {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let key = id.with("lb_ui_callout_state");
+    let mut retained = ctx
+        .data(|d| d.get_temp::<RetainedCallout>(key))
+        .unwrap_or_default();
+    let base_input = frame_input(&ctx);
+    let act_id = id.with("action");
+    let focused_prev = props.action_label.is_some() && ctx.memory(|m| m.has_focus(act_id));
+    let kb_activate = focused_prev
+        && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+
+    let mut out = if let Some(prev_layout) = retained.layout.as_ref() {
+        let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), prev_layout.rect);
+        let eff_input = if ptr_unoccluded {
+            base_input.clone()
+        } else {
+            base_input.occlude_pointer()
+        };
+        callout::handle_input_focused(
+            &mut retained.state,
+            props,
+            Some(prev_layout),
+            focused_prev,
+            kb_activate,
+            &eff_input,
+        )
+    } else {
+        callout::Output::default()
+    };
+
+    let m = MeasureCtx::new(&ctx, now);
+    let measured = callout::measure_width(props, width, &m);
+    let (_, rect) = ui.allocate_space(measured.size().to_vec2());
+    let layout = measured.at(rect.min);
+
+    let response = ui.interact(layout.rect, id, Sense::hover());
+    let mut action_clicked = out.action_clicked;
+    if let Some(btn_lay) = &layout.action_btn {
+        let btn_resp = ui.interact(btn_lay.rect, act_id, Sense::click());
+        if btn_resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if retained.layout.is_none() {
+            let focused = btn_resp.has_focus();
+            let kb_act =
+                focused && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+            let ptr_unoccluded = ctx.rect_contains_pointer(ui.layer_id(), layout.rect);
+            let eff_input = if ptr_unoccluded {
+                base_input
+            } else {
+                base_input.occlude_pointer()
+            };
+            out = callout::handle_input_focused(
+                &mut retained.state,
+                props,
+                Some(&layout),
+                focused,
+                kb_act,
+                &eff_input,
+            );
+            action_clicked |= out.action_clicked;
+        }
+        if btn_resp.clicked() {
+            action_clicked = true;
+        }
+    }
+
+    out.effects.apply_to_egui(&ctx);
+    if out.effects.needs_repaint {
+        ctx.request_repaint();
+    }
+
+    let mut pctx = PaintCtx::new(ui.painter().clone(), now);
+    callout::paint(&retained.state, props, &layout, cs, &mut pctx);
+
+    schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), pctx.valid_until));
+
+    retained.layout = Some(layout);
+    ctx.data_mut(|d| d.insert_temp(key, retained));
+
+    CalloutOutput { response, action_clicked }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Pos2, RawInput, pos2};
@@ -404,5 +1077,186 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(clicked, "releasing inside button must activate it");
+    }
+
+    #[test]
+    fn show_checkbox_switch_segmented_and_callout_work_end_to_end() {
+        let ctx = Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let cs = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);
+
+        let mut cb_on = false;
+        let mut sw_on = false;
+        let mut seg_idx = 0usize;
+        let mut callout_clicked = false;
+        let mut cb_rect = Rect::NOTHING;
+        let mut sw_rect = Rect::NOTHING;
+        let mut seg_rect = Rect::NOTHING;
+        let mut callout_rect = Rect::NOTHING;
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 320.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+
+        let render_all = |ui: &mut Ui,
+                          cb_on: &mut bool,
+                          sw_on: &mut bool,
+                          seg_idx: &mut usize,
+                          callout_clicked: &mut bool,
+                          cb_rect: &mut Rect,
+                          sw_rect: &mut Rect,
+                          seg_rect: &mut Rect,
+                          callout_rect: &mut Rect| {
+            let cb_props = checkbox::Props::from_bool(*cb_on).label("Encrypt");
+            let cbr = show_checkbox(ui, ui.make_persistent_id("test_cb"), &cb_props, &cs);
+            *cb_rect = cbr.rect;
+            if cbr.changed() {
+                *cb_on = !*cb_on;
+            }
+            *sw_rect = show_switch(ui, ui.make_persistent_id("test_sw"), sw_on, &cs).rect;
+            *seg_rect = show_segmented(
+                ui,
+                ui.make_persistent_id("test_seg"),
+                &["One", "Two"],
+                seg_idx,
+                true,
+                &cs,
+            )
+            .rect;
+            let badge_props = status::badge::Props::new("PRO", status::Tone::Accent);
+            let br = show_badge(ui, &badge_props, &cs).rect;
+            assert!(br.width() > 16.0 && br.height() >= 20.0);
+            let callout_props = callout::Props::new(status::Tone::Warning, "Heads up")
+                .body("Almost full")
+                .with_default_icon()
+                .action_label("Upgrade");
+            let cr = show_callout(
+                ui,
+                ui.make_persistent_id("test_callout"),
+                320.0,
+                &callout_props,
+                &cs,
+            );
+            *callout_rect = cr.response.rect;
+            *callout_clicked |= cr.action_clicked;
+        };
+
+        // Frame 1: mount all controls.
+        ctx.run_ui(raw.clone(), |ui| {
+            render_all(
+                ui,
+                &mut cb_on,
+                &mut sw_on,
+                &mut seg_idx,
+                &mut callout_clicked,
+                &mut cb_rect,
+                &mut sw_rect,
+                &mut seg_rect,
+                &mut callout_rect,
+            );
+        })
+        .textures_delta
+        .clear();
+
+        let click_at = |raw: &mut RawInput, pos: Pos2, pressed: bool, t: f64| {
+            raw.time = Some(t);
+            raw.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+        };
+
+        // Click checkbox -> toggles cb_on.
+        for (pressed, t) in [(true, 1.1), (false, 1.15)] {
+            click_at(&mut raw, cb_rect.center(), pressed, t);
+            ctx.run_ui(raw.clone(), |ui| {
+                render_all(
+                    ui,
+                    &mut cb_on,
+                    &mut sw_on,
+                    &mut seg_idx,
+                    &mut callout_clicked,
+                    &mut cb_rect,
+                    &mut sw_rect,
+                    &mut seg_rect,
+                    &mut callout_rect,
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(cb_on, "clicking checkbox must toggle state");
+
+        // Click switch -> toggles sw_on.
+        for (pressed, t) in [(true, 1.2), (false, 1.25)] {
+            click_at(&mut raw, sw_rect.center(), pressed, t);
+            ctx.run_ui(raw.clone(), |ui| {
+                render_all(
+                    ui,
+                    &mut cb_on,
+                    &mut sw_on,
+                    &mut seg_idx,
+                    &mut callout_clicked,
+                    &mut cb_rect,
+                    &mut sw_rect,
+                    &mut seg_rect,
+                    &mut callout_rect,
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(sw_on, "clicking switch must toggle state");
+
+        // Click right half of segmented -> selects index 1.
+        let seg_two = pos2(seg_rect.right() - 10.0, seg_rect.center().y);
+        for (pressed, t) in [(true, 1.3), (false, 1.35)] {
+            click_at(&mut raw, seg_two, pressed, t);
+            ctx.run_ui(raw.clone(), |ui| {
+                render_all(
+                    ui,
+                    &mut cb_on,
+                    &mut sw_on,
+                    &mut seg_idx,
+                    &mut callout_clicked,
+                    &mut cb_rect,
+                    &mut sw_rect,
+                    &mut seg_rect,
+                    &mut callout_rect,
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(seg_idx, 1, "clicking second segment must select index 1");
+
+        // Click callout's trailing Upgrade button -> fires action_clicked.
+        let act_pt = pos2(callout_rect.right() - 32.0, callout_rect.center().y);
+        for (pressed, t) in [(true, 1.4), (false, 1.45)] {
+            click_at(&mut raw, act_pt, pressed, t);
+            ctx.run_ui(raw.clone(), |ui| {
+                render_all(
+                    ui,
+                    &mut cb_on,
+                    &mut sw_on,
+                    &mut seg_idx,
+                    &mut callout_clicked,
+                    &mut cb_rect,
+                    &mut sw_rect,
+                    &mut seg_rect,
+                    &mut callout_rect,
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(callout_clicked, "clicking callout action button must fire action_clicked");
     }
 }

@@ -421,17 +421,14 @@ pub fn show_local_file(
     }
 
     // DS "Read-only" badge pill before the action buttons.
-    let badge = ds::kit::feedback::Badge::new("Read-only")
-        .tone(ds::kit::feedback::StatusTone::Neutral)
-        .style(ds.feedback);
-    let badge_w = badge.measure_width(ui, &ds.cs);
-    let badge_h = ds::kit::feedback::Badge::height();
-    let badge_r = Rect::from_center_size(pos2(right_x - badge_w * 0.5 - 4.0, cy), vec2(badge_w, badge_h));
-    let _ = crate::components::place_at(
+    let badge_props =
+        lb_ui::primitives::status::badge::Props::new("Read-only", lb_ui::primitives::status::Tone::Neutral);
+    let badge_w = crate::components::foundation::ui_host::measure_badge(ui.ctx(), &badge_props).x;
+    let badge_r = crate::components::foundation::ui_host::show_badge_at(
         ui,
-        badge_r,
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| badge.show(ui, &ds.cs, ds.el()),
+        pos2(right_x - badge_w * 0.5 - 4.0, cy),
+        &badge_props,
+        &ds.cs,
     );
     right_x = badge_r.left() - 10.0;
 
@@ -1340,7 +1337,7 @@ fn show_info_popover(
 
     let el = ds.el();
     let card_fill = el.surface.card_fill(&ds.cs);
-    let pop_radius = ds::kit::controls::overlay_radius(el);
+    let pop_radius = el.corner.surface_radius();
 
     let area_resp = Area::new(Id::unique("shell_object_info_popover_area"))
         .order(Order::Foreground)

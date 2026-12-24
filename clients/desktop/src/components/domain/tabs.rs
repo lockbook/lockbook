@@ -18,10 +18,8 @@ use workspace_rs::workspace::ThreadBadge;
 
 use lb_ui::primitives::button::{Size as ButtonSize, Variant as BtnVariant};
 
-use crate::components::ds::{
-    self, DesktopDs,
-    kit::controls::MenuEntry,
-};
+use crate::components::ds::{self, DesktopDs};
+use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::ui_host::{activated, show_icon_button};
 use crate::components::{
     Radius, STROKE_HAIRLINE, Space, TypeRole, claim, display_file_name, phosphor, place_at,

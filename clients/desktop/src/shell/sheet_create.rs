@@ -3,12 +3,14 @@ use lb::Uuid;
 use lb_ui::tokens::{TextRole, Weight};
 use workspace_rs::file_cache::FilesExt;
 
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::ui_host::show_segmented;
 use crate::components::interact::{ControlFills, interact_fill, sense_click};
 use crate::components::{
     Button, EqualCells, FG_HOVER, FG_PRESS, Field, Radius, SheetFooterOpts, Space, Spacer, Theme,
     TypeRole, centered_sheet_origin, display_file_name, measure_file_name, paint_file_name,
-    phosphor, phosphor_ui_font_id, segmented, sheet_band, sheet_band_centered, sheet_dim,
-    sheet_equal_row, sheet_footer, sheet_panel_fixed, sheet_title_muted, shortcut_enter,
+    phosphor, phosphor_ui_font_id, sheet_band, sheet_band_centered, sheet_dim, sheet_equal_row,
+    sheet_footer, sheet_panel_fixed, sheet_title_muted, shortcut_enter,
 };
 
 use super::ShellApp;
@@ -151,8 +153,18 @@ fn create_form_body(app: &mut ShellApp, ui: &mut egui::Ui, t: &Theme, queue: &mu
     }
     ui.add(Spacer::new(Space::Md));
 
-    sheet_band_centered(ui, crate::components::segmented_h(), |ui| {
-        if segmented(ui, t, &labels, &mut kind_i).changed() {
+    let ds = DesktopDs::resolve(ui.ctx());
+    sheet_band_centered(ui, lb_ui::controls::value::segmented::HEIGHT_COMPACT, |ui| {
+        if show_segmented(
+            ui,
+            ui.make_persistent_id("create_kind_seg"),
+            &labels,
+            &mut kind_i,
+            true,
+            &ds.cs,
+        )
+        .changed()
+        {
             queue.push(A::CreateSetKind(kinds[kind_i]));
         }
     });
