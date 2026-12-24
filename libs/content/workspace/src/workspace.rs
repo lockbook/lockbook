@@ -607,11 +607,22 @@ impl Workspace {
         }
     }
 
-    /// A text field of the editor's chrome (find, replace) has focus, so a
-    /// platform text system's keystrokes are egui events, not edits.
+    /// A chrome text field (markdown find/replace, or the active search tab's
+    /// query input) has focus, so a platform text system's keystrokes are egui
+    /// events, not document edits.
     pub fn chrome_text_focused(&self) -> bool {
-        self.current_tab_markdown()
+        if self
+            .current_tab_markdown()
             .is_some_and(|md| md.find.focused(&self.ctx))
+        {
+            return true;
+        }
+        self.current_tab().is_some_and(|tab| {
+            matches!(
+                &tab.content,
+                ContentState::Open(TabContent::Search(search)) if search.query_focused(&self.ctx)
+            )
+        })
     }
 
     /// Apply the gestures queued for the next frame now, so a host call that

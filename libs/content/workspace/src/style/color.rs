@@ -1,9 +1,62 @@
 //! Wash amounts and chromatic plates on top of workspace [`Theme`].
 
-use crate::theme::palette_v2::{Mode, Palette};
-use egui::Color32;
+use crate::theme::palette_v2::{Mode, Palette, ThemeVariant};
+use egui::{Color32, Context, Id};
 
 pub use crate::theme::palette_v2::{Theme, ThemeExt};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColorSystemCacheKey {
+    mode: Mode,
+    accent: Palette,
+    high_contrast: bool,
+    dim: [Color32; 9],
+    bright: [Color32; 9],
+}
+
+#[derive(Clone, Copy)]
+struct CachedColorSystem {
+    key: ColorSystemCacheKey,
+    cs: lb_ui::tokens::ColorSystem,
+}
+
+fn variant_colors(v: ThemeVariant) -> [Color32; 9] {
+    [v.black, v.grey, v.red, v.green, v.yellow, v.blue, v.magenta, v.cyan, v.white]
+}
+
+/// Resolve and cache an `lb_ui` [`ColorSystem`](lb_ui::tokens::ColorSystem) from
+/// the active Lockbook [`Theme`] on `ctx`.
+pub fn color_system(ctx: &Context) -> lb_ui::tokens::ColorSystem {
+    let theme = ctx.get_lb_theme();
+    let key = ColorSystemCacheKey {
+        mode: theme.current,
+        accent: theme.accent_hue,
+        high_contrast: theme.high_contrast,
+        dim: variant_colors(theme.dim),
+        bright: variant_colors(theme.bright),
+    };
+    let cache_id = Id::unique("workspace_lb_ui_color_system");
+    if let Some(cached) = ctx
+        .data(|d| d.get_temp::<CachedColorSystem>(cache_id))
+        .filter(|c| c.key == key)
+    {
+        return cached.cs;
+    }
+    let mut seed = lb_ui::tokens::ThemeSeed::from_lb_theme("Workspace", &theme);
+    if matches!(theme.accent_hue, Palette::Black | Palette::White) {
+        seed.accent = lb_ui::tokens::Accent::Ink;
+    }
+    let contrast = if theme.high_contrast {
+        lb_ui::tokens::Contrast::High
+    } else {
+        lb_ui::tokens::Contrast::Standard
+    };
+    let derived = lb_ui::tokens::ColorSystem::derive_with_contrast(seed, theme.current, contrast);
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id, CachedColorSystem { key, cs: derived });
+    });
+    derived
+}
 
 /// Toward `neutral_fg` on hover (rows / quiet on primary bg).
 pub const FG_HOVER: f32 = Theme::HOVER_WASH;

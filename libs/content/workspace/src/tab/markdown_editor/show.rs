@@ -554,11 +554,8 @@ impl MdEdit {
         // The renderer lays out at `self.width`, not the passed rect — set it
         // here so a bare `MdEdit` renders the rect it's given. (At width 0
         // every block is skipped as too-narrow: no glyphs, and no fragments
-        // for the cursor to resolve against.) A single-line field lays out on
-        // one effectively unbounded line; the rect clips the overflow and
-        // `single_line_scroll` shifts the layout to keep the cursor in view.
-        let layout_width = if self.renderer.single_line { 100_000.0 } else { rect.width() };
-        self.renderer.set_width(layout_width);
+        // for the cursor to resolve against.)
+        self.renderer.set_width(rect.width());
         let arena = Arena::new();
         let root = self.renderer.reparse(&arena);
 
@@ -570,14 +567,8 @@ impl MdEdit {
         // the host viewport.
         let height = self.renderer.height(root);
         let overflow = height - rect.height();
-        let overflow = if self.renderer.single_line
-            || self.mode == super::EditMode::MeasuredProse
-            || overflow < 0.5
-        {
-            0.0
-        } else {
-            overflow
-        };
+        let overflow =
+            if self.mode == super::EditMode::MeasuredProse || overflow < 0.5 { 0.0 } else { overflow };
         if overflow > 0.0 && ui.rect_contains_pointer(rect) {
             let delta = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
             self.overflow_scroll -= delta;
@@ -596,13 +587,10 @@ impl MdEdit {
         // out of view without snapping back.
         let follow =
             (self.renderer.buffer.current.seq, self.renderer.buffer.current.selection, rect);
-        if !self.renderer.single_line
-            && (follow != self.overflow_follow || self.in_progress_selection.is_some())
-        {
+        if follow != self.overflow_follow || self.in_progress_selection.is_some() {
             self.overflow_follow = follow;
             if overflow > 0.0 {
-                let probe_origin =
-                    rect.min - egui::vec2(self.single_line_scroll, self.overflow_scroll);
+                let probe_origin = rect.min - egui::vec2(0.0, self.overflow_scroll);
                 let prev_float = std::mem::replace(&mut self.renderer.painting_drag_float, true);
                 let saved_render_events = self.renderer.render_events.len();
                 let saved_drag_action = self.renderer.block_drag_action.take();
@@ -646,11 +634,11 @@ impl MdEdit {
             }
         }
 
-        let origin = rect.min - egui::vec2(self.single_line_scroll, self.overflow_scroll);
+        let origin = rect.min - egui::vec2(0.0, self.overflow_scroll);
         self.clear_frame_render_state();
         ui.scope_builder(UiBuilder::new().max_rect(render_rect), |ui| {
             // Clip the (possibly overflowing) layout to the field.
-            if self.renderer.single_line || overflow > 0.0 {
+            if overflow > 0.0 {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
             }
             self.renderer.show_block(ui, root, origin);
@@ -670,31 +658,6 @@ impl MdEdit {
         self.draw_image_drag(ui);
         if overflow > 0.0 {
             self.show_overflow_scrollbar(ui, rect, id, height);
-        }
-
-        // Keep the cursor inside the rect: fragments (and so `cursor_line`)
-        // are in shifted screen coords, so edge overshoot maps 1:1 onto a
-        // scroll correction. Converges within a frame or two — hence repaint.
-        if self.renderer.single_line {
-            let sel_end = self
-                .in_progress_selection
-                .unwrap_or(self.renderer.buffer.current.selection)
-                .1;
-            let pad = 8.0;
-            let mut scroll = self.single_line_scroll;
-            if let Some([top, _]) = self.cursor_line(sel_end) {
-                let (left, right) = (rect.left() + pad, (rect.right() - pad).max(rect.left()));
-                if top.x > right {
-                    scroll += top.x - right;
-                } else if top.x < left {
-                    scroll -= left - top.x;
-                }
-            }
-            let scroll = scroll.max(0.0);
-            if scroll != self.single_line_scroll {
-                self.single_line_scroll = scroll;
-                ui.ctx().request_repaint();
-            }
         }
     }
 

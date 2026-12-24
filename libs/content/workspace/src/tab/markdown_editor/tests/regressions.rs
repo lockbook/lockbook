@@ -5,7 +5,6 @@
 //! property `_check` helpers exposed by [`super::render_props`].
 
 use crate::tab::markdown_editor::Arena;
-use crate::tab::markdown_editor::{Syntax, View};
 use lb_rs::model::text::offset_types::{Grapheme, RangeExt};
 
 use super::super::input::{Advance, Bound, Event, Increment, Location, Region};
@@ -2027,9 +2026,9 @@ fn find_esc_closes_widget() {
     assert!(ws.editor.find.term.is_some(), "find open before esc");
     let focused = ws.has_focus(find_id);
 
-    // Reproduce the real-app state: the search field's GlyphonTextEdit leaves
-    // its focus-lock filter at `escape: false`, so egui's begin_pass surrenders
-    // focus on the Esc press before `Find::show` runs (#4646).
+    // Reproduce the real-app state: if the search field's focus-lock filter
+    // has `escape: false`, egui's begin_pass surrenders focus on the Esc press
+    // before `Find::show` runs (#4646).
     ws.editor.edit.renderer.ctx.memory_mut(|m| {
         m.set_focus_lock_filter(
             find_id,
@@ -2047,78 +2046,6 @@ fn find_esc_closes_widget() {
     assert!(
         ws.editor.find.term.is_none(),
         "esc should close find (search field focused before esc = {focused})",
-    );
-}
-
-/// The chat connect step's masked key field: a standalone `MdEdit` with
-/// Masked plain source on a single line must produce glyph fragments (the `*`s)
-/// on one unwrapped row, scrolled so a cursor at the end of an overlong key
-/// stays inside the rect.
-#[test]
-fn masked_plaintext_mdedit_renders_glyphs() {
-    use crate::tab::markdown_editor::MdEdit;
-    use crate::theme::palette_v2::{Mode, Theme, ThemeExt as _};
-
-    let ctx = crate::tab::markdown_editor::test_egui_ctx();
-    let mut edit = MdEdit::empty(ctx.clone());
-    edit.renderer.kind = Syntax::Plain;
-    edit.renderer.view = View::Source;
-    edit.renderer.mask = true;
-    edit.renderer.single_line = true;
-    assert_ne!(edit.renderer.kind, Syntax::Markdown, "a key never takes markdown edits");
-    // Long enough that a 300px field must overflow (~8px/char mono).
-    let key = "sk-test-".repeat(16);
-    edit.set_text(&key);
-
-    let rect = egui::Rect::from_min_size(egui::pos2(100., 100.), egui::vec2(300., 30.));
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800., 600.));
-    let frame = |edit: &mut MdEdit| {
-        ctx.run_pass(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
-            ctx.set_lb_theme(Theme::default(Mode::Dark));
-            crate::register_font_system(ctx);
-            ctx.root_ui(|ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    edit.show(ui, rect, egui::Id::unique("key_field"));
-                })
-            });
-        })
-        .textures_delta
-        .clear();
-    };
-    frame(&mut edit);
-
-    let glyph_frags: Vec<_> = edit
-        .renderer
-        .fragments
-        .iter()
-        .filter(|f| matches!(f.content, FragmentContent::Glyphs { .. }))
-        .collect();
-    assert!(!glyph_frags.is_empty(), "masked field produced no glyph fragments (invisible key)");
-    // The caret must resolve against the masked layout — this is what iOS's
-    // caretRect(for:) reads; None here is an invisible native cursor.
-    assert!(
-        edit.cursor_line(5.into()).is_some(),
-        "masked field has no caret line (invisible cursor)"
-    );
-    // Single line: every glyph fragment on one row, none wrapped below.
-    let tops: Vec<i32> = glyph_frags.iter().map(|f| f.rect.top() as i32).collect();
-    assert!(tops.windows(2).all(|w| w[0] == w[1]), "single-line field wrapped: {tops:?}");
-
-    // Cursor at the end of the overlong key → the layout scrolls left to
-    // keep it in view (converges over a couple frames), and the caret lands
-    // inside the rect.
-    let end = edit.renderer.buffer.current.segs.last_cursor_position();
-    edit.renderer.buffer.current.selection = (end, end);
-    for _ in 0..3 {
-        frame(&mut edit);
-    }
-    assert!(edit.single_line_scroll > 0.0, "overlong key did not scroll");
-    let [top, _] = edit.cursor_line(end).unwrap();
-    assert!(
-        top.x >= rect.left() && top.x <= rect.right(),
-        "caret ({}) outside field {rect:?} at scroll {}",
-        top.x,
-        edit.single_line_scroll
     );
 }
 

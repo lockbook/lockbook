@@ -275,16 +275,6 @@ pub struct MdRender {
     pub print: bool,
     pub readonly: bool, // disables task checkboxes and saving
     pub view: View,
-    /// Password mode: render every source byte as `*` while the buffer keeps
-    /// the real text. Only meaningful for plain text shown as source —
-    /// masking a parsed markdown tree isn't defined. Byte-length preserving, so
-    /// cursor/selection mapping is unchanged.
-    pub mask: bool,
-    /// Single-line field mode: lay out on one unbounded line instead of
-    /// wrapping at the shown rect's width. [`MdEdit::show`] pairs this with a
-    /// cursor-following horizontal scroll (the `GlyphonTextEdit`
-    /// `singleline_offset` pattern); the caller's rect clips the overflow.
-    pub single_line: bool,
     pub disable_images: bool, // skip image rendering (e.g. for the mobile toolbar)
     pub contact_linked_sites: bool, // mirror of the persisted pref; gates outbound link fetching
     pub spell_check: bool,    // mirror of the persisted pref; marks misspelled words
@@ -470,11 +460,6 @@ pub struct MdEdit {
     /// scroll area callback.
     pub pending_scroll: Option<ScrollTarget>,
 
-    /// Horizontal scroll (px) of a [`MdRender::single_line`] field — how far
-    /// the one-line layout is shifted left so the cursor stays inside the
-    /// shown rect. Maintained by [`MdEdit::show`]; 0 outside single-line mode.
-    pub single_line_scroll: f32,
-
     /// Vertical scroll (px) of a multi-line field whose content outgrew its
     /// rect (the chat composer at max height). Maintained by [`MdEdit::show`];
     /// 0 while the content fits.
@@ -580,7 +565,6 @@ impl MdEdit {
             ime_reset: false,
             ime_abandoned: None,
             pending_scroll: None,
-            single_line_scroll: 0.0,
             overflow_scroll: 0.0,
             standalone: true,
             overflow_follow: (0, Default::default(), Rect::ZERO),
@@ -951,8 +935,6 @@ impl MdRender {
             print: false,
             readonly: true,
             view: View::Rendered,
-            mask: false,
-            single_line: false,
             disable_images: false,
             contact_linked_sites: false,
             spell_check: false,
@@ -1089,8 +1071,6 @@ impl MdRender {
             print: false,
             readonly: true,
             view: View::Rendered,
-            mask: false,
-            single_line: false,
             embeds: Box::new(()),
             link_resolver: Box::new(()),
             files: Arc::new(RwLock::new(FileCache::empty())),
@@ -1353,8 +1333,6 @@ impl Editor {
             print: false,
             readonly,
             view,
-            mask: false,
-            single_line: false,
             reveal_selection: None,
             entered_atom: None,
             search_range: None,
@@ -1413,7 +1391,6 @@ impl Editor {
                 ime_reset: false,
                 ime_abandoned: None,
                 pending_scroll: None,
-                single_line_scroll: 0.0,
                 overflow_scroll: 0.0,
                 standalone: false,
                 overflow_follow: (0, Default::default(), Rect::ZERO),

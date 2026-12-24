@@ -7,7 +7,6 @@ pub mod button;
 pub mod chrome;
 pub mod color;
 pub mod context_menu;
-pub mod field;
 pub mod file_name;
 pub mod file_row;
 pub mod folder_pick;
@@ -39,13 +38,14 @@ pub use chrome::{
     shortcut_cmd_i, shortcut_cmd_n, shortcut_cmd_o, shortcut_enter, shortcut_esc, shortcut_return,
     shortcut_s, tab_icon,
 };
-pub use color::{FG_HOVER, FG_PRESS, Theme, ThemeExt};
+pub use color::{FG_HOVER, FG_PRESS, Theme, ThemeExt, color_system};
 pub use file_row::{
     crumb_label, ellipsize_path, ellipsize_path_tail, home_crumb, parent_crumbs, path_crumbs,
 };
 pub use interact::{
-    canvas_selected_fills, control_cursor, interact_fill, interact_fill_response, link_cursor,
-    pointer_on, quiet_canvas_fills, quiet_secondary_fills, sense_click,
+    canvas_selected_fills, control_cursor, drain_text_input_events, interact_fill,
+    interact_fill_response, link_cursor, pointer_on, quiet_canvas_fills, quiet_secondary_fills,
+    schedule_valid_until, sense_click,
 };
 pub use layout::{
     FixedPadContent, claim, origin, place_at, remaining_height, ui_width, with_h_pad,
@@ -62,7 +62,6 @@ pub use typography::TypeRole;
 pub use button::{
     Button, icon_button, icon_button_glyph, icon_button_hit, icon_button_mark, icon_plate,
 };
-pub use field::Field;
 pub use file_name::{measure as measure_file_name, paint_body as paint_file_name};
 pub use file_row::FileRow;
 pub use segmented::{segmented, segmented_h, segmented_width};

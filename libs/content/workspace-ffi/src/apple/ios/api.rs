@@ -1238,8 +1238,8 @@ pub unsafe extern "C" fn ios_text_traits(obj: *mut c_void) -> CTextTraits {
         Some(md) => CTextTraits {
             valid: true,
             editable: !md.renderer.readonly,
-            secure: md.renderer.mask,
-            single_line: md.renderer.single_line,
+            secure: false,
+            single_line: false,
             completions: md.emoji_completions.active || md.link_completions.active,
             send_on_return,
         },

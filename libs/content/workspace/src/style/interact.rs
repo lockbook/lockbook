@@ -16,7 +16,7 @@
 //! ## Click without focus
 //! egui's [`Sense::click`] includes `FOCUSABLE`. Prefer [`sense_click`] for
 //! buttons / chips / segmented so pointer hits do not tab-stop and do not
-//! fight sticky text-edit focus ([`super::field::Field`]).
+//! fight sticky text-input focus.
 
 use egui::{Color32, Context, Id, Response, Sense};
 
@@ -25,11 +25,73 @@ use super::color::{FG_HOVER, FG_PRESS, Theme};
 
 /// Click + hover, **not** keyboard-focusable.
 ///
-/// Use for non-text controls. Text edits keep focus unless another text input
-/// (or explicit `request_focus`) takes it — see Field sticky restore.
+/// Use for non-text controls. Text inputs keep focus unless another focusable
+/// control (or explicit `request_focus`) takes it.
 #[inline]
 pub fn sense_click() -> Sense {
     Sense::CLICK
+}
+
+/// Remove keyboard, text, IME, and clipboard events handled by a focused
+/// `lb_ui::controls::text_input` from egui's event queue so downstream widgets
+/// (e.g. `MdEdit` or bare single-key shortcuts) never also process them.
+///
+/// Preserves vertical arrows (list navigation), `Escape`, workspace command
+/// chords (`Cmd+1..9`, `Cmd+F`, `Cmd+O`, etc.), and `Tab` when `claim_tab` is
+/// false.
+pub fn drain_text_input_events(ui: &mut egui::Ui, claim_tab: bool) {
+    ui.input_mut(|i| {
+        i.events.retain(|ev| !should_drain_text_event(ev, claim_tab));
+    });
+}
+
+fn should_drain_text_event(ev: &egui::Event, claim_tab: bool) -> bool {
+    match ev {
+        egui::Event::Text(_)
+        | egui::Event::Ime(_)
+        | egui::Event::Copy
+        | egui::Event::Cut
+        | egui::Event::Paste(_) => true,
+        egui::Event::Key { key, modifiers, .. } => {
+            if modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                ((modifiers.command || modifiers.ctrl)
+                    && matches!(key, egui::Key::A | egui::Key::Z))
+                    || (modifiers.ctrl
+                        && !modifiers.mac_cmd
+                        && !modifiers.shift
+                        && *key == egui::Key::Y)
+                    || matches!(
+                        key,
+                        egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight
+                            | egui::Key::Backspace
+                            | egui::Key::Delete
+                            | egui::Key::Home
+                            | egui::Key::End
+                    )
+            } else {
+                match key {
+                    egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Escape => false,
+                    egui::Key::Tab => claim_tab,
+                    _ => true,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Schedule an egui repaint when an `lb_ui` `MeasureCtx`/`PaintCtx` reports a
+/// `valid_until` deadline (e.g. hover transitions or caret blink).
+pub fn schedule_valid_until(ctx: &Context, now: f64, valid_until: Option<f64>) {
+    if let Some(until) = valid_until {
+        let dt = (until - now).max(0.0);
+        if dt <= 0.0 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(dt));
+        }
+    }
 }
 
 /// The pointing hand, for what goes somewhere: a link in content. Controls,

@@ -16,6 +16,9 @@ pub struct Search {
     /// Expanded folders in the scope tree picker.
     scope_expanded: std::collections::HashSet<lb_rs::Uuid>,
     query_focused: bool,
+    query_id: egui::Id,
+    query_input: text_input::State,
+    query_layout: Option<text_input::Layout>,
     /// Enter in the query field: activate the highlighted result this frame.
     enter_activate: bool,
     /// ⌘Enter: same as Enter, but open in a new tab.
@@ -143,6 +146,9 @@ impl Search {
             scope_dest: None,
             scope_expanded: std::collections::HashSet::new(),
             query_focused: false,
+            query_id: egui::Id::unique("search_query"),
+            query_input: text_input::State::with_text(state.query.clone()),
+            query_layout: None,
             enter_activate: false,
             enter_new_tab: false,
             dismiss: false,
@@ -170,7 +176,14 @@ impl Search {
         self.search_type = state.search_type;
         self.scope_path.clone_from(&state.scope_path);
         self.query.clone_from(&state.query);
+        self.query_input.set_text(state.query.clone());
         self.close_scope_sheet();
+    }
+
+    /// Whether the search query input currently holds keyboard focus.
+    pub fn query_focused(&self, ctx: &Context) -> bool {
+        !self.scope_open
+            && (self.query_input.focused || ctx.memory(|m| m.has_focus(self.query_id)))
     }
 
     fn spawn_build(&mut self, ctx: &Context) {
@@ -259,14 +272,21 @@ impl Search {
         let h = control_height();
         let pad = Space::Sm.pts();
         let gap = Space::Xs.pts();
-        let host = egui::Id::unique("search_query");
-        let edit_id = host.with("edit");
-        // Sheet / this prompt own Enter/Esc before the query Field (it swallows
+        let ctx = ui.ctx().clone();
+        let cs = crate::style::color_system(&ctx);
+        let now = ui.input(|i| i.time);
+
+        if self.query_input.text != self.query {
+            self.query_input.set_text(self.query.clone());
+        }
+
+        // Sheet / this prompt own Enter/Esc before the query input (it swallows
         // both while focused). Sticky restore would also steal focus back after
         // the chip click that opened the sheet.
         let mut sheet_enter = false;
         if self.scope_open {
-            ui.memory_mut(|m| m.surrender_focus(edit_id));
+            self.query_input.blur();
+            ui.memory_mut(|m| m.surrender_focus(self.query_id));
             sheet_enter = ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                     || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
@@ -285,6 +305,7 @@ impl Search {
                 self.scope_path.clear();
             } else if !self.query.is_empty() {
                 self.query.clear();
+                self.query_input.clear();
             } else {
                 self.dismiss = true;
             }
@@ -309,38 +330,126 @@ impl Search {
         let inner_w = (full_w - pad * 2.0).max(1.0);
         let seg_w = segmented_width(ui, t, &opts);
         let chip_w = scope_chip_width(ui, &folder_name, !at_home);
-        let field_w = (inner_w - chip_w - gap - seg_w - gap).max(1.0);
+        let field_w = (inner_w - chip_w - gap - seg_w - gap).max(48.0);
+
+        if !self.scope_open {
+            if ui.memory(|m| m.has_focus(self.query_id)) {
+                if !self.query_input.focused {
+                    self.query_input.focus(now);
+                }
+            } else if !self.initialized {
+                self.initialized = true;
+                self.query_input.focus(now);
+                ui.memory_mut(|m| m.request_focus(self.query_id));
+            } else if self.query_input.focused {
+                self.query_input.blur();
+            }
+        }
+
+        let select_all = self.select_query;
+        if self.select_query && self.query_input.focused {
+            if !self.query_input.text.is_empty() {
+                self.query_input.select_all();
+            }
+            self.select_query = false;
+        }
+
+        let props = text_input::Props::search(hint)
+            .compact(true)
+            .select_all_on_focus(select_all)
+            .claim_tab_when_nonempty(true);
+
+        let frame_input = FrameInput::from_egui(&ctx, ctx.content_rect().size(), false);
+        let was_focused = self.query_input.focused;
+        let query_in =
+            if self.scope_open { frame_input.occlude_all() } else { frame_input };
+        let out = text_input::handle_input(
+            &mut self.query_input,
+            &props,
+            self.query_layout.as_ref(),
+            &query_in,
+        );
+        out.effects.apply_to_egui(&ctx);
+        if out.effects.needs_repaint {
+            ctx.request_repaint();
+        }
+        if was_focused || out.consumed_keyboard {
+            let claim_tab = !self.query_input.text.trim().is_empty();
+            crate::style::drain_text_input_events(ui, claim_tab);
+        }
+        if self.query != self.query_input.text {
+            self.query = self.query_input.text.clone();
+        }
 
         let origin = crate::style::origin(ui);
         let row = Rect::from_min_size(pos2(origin.x + pad, origin.y), vec2(inner_w, h));
         let mut x = row.left();
 
-        crate::style::place_at(
-            ui,
-            Rect::from_min_size(pos2(x, row.top()), vec2(field_w, h)),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                Field::new(t, &mut self.query)
-                    .id(host)
-                    .hint(hint)
-                    .leading(phosphor::SEARCH)
-                    .clearable(true)
-                    .sticky(!self.scope_open)
-                    .select_all_on_focus(self.select_query)
-                    .width(field_w)
-                    .show(ui);
-                if ui.memory(|m| m.has_focus(edit_id)) {
-                    self.select_query = false;
+        let m = MeasureCtx::new(&ctx, now);
+        let field_origin = pos2(x, row.center().y - props.field_height() * 0.5);
+        let lay = text_input::layout(&self.query_input, &props, field_origin, field_w, &m);
+        let query_resp =
+            ui.interact(lay.field_rect, self.query_id, egui::Sense::click_and_drag());
+        let mut p = PaintCtx::new(ui.painter().clone(), now);
+        text_input::paint(&self.query_input, &props, &lay, &cs, &mut p);
+        if let Some(ime) = text_input::ime_output(&self.query_input, &props, &lay) {
+            ctx.output_mut(|o| o.ime = Some(ime));
+        }
+        crate::style::schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), p.valid_until));
+        self.query_layout = Some(lay);
+
+        if query_resp.secondary_clicked() && !self.scope_open {
+            self.query_input.focus(now);
+            ui.memory_mut(|m| m.request_focus(self.query_id));
+        }
+        if let Some(cmd) = crate::style::context_menu::show(&query_resp, t, |e| {
+            e.item(phosphor::SCISSORS, "Cut", SearchEditCmd::Cut);
+            e.item(phosphor::COPY, "Copy", SearchEditCmd::Copy);
+            e.item(phosphor::CLIPBOARD_TEXT, "Paste", SearchEditCmd::Paste);
+            e.separator();
+            e.item(phosphor::SELECTION_ALL, "Select All", SearchEditCmd::SelectAll);
+        }) {
+            self.query_input.focus(now);
+            ui.memory_mut(|m| m.request_focus(self.query_id));
+            match cmd {
+                SearchEditCmd::Cut => {
+                    let cut_in =
+                        FrameInput::idle(now, 0.0, ctx.content_rect().size()).with_cut();
+                    let cut_out = text_input::handle_input(
+                        &mut self.query_input,
+                        &props,
+                        self.query_layout.as_ref(),
+                        &cut_in,
+                    );
+                    cut_out.effects.apply_to_egui(&ctx);
+                    self.query = self.query_input.text.clone();
                 }
-            },
-        );
+                SearchEditCmd::Copy => {
+                    let copy_in =
+                        FrameInput::idle(now, 0.0, ctx.content_rect().size()).with_copy();
+                    let copy_out = text_input::handle_input(
+                        &mut self.query_input,
+                        &props,
+                        self.query_layout.as_ref(),
+                        &copy_in,
+                    );
+                    copy_out.effects.apply_to_egui(&ctx);
+                }
+                SearchEditCmd::Paste => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                SearchEditCmd::SelectAll => {
+                    self.query_input.select_all();
+                }
+            }
+        }
         x += field_w + gap;
 
         let chip_r = Rect::from_min_size(pos2(x, row.top()), vec2(chip_w, h));
         let (chip, cleared) =
             paint_scope_chip(ui, t, chip_r, &folder_name, at_home, self.scope_open, !at_home);
         crate::style::tip_text(
-            ui.ctx(),
+            &ctx,
             &chip,
             "Search is scoped to this folder. Click to choose another.",
         );
@@ -369,17 +478,40 @@ impl Search {
             if self.scope_open {
                 self.close_scope_sheet();
             } else {
-                self.open_scope_sheet(ui.ctx(), files);
+                self.open_scope_sheet(&ctx, files);
                 opened = true;
             }
         }
-        self.show_scope_sheet(ui.ctx(), t, files, opened, sheet_enter);
+        self.show_scope_sheet(&ctx, t, files, opened, sheet_enter);
 
-        self.query_focused = !self.scope_open && ui.memory(|m| m.has_focus(edit_id));
-        if !self.scope_open && (!self.initialized || ui.ctx().memory(|m| m.focused().is_none())) {
-            self.initialized = true;
-            ui.memory_mut(|m| m.request_focus(edit_id));
+        // Sticky focus: keep keyboard focus on the query field while the scope
+        // sheet is closed and nothing else claimed egui focus.
+        if !self.scope_open {
+            let egui_focused = ctx.memory(|m| m.focused());
+            if !self.initialized
+                || self.query_input.focused
+                || egui_focused.is_none()
+                || egui_focused == Some(self.query_id)
+            {
+                self.initialized = true;
+                if !self.query_input.focused {
+                    self.query_input.focus(now);
+                }
+                ctx.memory_mut(|m| {
+                    m.request_focus(self.query_id);
+                    m.set_focus_lock_filter(
+                        self.query_id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: !self.query_input.text.trim().is_empty(),
+                            escape: false,
+                        },
+                    );
+                });
+            }
         }
+        self.query_focused = self.query_focused(&ctx);
     }
 
     fn open_scope_sheet(
@@ -398,7 +530,8 @@ impl Search {
         });
         self.scope_dest = Some(id);
         self.scope_open = true;
-        ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("search_query").with("edit")));
+        self.query_input.blur();
+        ctx.memory_mut(|m| m.surrender_focus(self.query_id));
     }
 
     fn close_scope_sheet(&mut self) {
@@ -681,6 +814,7 @@ impl Workspace {
                 if let ContentState::Open(TabContent::Search(search)) = &mut tab.content {
                     search.scope_path = path;
                     search.query.clear();
+                    search.query_input.clear();
                     search.scope_open = false;
                 }
             }
@@ -966,6 +1100,14 @@ fn preview_placeholder(ui: &mut Ui) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum SearchEditCmd {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -973,14 +1115,16 @@ use std::thread;
 use egui::{Align, Context, Layout, Rect, Ui, Vec2, pos2, vec2};
 use lb_rs::blocking::Lb;
 use lb_rs::search::SearchFilter;
+use lb_ui::controls::text_input;
+use lb_ui::core::{FrameInput, MeasureCtx, PaintCtx, earliest_time};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     file_cache::FilesExt,
     search::{content::ContentSearch, path::PathSearch},
     style::{
-        Field, LIST_PAD, Space, Spacer, Theme, ThemeExt, TypeRole, control_height, phosphor,
-        segmented, segmented_width,
+        LIST_PAD, Space, Spacer, Theme, ThemeExt, TypeRole, control_height, phosphor, segmented,
+        segmented_width,
     },
     tab::{ContentState, TabContent},
     workspace::Workspace,

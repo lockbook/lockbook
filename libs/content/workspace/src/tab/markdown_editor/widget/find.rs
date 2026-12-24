@@ -13,10 +13,10 @@
 //!   `galley_required_ranges()` to also include the current match, ensuring its
 //!   galley exists before `scroll_to_rect` runs.
 //!
-//! - **Event ownership**: `GlyphonTextEdit` consumes keyboard events (including
-//!   Enter) from the egui input queue. We call `process_events()` before
-//!   rendering to capture Enter for navigation, then re-request focus so the
-//!   input stays active.
+//! - **Event ownership**: `lb_ui::controls::text_input` handles keyboard, text,
+//!   IME, and clipboard events in Phase 1 (`handle_input`) before layout and
+//!   paint, and `Find` drains handled events from egui's queue so `MdEdit`
+//!   never sees keys typed into Find/Replace.
 //!
 //! - **Layout cache invalidation**: The current find match affects node reveal
 //!   state and thus cached heights. The caller snapshots
@@ -25,22 +25,22 @@
 //!   handled.
 
 use egui::{
-    Align, Color32, EventFilter, Frame, Id, Key, Layout, Margin, Modifiers, Sense, Stroke,
-    StrokeKind, Ui, pos2, vec2,
+    Align, Color32, EventFilter, Frame, Id, Key, Layout, Margin, Modifiers, Sense, Stroke, Ui,
+    pos2, vec2,
 };
 use lb_rs::model::text::buffer::Buffer;
 use lb_rs::model::text::offset_types::{Byte, Grapheme, RangeExt as _};
+use lb_ui::controls::text_input;
+use lb_ui::core::{FrameInput, MeasureCtx, PaintCtx, earliest_time};
 
 use crate::style::chrome::control_line_height;
-use crate::style::layout::{inset, paint_control_pads};
-use crate::style::space::control as control_space;
 use crate::style::{
-    CHROME_BAND_GLYPH, Radius, STROKE_HAIRLINE, Space, ThemeExt, TypeRole, claim, control_height,
-    origin, phosphor, place_at, sense_click, tip_text,
+    CHROME_BAND_GLYPH, Space, ThemeExt, TypeRole, claim, color_system, control_height,
+    drain_text_input_events, origin, phosphor, place_at, schedule_valid_until, sense_click,
+    tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::widgets::GlyphonLabel;
-use crate::widgets::GlyphonTextEdit;
 
 use super::super::input::{Event, Region};
 
@@ -64,6 +64,10 @@ pub struct Find {
     matches_deps: (u64, Option<String>, bool, bool, bool),
     /// Index into `matches` for the currently focused match, if any.
     pub current_match: Option<usize>,
+    find_input: text_input::State,
+    find_layout: Option<text_input::Layout>,
+    replace_input: text_input::State,
+    replace_layout: Option<text_input::Layout>,
 }
 
 impl Default for Find {
@@ -83,6 +87,10 @@ impl Default for Find {
             matches: Vec::new(),
             matches_deps: (0, None, false, false, false),
             current_match: None,
+            find_input: text_input::State::new(),
+            find_layout: None,
+            replace_input: text_input::State::new(),
+            replace_layout: None,
         }
     }
 }
@@ -126,6 +134,15 @@ impl Find {
     ) -> FindOutput {
         let mut output = FindOutput::default();
 
+        if self.term.is_none()
+            && (self.find_input.focused
+                || self.replace_input.focused
+                || self.find_layout.is_some()
+                || self.replace_layout.is_some())
+        {
+            self.blur_inputs(ui.ctx());
+        }
+
         // Consume Esc before the text fields do (they only surrender their own
         // focus), or the widget never closes (#4646).
         let field_focused = self.prev_focused
@@ -134,7 +151,7 @@ impl Find {
             && field_focused
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
-            self.close_to_match(&mut output);
+            self.close_to_match(&mut output, ui.ctx());
             ui.ctx().request_repaint();
             return output;
         }
@@ -142,8 +159,15 @@ impl Find {
         let open = std::mem::take(&mut self.open_requested)
             || ui.input(|i| i.key_pressed(Key::F) && i.modifiers.command && !i.modifiers.shift);
         if open {
+            let now = ui.input(|i| i.time);
             if self.term.is_none() {
                 let term = String::from(&buffer[buffer.current.selection]);
+                self.find_input.set_text(term.clone());
+                self.find_input.focus(now);
+                if !term.is_empty() {
+                    self.find_input.select_all();
+                }
+                self.replace_input.blur();
                 self.term = Some(term);
                 self.select_all_on_focus = true;
                 ui.memory_mut(|m| m.request_focus(self.id));
@@ -157,7 +181,8 @@ impl Find {
             // field, adopting any fresh editor selection as the term.
             let selected = String::from(&buffer[buffer.current.selection]);
             if !selected.is_empty() {
-                *self.term.as_mut().unwrap() = selected;
+                *self.term.as_mut().unwrap() = selected.clone();
+                self.find_input.set_text(selected);
                 let anchor = self
                     .current_match_range()
                     .map(|m| m.start())
@@ -166,6 +191,11 @@ impl Find {
                 output.scroll_to_match = !self.matches.is_empty();
             }
             self.select_all_on_focus = true;
+            self.find_input.focus(now);
+            if !self.find_input.text.is_empty() {
+                self.find_input.select_all();
+            }
+            self.replace_input.blur();
             ui.memory_mut(|m| m.request_focus(self.id));
         }
 
@@ -178,6 +208,7 @@ impl Find {
                 .show(ui, |ui| self.show_inner(buffer, text_seq, ui, &mut output));
         }
 
+        let now = ui.input(|i| i.time);
         let focus_filter =
             EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
         let find_focused = ui.memory(|m| m.has_focus(self.id));
@@ -188,7 +219,7 @@ impl Find {
         // ends find, as Escape does.
         if focused && self.was_focused && !keyboard_shown && self.term.is_some() {
             self.was_focused = false;
-            self.close_to_match(&mut output);
+            self.close_to_match(&mut output, ui.ctx());
             ui.ctx().request_repaint();
             return output;
         }
@@ -200,12 +231,16 @@ impl Find {
         if find_focused {
             ui.memory_mut(|m| m.set_focus_lock_filter(self.id, focus_filter));
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                self.find_input.blur();
+                self.replace_input.focus(now);
                 ui.memory_mut(|m| m.request_focus(self.replace_id));
             }
         }
         if replace_focused {
             ui.memory_mut(|m| m.set_focus_lock_filter(self.replace_id, focus_filter));
             if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
+                self.replace_input.blur();
+                self.find_input.focus(now);
                 ui.memory_mut(|m| m.request_focus(self.id));
             }
         }
@@ -216,56 +251,152 @@ impl Find {
     fn show_inner(&mut self, buffer: &Buffer, text_seq: u64, ui: &mut Ui, output: &mut FindOutput) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-            let Some(term) = &mut self.term else {
+            if self.term.is_none() {
                 return;
-            };
+            }
 
             // don't render if there's not enough space
             if ui.available_width() < 100. {
                 return;
             }
 
-            let t = ui.ctx().get_lb_theme();
+            let ctx = ui.ctx().clone();
+            let t = ctx.get_lb_theme();
+            let cs = color_system(&ctx);
+            let now = ui.input(|i| i.time);
             let gap = Space::Xs.pts();
             let rtl = Layout::right_to_left(Align::Center);
             let icon_spacing = egui::vec2(gap, 0.0);
 
-            // process keyboard events before layout so Enter is captured
-            let before_term = term.clone();
-            // Tab moves find ↔ replace; don't let a non-empty field claim it.
-            let find_submitted = GlyphonTextEdit::process_events_ex(ui, self.id, term, None, false);
-            let find_shift = ui.input(|i| i.modifiers.shift);
-            let replace_submitted = GlyphonTextEdit::process_events_ex(
-                ui,
-                self.replace_id,
-                &mut self.replace_term,
-                None,
-                false,
+            // Sync external mutations (e.g. Cmd+F or tests writing `find.term`).
+            if let Some(term) = &self.term {
+                if self.find_input.text != *term {
+                    self.find_input.set_text(term.clone());
+                }
+            }
+            if self.replace_input.text != self.replace_term {
+                self.replace_input.set_text(self.replace_term.clone());
+            }
+
+            // Sync focus from egui memory before Phase 1 input handling.
+            let egui_find_focused = ui.memory(|m| m.has_focus(self.id));
+            let egui_replace_focused = ui.memory(|m| m.has_focus(self.replace_id));
+            if egui_find_focused && !self.find_input.focused {
+                self.find_input.focus(now);
+            } else if !egui_find_focused && self.find_input.focused {
+                self.find_input.blur();
+            }
+            if egui_replace_focused && !self.replace_input.focused {
+                self.replace_input.focus(now);
+            } else if !egui_replace_focused && self.replace_input.focused {
+                self.replace_input.blur();
+            }
+
+            let select_all = self.select_all_on_focus;
+            if self.select_all_on_focus && self.find_input.focused {
+                if !self.find_input.text.is_empty() {
+                    self.find_input.select_all();
+                }
+                self.select_all_on_focus = false;
+            }
+
+            // Phase 1: process input before layout so Enter is captured and
+            // typed events are drained before `MdEdit` sees them.
+            let find_props = text_input::Props::new("Search")
+                .compact(true)
+                .select_all_on_focus(select_all);
+            let replace_props = text_input::Props::new("Replace").compact(true);
+
+            let frame_input = FrameInput::from_egui(&ctx, ctx.content_rect().size(), false);
+            let find_shift = frame_input
+                .keys
+                .iter()
+                .any(|k| k.key == Key::Enter && k.modifiers.shift);
+            let was_any_focused = self.find_input.focused || self.replace_input.focused;
+
+            let find_out = text_input::handle_input(
+                &mut self.find_input,
+                &find_props,
+                self.find_layout.as_ref(),
+                &frame_input,
+            );
+            let replace_out = text_input::handle_input(
+                &mut self.replace_input,
+                &replace_props,
+                self.replace_layout.as_ref(),
+                &frame_input,
             );
 
-            let mut term_changed = *term != before_term;
+            let mut effects = find_out.effects;
+            effects.merge(replace_out.effects);
+            effects.apply_to_egui(&ctx);
+            if effects.needs_repaint {
+                ctx.request_repaint();
+            }
+
+            // Sync focus back to egui memory so `Find::focused(&ctx)` and
+            // `workspace.chrome_text_focused()` reflect pointer focus immediately.
+            if self.find_input.focused {
+                ui.memory_mut(|m| m.request_focus(self.id));
+            } else if ui.memory(|m| m.has_focus(self.id)) {
+                ui.memory_mut(|m| m.surrender_focus(self.id));
+            }
+            if self.replace_input.focused {
+                ui.memory_mut(|m| m.request_focus(self.replace_id));
+            } else if ui.memory(|m| m.has_focus(self.replace_id)) {
+                ui.memory_mut(|m| m.surrender_focus(self.replace_id));
+            }
+
+            // Tab moves find ↔ replace; don't let a non-empty field claim it.
+            if was_any_focused || find_out.consumed_keyboard || replace_out.consumed_keyboard {
+                drain_text_input_events(ui, false);
+            }
+
+            let mut term_changed = find_out.changed;
+            if let Some(term) = &mut self.term {
+                if *term != self.find_input.text {
+                    *term = self.find_input.text.clone();
+                    term_changed = true;
+                }
+            }
+            if self.replace_term != self.replace_input.text {
+                self.replace_term = self.replace_input.text.clone();
+            }
+
+            if term_changed {
+                let anchor = self
+                    .current_match_range()
+                    .map(|m| m.start())
+                    .unwrap_or(buffer.current.selection.start());
+                self.refresh_matches(buffer, text_seq, anchor);
+                if !self.matches.is_empty() {
+                    output.scroll_to_match = true;
+                }
+                term_changed = false;
+            }
+
             let mut navigate: Option<bool> = None;
             let mut replace_one = false;
             let mut replace_all = false;
             let mut closed = false;
 
-            if find_submitted {
+            if find_out.submitted {
                 navigate = Some(!find_shift);
-                ui.memory_mut(|m| m.request_focus(self.id));
             }
-            if replace_submitted {
+            if replace_out.submitted {
                 replace_one = true;
-                ui.memory_mut(|m| m.request_focus(self.replace_id));
             }
 
             // Measured rows the same height as the field so icons share its
             // vertical center (don't let leftover editor height steal Align::Center).
             let row_w = ui.available_width();
-            let row_h = control_height();
+            let row_h = control_height().max(text_input::HEIGHT_COMPACT);
 
-            // search row: RTL — draw buttons first, input fills remainder
-            let mut input_width = 0f32;
+            // search row: RTL — draw buttons first, then match count, input fills remainder
+            let mut replace_field_w = 0f32;
             let search_row = egui::Rect::from_min_size(origin(ui), vec2(row_w, row_h));
+            let m = MeasureCtx::new(&ctx, now);
+            let mut valid_until = None;
             place_at(ui, search_row, rtl, |ui| {
                 ui.spacing_mut().item_spacing = icon_spacing;
 
@@ -286,57 +417,62 @@ impl Find {
                     }
                 }
 
-                input_width = ui.available_width();
-                let find_focus = ui.memory(|m| m.has_focus(self.id));
-                let input_resp = find_field(ui, &t, input_width, find_focus, |ui| {
-                    ui.with_layout(rtl, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                        let label = match self.current_match {
-                            Some(idx) => format!("{} / {}", idx + 1, self.matches.len()),
-                            None if !term.is_empty() => "No results".into(),
-                            _ => String::new(),
-                        };
-                        if !label.is_empty() {
-                            find_count(ui, &t, &label);
-                            ui.add_space(gap);
-                        }
+                replace_field_w = ui.available_width();
 
-                        let mut edit = GlyphonTextEdit::new(term)
-                            .id(self.id)
-                            .font_size(TypeRole::Body.size())
-                            .line_height(control_line_height())
-                            .hint_text("Search")
-                            .claim_tab_when_nonempty(false);
-                        if self.select_all_on_focus {
-                            edit = edit.select_all();
-                            self.select_all_on_focus = false;
-                        }
-                        edit.show(ui);
-                    });
-                });
-                if input_resp.clicked() {
-                    ui.memory_mut(|m| m.request_focus(self.id));
+                let count_label = match self.current_match {
+                    Some(idx) => format!("{} / {}", idx + 1, self.matches.len()),
+                    None if !self.find_input.text.is_empty() => "No results".into(),
+                    _ => String::new(),
+                };
+                if !count_label.is_empty() {
+                    find_count(ui, &t, &count_label);
                 }
+
+                let find_w = ui.available_width().max(48.0);
+                let (slot, _) = ui.allocate_exact_size(vec2(find_w, row_h), Sense::hover());
+                let field_origin =
+                    pos2(slot.left(), slot.center().y - find_props.field_height() * 0.5);
+                let lay =
+                    text_input::layout(&self.find_input, &find_props, field_origin, find_w, &m);
+                ui.interact(lay.field_rect, self.id, Sense::click_and_drag());
+                let mut p = PaintCtx::new(ui.painter().clone(), now);
+                text_input::paint(&self.find_input, &find_props, &lay, &cs, &mut p);
+                if let Some(ime) = text_input::ime_output(&self.find_input, &find_props, &lay) {
+                    ctx.output_mut(|o| o.ime = Some(ime));
+                }
+                valid_until = earliest_time(valid_until, p.valid_until);
+                self.find_layout = Some(lay);
             });
             claim(ui, search_row);
 
             ui.add_space(gap);
 
-            // replace row: LTR — input at same width as search, then buttons
+            // replace row: LTR — input at same column width as search+count, then buttons
             let replace_row = egui::Rect::from_min_size(origin(ui), vec2(row_w, row_h));
             place_at(ui, replace_row, Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = icon_spacing;
 
-                let replace_focus = ui.memory(|m| m.has_focus(self.replace_id));
-                find_field(ui, &t, input_width, replace_focus, |ui| {
-                    GlyphonTextEdit::new(&mut self.replace_term)
-                        .id(self.replace_id)
-                        .font_size(TypeRole::Body.size())
-                        .line_height(control_line_height())
-                        .hint_text("Replace")
-                        .claim_tab_when_nonempty(false)
-                        .show(ui);
-                });
+                let rep_w = replace_field_w.max(48.0);
+                let (slot, _) = ui.allocate_exact_size(vec2(rep_w, row_h), Sense::hover());
+                let field_origin =
+                    pos2(slot.left(), slot.center().y - replace_props.field_height() * 0.5);
+                let lay = text_input::layout(
+                    &self.replace_input,
+                    &replace_props,
+                    field_origin,
+                    rep_w,
+                    &m,
+                );
+                ui.interact(lay.field_rect, self.replace_id, Sense::click_and_drag());
+                let mut p = PaintCtx::new(ui.painter().clone(), now);
+                text_input::paint(&self.replace_input, &replace_props, &lay, &cs, &mut p);
+                if let Some(ime) = text_input::ime_output(&self.replace_input, &replace_props, &lay)
+                {
+                    ctx.output_mut(|o| o.ime = Some(ime));
+                }
+                valid_until = earliest_time(valid_until, p.valid_until);
+                self.replace_layout = Some(lay);
+
                 if find_icon(ui, &t, phosphor::REPEAT, true, "Replace") {
                     replace_one = true;
                 }
@@ -351,6 +487,8 @@ impl Find {
                 }
             });
             claim(ui, replace_row);
+
+            schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), valid_until));
 
             // apply state transitions
             if term_changed {
@@ -387,21 +525,33 @@ impl Find {
                 }
             }
             if closed {
-                self.close_to_match(output);
-                ui.ctx().request_repaint();
+                self.close_to_match(output, &ctx);
+                ctx.request_repaint();
             }
+        });
+    }
+
+    fn blur_inputs(&mut self, ctx: &egui::Context) {
+        self.find_input.blur();
+        self.replace_input.blur();
+        self.find_layout = None;
+        self.replace_layout = None;
+        self.prev_focused = false;
+        ctx.memory_mut(|m| {
+            m.surrender_focus(self.id);
+            m.surrender_focus(self.replace_id);
         });
     }
 
     /// Close the widget, seeding the editor selection from the current match so
     /// the user resumes editing where they searched (#4646).
-    fn close_to_match(&mut self, output: &mut FindOutput) {
+    fn close_to_match(&mut self, output: &mut FindOutput, ctx: &egui::Context) {
         if let Some(range) = self.current_match_range() {
             output
                 .events
                 .push(Event::Select { region: Region::from(range) });
         }
-        self.close_state();
+        self.close_state(ctx);
         output.closed = true;
     }
 
@@ -415,10 +565,11 @@ impl Find {
         }
     }
 
-    fn close_state(&mut self) {
+    fn close_state(&mut self, ctx: &egui::Context) {
         self.term = None;
         self.matches.clear();
         self.current_match = None;
+        self.blur_inputs(ctx);
     }
 
     /// Recompute `matches` if any input (buffer text, term, search flags)
@@ -612,31 +763,6 @@ fn find_count(ui: &mut Ui, t: &crate::style::Theme, label: &str) {
         ui.allocate_exact_size(vec2(count.size.x, control_line_height()), Sense::hover());
     let top = rect.center().y - count.size.y / 2.0;
     count.paint(ui.painter(), pos2(rect.left(), top));
-}
-
-fn find_field(
-    ui: &mut Ui, t: &crate::style::Theme, width: f32, focused: bool, add: impl FnOnce(&mut Ui),
-) -> egui::Response {
-    let h = control_height();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width.max(1.0), h), sense_click());
-    // One step off the find bar (extreme/`neutral_bg`) so the field reads as a
-    // plate. Focus is the stroke, not a second fill.
-    let fill = t.neutral_bg_secondary();
-    let stroke_c = if focused { t.neutral_fg() } else { t.neutral() };
-    ui.painter()
-        .rect_filled(rect, Radius::Control.corner(), fill);
-    ui.painter().rect_stroke(
-        rect,
-        Radius::Control.corner(),
-        Stroke::new(STROKE_HAIRLINE, stroke_c),
-        StrokeKind::Inside,
-    );
-    let pad_x = control_space::PAD_X;
-    let pad_y = control_space::PAD_Y;
-    paint_control_pads(ui, rect, pad_x, pad_y);
-    let inner = inset(rect, pad_x.pts(), pad_y.pts());
-    place_at(ui, inner, Layout::left_to_right(Align::Center), add);
-    resp
 }
 
 fn is_whole_word(text: &str, byte_start: usize, byte_end: usize) -> bool {

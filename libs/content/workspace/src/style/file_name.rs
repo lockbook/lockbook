@@ -4,7 +4,7 @@
 //! fonts — Twemoji is intentionally not an egui proportional fallback (it fights
 //! phosphor PUA and color-font handling). Use:
 //! - display: [`paint`] / [`measure`] ([`GlyphonLabel`])
-//! - edit: [`crate::widgets::GlyphonTextEdit`] (see [`super::field::Field`])
+//! - edit: [`lb_ui::controls::text_input`]
 
 use crate::widgets::{GlyphonLabel, TextOverflow};
 use egui::{Color32, Rect, Ui, pos2, vec2};
