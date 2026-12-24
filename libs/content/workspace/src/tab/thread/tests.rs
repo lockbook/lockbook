@@ -3332,7 +3332,7 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
         "clicking embedded vault image in prompt bubble must open its Lockbook tab"
     );
 
-    // 4. Return to thread tab and click the tool-returned picture (`shots` MdLabel).
+    // 4. Return to thread tab and click the tool-returned picture (`shots` MdEdit).
     reopen_thread(&mut t, "4-tool-shot");
     let shot_img = thread(&mut t)
         .rows[0]

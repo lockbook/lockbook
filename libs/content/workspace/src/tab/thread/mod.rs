@@ -31,9 +31,11 @@ use crate::widgets::image_cache::ImageCache;
 use crate::workspace::{SendShortcut, ThreadPrefs, WsPersistentStore};
 
 pub mod supervisor;
+mod surface;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod ui_bridge;
 mod view;
 
 use supervisor::{Supervisor, Threads};
@@ -107,7 +109,6 @@ pub struct Thread {
     asking: Option<Asking>,
     reviewing: Option<Asking>,
     approval_code: MdEdit,
-    last_approval: Option<Approval>,
     // TEMP: /note preview approvals
     preview_approvals: Vec<Approval>,
     pub composer: MdEdit,
@@ -152,11 +153,30 @@ pub struct Thread {
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
     following: bool,
-    /// Last vertical scroll offset, used to detect upward scrolls.
+    /// Last vertical scroll offset, synced deterministically from `sticky_viewport`.
     last_scroll_offset: f32,
     /// Monotonic counter incremented when thread link/artifact bindings rebuild so
     /// [`ImageEmbedResolver::seq`] invalidates cached embed layouts.
     embed_gen: u64,
+
+    // `lb-ui` 3-phase retained states and previous-frame layouts.
+    theme_cache: ui_bridge::ThemeCache,
+    kb_focus_visible: bool,
+    viewport_ui: lb_ui::containers::sticky_viewport::State,
+    last_viewport: Option<lb_ui::containers::sticky_viewport::Layout>,
+    last_content_height: f32,
+    last_turn_ys: Vec<(usize, f32)>,
+    minimap_ui: lb_ui::compositions::thread::turn_minimap::State,
+    last_minimap: Option<lb_ui::compositions::thread::turn_minimap::Layout>,
+    approval_ui: lb_ui::compositions::thread::approval_deck::State,
+    last_approval_layout: Option<lb_ui::compositions::thread::approval_deck::Layout>,
+    error_banner: lb_ui::compositions::thread::status_banner::State,
+    error_expand_interact: lb_ui::primitives::Interact,
+    last_error_layout: Option<lb_ui::compositions::thread::status_banner::Layout>,
+    updated_banner: lb_ui::compositions::thread::status_banner::State,
+    last_updated_layout: Option<lb_ui::compositions::thread::status_banner::Layout>,
+    pending_banner: lb_ui::compositions::thread::status_banner::State,
+    last_pending_layout: Option<lb_ui::compositions::thread::status_banner::Layout>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -200,6 +220,14 @@ struct Row {
     area: Rect,
     /// Where the open trace drew last frame.
     trace: Rect,
+    bubble: lb_ui::compositions::thread::message_bubble::State,
+    last_bubble: Option<lb_ui::compositions::thread::message_bubble::Layout>,
+    queued_banner: lb_ui::compositions::thread::status_banner::State,
+    last_queued: Option<lb_ui::compositions::thread::status_banner::Layout>,
+    trace_ui: lb_ui::compositions::thread::work_trace::State,
+    last_trace: Option<lb_ui::compositions::thread::work_trace::Layout>,
+    reply_ui: lb_ui::compositions::thread::assistant_reply::State,
+    last_reply: Option<lb_ui::compositions::thread::assistant_reply::Layout>,
 }
 
 impl Row {
@@ -580,7 +608,6 @@ impl Thread {
             asking: None,
             reviewing: None,
             approval_code: MdEdit::measured_prose(res.ctx.clone()),
-            last_approval: None,
             // TEMP: /note preview approvals
             preview_approvals: Vec::new(),
             composer,
@@ -614,6 +641,23 @@ impl Thread {
             following: true,
             last_scroll_offset: 0.0,
             embed_gen: 0,
+            theme_cache: ui_bridge::ThemeCache::default(),
+            kb_focus_visible: false,
+            viewport_ui: lb_ui::containers::sticky_viewport::State::with_detent(0.0),
+            last_viewport: None,
+            last_content_height: 0.0,
+            last_turn_ys: Vec::new(),
+            minimap_ui: lb_ui::compositions::thread::turn_minimap::State::new(),
+            last_minimap: None,
+            approval_ui: lb_ui::compositions::thread::approval_deck::State::new(),
+            last_approval_layout: None,
+            error_banner: lb_ui::compositions::thread::status_banner::State::new(),
+            error_expand_interact: lb_ui::primitives::Interact::new(),
+            last_error_layout: None,
+            updated_banner: lb_ui::compositions::thread::status_banner::State::new(),
+            last_updated_layout: None,
+            pending_banner: lb_ui::compositions::thread::status_banner::State::new(),
+            last_pending_layout: None,
         };
         thread.forked_from = thread.buffer.fork().map(|fork| {
             let name = res.files.read().ok().and_then(|files| {
@@ -844,6 +888,14 @@ impl Thread {
             opened: HashSet::new(),
             area: Rect::NOTHING,
             trace: Rect::NOTHING,
+            bubble: lb_ui::compositions::thread::message_bubble::State::new(),
+            last_bubble: None,
+            queued_banner: lb_ui::compositions::thread::status_banner::State::new(),
+            last_queued: None,
+            trace_ui: lb_ui::compositions::thread::work_trace::State::collapsed(),
+            last_trace: None,
+            reply_ui: lb_ui::compositions::thread::assistant_reply::State::new(),
+            last_reply: None,
         }
     }
 
