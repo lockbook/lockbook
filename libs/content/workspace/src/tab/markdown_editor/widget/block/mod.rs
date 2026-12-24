@@ -847,6 +847,7 @@ pub struct LayoutCache {
     pub height: RefCell<HashMap<u64, (f32, HeightDeps)>>,
     pub height_approx: RefCell<HashMap<u64, (f32, HeightDeps)>>,
     pub measured_size: std::cell::Cell<Option<(MeasureKey, egui::Vec2)>>,
+    pub measured_height: std::cell::Cell<Option<(MeasureKey, f32)>>,
     pub line_prefix_len: RefCell<HashMap<LinePrefixKey, LinePrefixValue>>,
     pub node_range: RefCell<HashMap<u64, (Grapheme, Grapheme)>>,
     /// Each table's column widths, with the inputs heights have.
@@ -883,6 +884,7 @@ impl LayoutCache {
         self.height.borrow_mut().clear();
         self.height_approx.borrow_mut().clear();
         self.measured_size.set(None);
+        self.measured_height.set(None);
         self.line_prefix_len.borrow_mut().clear();
         self.node_range.borrow_mut().clear();
         self.table_columns.borrow_mut().clear();

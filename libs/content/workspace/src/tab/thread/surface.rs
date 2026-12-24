@@ -15,9 +15,10 @@ use egui::{
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Outcome, TaskStatus};
 use lb_thread::render::{Step, Tool, TurnView, duration};
-use lb_thread::{Answer, Approval, Command};
+use lb_thread::Approval;
 use lb_ui::compositions::thread::{
-    approval_deck, assistant_reply, message_bubble, status_banner, turn_minimap, work_trace,
+    approval_deck, assistant_reply, machine, message_bubble, status_banner, turn_minimap,
+    work_trace,
 };
 use lb_ui::containers::{disclosure, sticky_viewport};
 use lb_ui::core::{FrameEffects, FrameInput};
@@ -49,7 +50,7 @@ const APPROVAL_GAP_BOTTOM: f32 = Space::S8.pts();
 
 #[derive(Clone, Copy)]
 enum Ask {
-    SendNow,
+    SendNow(Uuid),
     Unsend(Uuid),
     Edit(Uuid),
     Fork(Uuid, bool),
@@ -536,6 +537,35 @@ fn compute_trace_step_rects(
     rects
 }
 
+fn translate_closed_trace_layout(
+    mut lay: work_trace::Layout,
+    origin: Pos2,
+) -> work_trace::Layout {
+    let delta = origin - lay.rect.min;
+    if delta == Vec2::ZERO {
+        return lay;
+    }
+    lay.rect = lay.rect.translate(delta);
+    lay.disclosure.rect = lay.disclosure.rect.translate(delta);
+    lay.disclosure.header_rect = lay.disclosure.header_rect.translate(delta);
+    lay.disclosure.chevron_center += delta;
+    if let Some(c) = &mut lay.disclosure.leading_center {
+        *c += delta;
+    }
+    lay.disclosure.title.1 += delta;
+    if let Some((_, pos)) = &mut lay.disclosure.summary {
+        *pos += delta;
+    }
+    if let Some((_, pos)) = &mut lay.disclosure.meta_text {
+        *pos += delta;
+    }
+    if let Some(r) = &mut lay.disclosure.body_rect {
+        *r = r.translate(delta);
+    }
+    lay.disclosure.guide_x += delta.x;
+    lay
+}
+
 fn prepare_reader_for_paint(ui: &Ui, reader: &mut MdEdit, id: Id) -> bool {
     let focused = ui.memory(|m| m.has_focus(id));
     let idle = reader.in_progress_selection.is_none() && reader.event.internal_events.is_empty();
@@ -738,15 +768,21 @@ impl Thread {
         let wheel_in_turns = pointer_in_rect || (no_hover && !overlay_open && steps == 0);
         self.user_scrolled = wheel_in_turns && scroll_delta != Vec2::ZERO;
 
-        // Sync caller/test mutations to `self.following` and `self.jump`.
+        // Keep `ThreadMachine` synced with latest turns, capabilities, approvals, and stream.
+        self.sync_machine(now);
+
+        // Sync caller/test mutations to `self.jump` and mirror `machine.is_pinned()`.
         let jumping = std::mem::take(&mut self.jump);
         if jumping {
-            self.following = true;
-            self.viewport_ui.follow_bottom();
-        } else if self.viewport_ui.following != self.following {
-            self.viewport_ui.following = self.following;
-            if self.following {
-                self.viewport_ui.pending_reveal = None;
+            self.apply_machine(machine::Action::JumpToBottom);
+            self.jump = false;
+        } else {
+            self.following = self.machine.is_pinned();
+            if self.viewport_ui.following != self.following {
+                self.viewport_ui.following = self.following;
+                if self.following {
+                    self.viewport_ui.pending_reveal = None;
+                }
             }
         }
 
@@ -761,11 +797,6 @@ impl Thread {
         let busy = states.contains(&State::Running);
         let agent = self.agent();
         let settled = self.can_edit_messages(now);
-        let first_queued = states.iter().enumerate().find_map(|(at, st)| {
-            let id = self.row_by_idx(at).view.id;
-            (busy && *st == State::Sent && self.run.as_ref().is_some_and(|r| r.open.contains(&id)))
-                .then_some(id)
-        });
         let mut authors = self
             .rows
             .iter()
@@ -790,7 +821,7 @@ impl Thread {
         // Phase 1 — Input (`&mut State` using previous frame's layouts)
         // =====================================================================
         let mut minimap_consumed = false;
-        let mut jumped_turn_y: Option<f32> = None;
+        let mut jumped_turn: Option<(Uuid, f32)> = None;
 
         // 1a. Turn Minimap rail input (desktop only).
         if !touch && !self.last_turn_ys.is_empty() && !overlay_open {
@@ -847,7 +878,10 @@ impl Thread {
                         self.bookmark(mk.turn_id);
                     } else {
                         self.seek = Some((mk.turn_id, frame));
-                        jumped_turn_y = Some((mk.y_local - rect.top() - TURN_GAP / 2.0).max(0.0));
+                        jumped_turn = Some((
+                            mk.turn_id,
+                            (mk.y_local - rect.top() - TURN_GAP / 2.0).max(0.0),
+                        ));
                     }
                 }
             }
@@ -880,14 +914,19 @@ impl Thread {
                 if let Some(idx) = stepped {
                     let mk = &prev_marks_owned[idx];
                     self.seek = Some((mk.turn_id, frame));
-                    jumped_turn_y = Some((mk.y_local - rect.top() - TURN_GAP / 2.0).max(0.0));
+                    jumped_turn = Some((
+                        mk.turn_id,
+                        (mk.y_local - rect.top() - TURN_GAP / 2.0).max(0.0),
+                    ));
                 }
             }
         }
 
-        if let Some(target_y) = jumped_turn_y {
-            self.viewport_ui.reveal_y(target_y);
-            self.following = false;
+        if let Some((turn_id, target_y)) = jumped_turn {
+            self.apply_machine(machine::Action::ScrollToTurn {
+                turn: turn_id.into_bytes(),
+                target_offset_y: target_y,
+            });
         }
 
         // 1b. Sticky bottom-following scroll viewport input.
@@ -930,9 +969,12 @@ impl Thread {
             }
         }
 
+        let prev_following = self.viewport_ui.following;
+        let prev_scroll_y = self.viewport_ui.scroll_y;
+
         // Disengage immediately on explicit upward wheel/touch-drag (matching 120Hz fine drag
         // and iPad trackpad expectations without waiting for detent accumulation).
-        if !jumping && jumped_turn_y.is_none() && (wheel_up || drag_up) && self.viewport_ui.following
+        if !jumping && jumped_turn.is_none() && (wheel_up || drag_up) && self.viewport_ui.following
         {
             self.viewport_ui.following = false;
         }
@@ -965,7 +1007,51 @@ impl Thread {
             }
             effects.request_repaint();
         }
-        self.following = self.viewport_ui.following;
+
+        // Synchronize user scroll interactions into `ThreadMachine` (never re-pinning
+        // `Free -> Pinned` without explicit downward scroll to bottom or JumpToBottom).
+        if vp_out.jumped_to_bottom {
+            self.apply_machine(machine::Action::JumpToBottom);
+            self.jump = false;
+        } else if !jumping && jumped_turn.is_none() {
+            let max_scroll = sticky_viewport::State::max_scroll(
+                rect.height(),
+                self.last_content_height,
+                bottom_pad,
+            );
+            let user_scrolled_event = prev_following != self.viewport_ui.following
+                || vp_out.scrolled
+                || touch_drag.abs() > 1e-4
+                || wheel_up
+                || drag_up;
+            if user_scrolled_event {
+                let wheel_down =
+                    wheel_in_turns && (scroll_delta.y < 0.0 || wheel_event_y < 0.0);
+                let delta_y = if wheel_up || drag_up {
+                    1.0
+                } else if (self.viewport_ui.following && !prev_following)
+                    || wheel_down
+                    || drag_down
+                    || self.viewport_ui.scroll_y > prev_scroll_y + 1e-3
+                {
+                    -1.0
+                } else if self.viewport_ui.scroll_y < prev_scroll_y - 1e-3 {
+                    1.0
+                } else {
+                    0.0
+                };
+                let at_bottom =
+                    self.viewport_ui.following || self.viewport_ui.scroll_y >= max_scroll - 4.0;
+                self.apply_machine(machine::Action::ScrollUser {
+                    delta_y,
+                    new_offset_y: self.viewport_ui.scroll_y,
+                    at_bottom,
+                });
+                self.jump = false;
+            }
+        }
+        self.following = self.machine.is_pinned();
+        self.viewport_ui.following = self.following;
 
         // 1c. Per-turn interactive `lb-ui` components (`message_bubble`, `status_banner`,
         // `work_trace`, `assistant_reply`) receive pointer events masked to the viewport
@@ -976,13 +1062,13 @@ impl Thread {
             input.clone()
         };
         let content_input = to_content_input(&child_base, self.last_viewport.as_ref());
-        let pointer_screen_pos = input.pointer.pos;
-        let following_now = self.following;
         let mut asked: Option<Ask> = None;
+        let mut toggled_folds: Vec<machine::TurnKey> = Vec::new();
 
         for (at, &state) in states.iter().enumerate().take(total_turns) {
             let running = state == State::Running;
             let row_id = self.row_by_idx(at).view.id;
+            let key = row_id.into_bytes();
             let mine = {
                 let row = self.row_by_idx(at);
                 row.view.by == self.me && row.view.device == self.device
@@ -990,17 +1076,18 @@ impl Thread {
             let queued = busy
                 && state == State::Sent
                 && self.run.as_ref().is_some_and(|r| r.open.contains(&row_id));
-            let next_up = queued && first_queued == Some(row_id);
             let editable =
                 settled && mine && !self.embedded && agent != Agent::Runs(Harness::Antigravity);
             let forkable = !self.embedded && self.forking.is_none() && state != State::Sending;
             let editing_this = self.editing.as_ref().is_some_and(|e| e.turn == row_id);
-            let writing_for_turn = self
-                .writing
-                .as_ref()
-                .filter(|w| w.turn == row_id && !w.text.trim().is_empty())
-                .cloned();
             let show_sender = multiple_authors && self.row_by_idx(at).view.by != self.me;
+
+            let open = self.machine.is_trace_open(key);
+            let thought = self.machine.active_thought(key).map(str::to_string);
+            let live_answer = self.machine.active_answer_stream(key).map(str::to_string);
+            let demote_remark = self
+                .machine
+                .should_demote_answer_to_remark(key, !self.row_by_idx(at).view.answer.is_empty());
 
             let row = self.row_by_idx_mut(at);
 
@@ -1035,7 +1122,7 @@ impl Thread {
             let queued_kind = match (state, row.view.delivered) {
                 (State::Sent, _) if queued => {
                     let held = agent != Agent::Runs(Harness::Codex);
-                    Some(QueuedBannerKind::Queued { send_now: held && next_up, remove: held })
+                    Some(QueuedBannerKind::Queued { send_now: held, remove: held })
                 }
                 (State::Ended(Outcome::Failed | Outcome::Stopped | Outcome::Lost), None)
                     if untouched =>
@@ -1054,7 +1141,7 @@ impl Thread {
                 );
                 effects.merge(q_out.effects);
                 if q_out.primary_clicked {
-                    asked = Some(Ask::SendNow);
+                    asked = Some(Ask::SendNow(row_id));
                 }
                 if q_out.secondary_clicked {
                     asked = Some(Ask::Unsend(row_id));
@@ -1063,41 +1150,36 @@ impl Thread {
 
             // Work trace input (skipped for Sent/Sending turns before work begins).
             if !matches!(state, State::Sent | State::Sending) {
-                if running {
-                    row.fold.lingering = true;
-                } else if row.fold.lingering {
-                    let reading =
-                        pointer_screen_pos.is_some_and(|pt| row.trace.contains(pt)) || !following_now;
-                    row.fold.lingering = reading;
-                }
-                let open = row.fold.chosen.unwrap_or(row.fold.lingering);
                 if row.trace_ui.open != open {
                     row.trace_ui.open = open;
                     row.trace_ui.body_opacity.snap(if open { 1.0 } else { 0.0 });
                 }
 
-                let remark = writing_for_turn
-                    .as_ref()
-                    .filter(|w| !w.thinking && !row.view.answer.is_empty())
-                    .map(|_| row.view.answer.clone());
-                let thought = writing_for_turn
-                    .as_ref()
-                    .filter(|w| w.thinking)
-                    .map(|w| w.text.clone());
+                let remark = demote_remark.then(|| row.view.answer.clone());
                 let has_work = !row.view.steps.is_empty() || remark.is_some() || thought.is_some();
 
                 if has_work {
                     let header = turn_trace_header(state, &row.view, now);
-                    let trace_steps_owned =
-                        build_trace_steps(row, running, remark.as_deref(), thought.as_deref(), None);
-                    // Sync expanded step flags from `row.opened` before input.
-                    for (si, st) in trace_steps_owned.iter().enumerate() {
-                        let exp = match &st.action {
-                            TraceStepAction::Tool(id) => row.opened.contains(id),
-                            _ => false,
-                        };
-                        row.trace_ui.set_step_expanded(si, exp);
-                    }
+                    let trace_steps_owned = if open {
+                        let steps = build_trace_steps(
+                            row,
+                            running,
+                            remark.as_deref(),
+                            thought.as_deref(),
+                            None,
+                        );
+                        // Sync expanded step flags from `row.opened` before input.
+                        for (si, st) in steps.iter().enumerate() {
+                            let exp = match &st.action {
+                                TraceStepAction::Tool(id) => row.opened.contains(id),
+                                _ => false,
+                            };
+                            row.trace_ui.set_step_expanded(si, exp);
+                        }
+                        steps
+                    } else {
+                        Vec::new()
+                    };
                     let trace_steps: Vec<work_trace::Step<'_>> =
                         trace_steps_owned.iter().map(TraceStepOwned::to_step).collect();
                     let t_props = work_trace::Props::new(&header, &trace_steps).running(running);
@@ -1109,14 +1191,14 @@ impl Thread {
                     );
                     effects.merge(t_out.effects);
                     if t_out.toggled_open {
-                        row.fold.chosen = Some(row.trace_ui.open);
+                        toggled_folds.push(key);
                     }
                     if let Some(step_idx) = t_out.toggled_step {
                         if let Some(step) = trace_steps_owned.get(step_idx) {
                             match &step.action {
-                                TraceStepAction::ToolGroup(key) => {
-                                    if !row.opened.remove(key) {
-                                        row.opened.insert(key.clone());
+                                TraceStepAction::ToolGroup(group_key) => {
+                                    if !row.opened.remove(group_key) {
+                                        row.opened.insert(group_key.clone());
                                     }
                                     row.trace_ui.set_step_expanded(step_idx, false);
                                 }
@@ -1132,10 +1214,7 @@ impl Thread {
                 }
 
                 // Assistant reply input.
-                let answer_str = match writing_for_turn.as_ref().filter(|w| !w.thinking) {
-                    Some(w) => w.text.as_str(),
-                    None => row.view.answer.as_str(),
-                };
+                let answer_str = live_answer.as_deref().unwrap_or(row.view.answer.as_str());
                 if !answer_str.trim().is_empty() {
                     let streaming = row.view.ended.is_none();
                     let r_props = assistant_reply::Props::new(0.0)
@@ -1159,10 +1238,17 @@ impl Thread {
             }
         }
 
-        // Apply any queued turn action triggered during Phase 1.
+        // Apply fold toggles and queued turn actions triggered during Phase 1.
+        for key in toggled_folds {
+            self.apply_machine(machine::Action::ToggleFold(key));
+        }
         match asked {
-            Some(Ask::SendNow) => self.tell(Command::SendNow),
-            Some(Ask::Unsend(turn)) => self.tell(Command::Unsend(turn)),
+            Some(Ask::SendNow(turn)) => {
+                self.apply_machine(machine::Action::SendQueuedNow(Some(turn.into_bytes())));
+            }
+            Some(Ask::Unsend(turn)) => {
+                self.apply_machine(machine::Action::UnsendTurn(turn.into_bytes()));
+            }
             Some(Ask::Edit(turn)) => self.edit(turn),
             Some(Ask::Fork(turn, reply)) => self.fork_message(turn, reply),
             None => {}
@@ -1170,20 +1256,33 @@ impl Thread {
 
         // Lazily allocate a read-only Markdown reader for `remark` ONLY while streaming
         // a new non-thinking reply that displaces a prior `view.answer` (never for thinking!).
-        if let Some(writing) = &self.writing {
-            if !writing.thinking && !writing.text.trim().is_empty() {
-                if let Some(idx) = self.rows.iter().position(|r| r.view.id == writing.turn) {
-                    if !self.rows[idx].view.answer.is_empty() && self.rows[idx].remark.is_none() {
-                        let reader = self.reader(Some(writing.turn));
-                        self.rows[idx].remark = Some(reader);
-                    }
+        if let Some(turn_key) = self.machine.stream_phase().turn() {
+            let turn_id = Uuid::from_bytes(turn_key);
+            if let Some(idx) = self.rows.iter().position(|r| r.view.id == turn_id) {
+                let has_settled = !self.rows[idx].view.answer.is_empty();
+                if self.machine.should_demote_answer_to_remark(turn_key, has_settled)
+                    && self.rows[idx].remark.is_none()
+                {
+                    let reader = self.reader(Some(turn_id));
+                    self.rows[idx].remark = Some(reader);
                 }
             }
         }
 
-        // Begin TabEmbeds frame across all thread readers.
-        for row in self.rows.iter_mut().chain(&mut self.sending) {
-            row.for_each_reader_mut(|reader| {
+        // Begin TabEmbeds frame only on near-viewport, first-frame, or pending rows.
+        let embed_cull_rect = rect.expand(200.0);
+        let mut embed_active_rows = Vec::new();
+        for idx in 0..total_turns {
+            let row = self.row_by_idx(idx);
+            let active = row.area == Rect::NOTHING
+                || row.area.intersects(embed_cull_rect)
+                || row.any_reader(|r| r.renderer.tab_embeds.pending());
+            if active {
+                embed_active_rows.push(idx);
+            }
+        }
+        for &idx in &embed_active_rows {
+            self.row_by_idx_mut(idx).for_each_reader_mut(|reader| {
                 reader.renderer.tab_embeds.begin_frame(ui.ctx());
             });
         }
@@ -1192,6 +1291,7 @@ impl Thread {
         // Phase 2 — Measure & Layout (content-local Y starting at `rect.top()`)
         // =====================================================================
         let m = ui_bridge::measure_ctx(ui.ctx(), time);
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         let mut y = rect.top() + TURN_GAP.max(BARS);
 
         let top_note = if let Some((from, name)) = &self.forked_from {
@@ -1248,16 +1348,17 @@ impl Thread {
             let queued = busy
                 && state == State::Sent
                 && self.run.as_ref().is_some_and(|r| r.open.contains(&row_id));
-            let next_up = queued && first_queued == Some(row_id);
             let editable =
                 settled && mine && !self.embedded && agent != Agent::Runs(Harness::Antigravity);
             let forkable = !self.embedded && self.forking.is_none() && state != State::Sending;
             let show_sender = multiple_authors && self.row_by_idx(at).view.by != self.me;
-            let writing_for_turn = self
-                .writing
-                .as_ref()
-                .filter(|w| w.turn == row_id && !w.text.trim().is_empty())
-                .cloned();
+            let key = row_id.into_bytes();
+            let open = self.machine.is_trace_open(key);
+            let thought = self.machine.active_thought(key).map(str::to_string);
+            let live_answer = self.machine.active_answer_stream(key).map(str::to_string);
+            let demote_remark = self
+                .machine
+                .should_demote_answer_to_remark(key, !self.row_by_idx(at).view.answer.is_empty());
             let bookmarked = self.bookmarks.contains(&row_id);
 
             let turn_top = y;
@@ -1318,7 +1419,7 @@ impl Thread {
                 let kind = match (state, row.view.delivered) {
                     (State::Sent, _) if queued => {
                         let held = agent != Agent::Runs(Harness::Codex);
-                        Some(QueuedBannerKind::Queued { send_now: held && next_up, remove: held })
+                        Some(QueuedBannerKind::Queued { send_now: held, remove: held })
                     }
                     (State::Ended(Outcome::Failed | Outcome::Stopped | Outcome::Lost), None)
                         if untouched =>
@@ -1341,69 +1442,139 @@ impl Thread {
                 (TraceLayout::None, None)
             } else {
                 let row = self.row_by_idx_mut(at);
-                let open = row.fold.chosen.unwrap_or(row.fold.lingering);
                 if row.trace_ui.open != open {
                     row.trace_ui.open = open;
                     row.trace_ui.body_opacity.snap(if open { 1.0 } else { 0.0 });
                 }
 
-                let remark = writing_for_turn
-                    .as_ref()
-                    .filter(|w| !w.thinking && !row.view.answer.is_empty())
-                    .map(|_| row.view.answer.clone());
-                let thought = writing_for_turn
-                    .as_ref()
-                    .filter(|w| w.thinking)
-                    .map(|w| w.text.clone());
+                let remark = demote_remark.then(|| row.view.answer.clone());
                 let has_work = !row.view.steps.is_empty() || remark.is_some() || thought.is_some();
+                let coalesced_steered = matches!(state, State::Ended(Outcome::Steered))
+                    && row.view.steps.is_empty()
+                    && row.view.answer.is_empty()
+                    && row.view.delivered.is_some();
                 let header = turn_trace_header(state, &row.view, now);
 
                 let trace_lay = if has_work {
-                    let measure_w = open.then_some(trace_body_w);
-                    let steps_owned = build_trace_steps(
-                        row,
-                        running,
-                        remark.as_deref(),
-                        thought.as_deref(),
-                        measure_w,
-                    );
-                    for (si, st) in steps_owned.iter().enumerate() {
-                        let exp = match &st.action {
-                            TraceStepAction::Tool(id) => row.opened.contains(id),
-                            _ => false,
-                        };
-                        row.trace_ui.set_step_expanded(si, exp);
-                    }
-                    let steps: Vec<work_trace::Step<'_>> =
-                        steps_owned.iter().map(TraceStepOwned::to_step).collect();
-                    let t_props = work_trace::Props::new(&header, &steps).running(running);
                     let origin = pos2(lay.left, y);
-                    let w_lay = work_trace::layout(&row.trace_ui, &t_props, origin, lay.width, &m);
-                    let step_rects = if open {
-                        compute_trace_step_rects(&w_lay, &steps_owned, origin, lay.width)
+                    if !open {
+                        let width_bits = lay.width.to_bits();
+                        let w_lay = if !running && matches!(state, State::Ended(_)) {
+                            let cached = row.cached_closed_trace.as_ref().and_then(
+                                |(cw, cp, ch, cached_lay)| {
+                                    (*cw == width_bits && *cp == ppp_bits && ch == &header)
+                                        .then(|| translate_closed_trace_layout(cached_lay.clone(), origin))
+                                },
+                            );
+                            if let Some(hit) = cached {
+                                hit
+                            } else {
+                                let t_props = work_trace::Props::new(&header, &[]).running(false);
+                                let computed = work_trace::layout(
+                                    &row.trace_ui,
+                                    &t_props,
+                                    origin,
+                                    lay.width,
+                                    &m,
+                                );
+                                row.cached_closed_trace = Some((
+                                    width_bits,
+                                    ppp_bits,
+                                    header.clone(),
+                                    computed.clone(),
+                                ));
+                                computed
+                            }
+                        } else {
+                            let t_props = work_trace::Props::new(&header, &[]).running(running);
+                            work_trace::layout(&row.trace_ui, &t_props, origin, lay.width, &m)
+                        };
+                        y = w_lay.rect.bottom() + Space::S8.pts();
+                        TraceLayout::WorkTrace {
+                            header,
+                            running,
+                            open: false,
+                            steps: Vec::new(),
+                            lay: w_lay,
+                            step_rects: Vec::new(),
+                        }
                     } else {
-                        Vec::new()
-                    };
-                    y = w_lay.rect.bottom() + Space::S8.pts();
-                    TraceLayout::WorkTrace {
-                        header,
-                        running,
-                        open,
-                        steps: steps_owned,
-                        lay: w_lay,
-                        step_rects,
+                        let steps_owned = build_trace_steps(
+                            row,
+                            running,
+                            remark.as_deref(),
+                            thought.as_deref(),
+                            Some(trace_body_w),
+                        );
+                        for (si, st) in steps_owned.iter().enumerate() {
+                            let exp = match &st.action {
+                                TraceStepAction::Tool(id) => row.opened.contains(id),
+                                _ => false,
+                            };
+                            row.trace_ui.set_step_expanded(si, exp);
+                        }
+                        let steps: Vec<work_trace::Step<'_>> =
+                            steps_owned.iter().map(TraceStepOwned::to_step).collect();
+                        let t_props = work_trace::Props::new(&header, &steps).running(running);
+                        let w_lay =
+                            work_trace::layout(&row.trace_ui, &t_props, origin, lay.width, &m);
+                        let step_rects =
+                            compute_trace_step_rects(&w_lay, &steps_owned, origin, lay.width);
+                        y = w_lay.rect.bottom() + Space::S8.pts();
+                        TraceLayout::WorkTrace {
+                            header,
+                            running,
+                            open: true,
+                            steps: steps_owned,
+                            lay: w_lay,
+                            step_rects,
+                        }
                     }
+                } else if coalesced_steered {
+                    // Coalesced queued message delivered with a following message: stack
+                    // consecutive user bubbles cleanly without an empty "Worked for under 1s" stub.
+                    y = (y - Space::S8.pts()).max(turn_top);
+                    TraceLayout::None
                 } else {
                     let text_x = lay.left + if running { disclosure::BODY_INDENT } else { 0.0 };
                     let text_w = (lay.left + lay.width - text_x).max(60.0);
-                    let shaped = shape_role(
-                        &m,
-                        TextRole::Caption,
-                        Some(Weight::Regular),
-                        &header,
-                        text_w,
-                        1,
-                    );
+                    let text_w_bits = text_w.to_bits();
+                    let shaped = if !running && matches!(state, State::Ended(_)) {
+                        let cached = row.cached_quiet_header.as_ref().and_then(
+                            |(cw, cp, ch, sh)| {
+                                (*cw == text_w_bits && *cp == ppp_bits && ch == &header)
+                                    .then(|| sh.clone())
+                            },
+                        );
+                        if let Some(hit) = cached {
+                            hit
+                        } else {
+                            let computed = shape_role(
+                                &m,
+                                TextRole::Caption,
+                                Some(Weight::Regular),
+                                &header,
+                                text_w,
+                                1,
+                            );
+                            row.cached_quiet_header = Some((
+                                text_w_bits,
+                                ppp_bits,
+                                header.clone(),
+                                computed.clone(),
+                            ));
+                            computed
+                        }
+                    } else {
+                        shape_role(
+                            &m,
+                            TextRole::Caption,
+                            Some(Weight::Regular),
+                            &header,
+                            text_w,
+                            1,
+                        )
+                    };
                     let row_h = shaped.height().max(20.0);
                     let cy = y + row_h * 0.5;
                     let text_pos = pos2(text_x, shaped.metrics.box_top_for_optical_center(cy));
@@ -1413,10 +1584,6 @@ impl Thread {
                 };
 
                 // Assistant reply (`assistant_reply`).
-                let live_answer = writing_for_turn
-                    .as_ref()
-                    .filter(|w| !w.thinking)
-                    .map(|w| w.text.clone());
                 let answer_text = live_answer.unwrap_or_else(|| row.view.answer.clone());
                 let error_detail = matches!(state, State::Ended(Outcome::Failed))
                     .then(|| row.view.ended.as_ref().and_then(|e| e.detail.clone()))
@@ -1570,12 +1737,24 @@ impl Thread {
             .show_jump_pill(true);
         let vp_lay = sticky_viewport::layout(&self.viewport_ui, &vp_props);
 
-        // Keep `Thread` scroll fields synced deterministically on the SAME frame (zero bounce!).
+        // Keep `ThreadMachine` and `Thread` scroll fields synced deterministically on the
+        // SAME frame (zero bounce; `LayoutMeasured` never flips `Free -> Pinned`).
+        if (content_height - self.last_content_height).abs() > 0.5
+            || (vp_lay.effective_scroll_y - self.last_scroll_offset).abs() > 0.5
+            || self.last_viewport.is_none()
+        {
+            self.apply_machine(machine::Action::LayoutMeasured {
+                content_height,
+                viewport_height: rect.height(),
+                effective_scroll_y: vp_lay.effective_scroll_y,
+            });
+        }
         self.last_content_height = content_height;
         self.last_scroll_offset = vp_lay.effective_scroll_y;
         self.viewport_ui.scroll_y = vp_lay.effective_scroll_y;
         self.viewport_ui.scroll_bar.offset = vp_lay.effective_scroll_y;
         self.last_viewport = Some(vp_lay);
+        self.following = self.machine.is_pinned();
 
         // Determine currently visible active turn for the minimap rail.
         let active_turn_idx = marks_owned
@@ -1637,13 +1816,75 @@ impl Thread {
                 TopNoteLayout::None => {}
             }
 
-            // 3b. Every turn in chronological order.
+            // 3b. Every turn in chronological order (with off-screen culling).
+            let focused_id = transcript_ui.memory(|m| m.focused());
+            let cull_rect = rect.expand(48.0);
             for turn in turn_layouts {
                 let salt = self.salt.with(turn.turn_id);
                 let screen_area = Rect::from_min_max(
                     pos2(lay.left, turn.y_start + scroll_vec.y),
                     pos2(lay.left + lay.width, turn.y_end + scroll_vec.y),
                 );
+                let visible = screen_area.intersects(cull_rect);
+                let editing_this = self.editing.as_ref().is_some_and(|e| e.turn == turn.turn_id);
+                let has_focus = focused_id.is_some_and(|focused| {
+                    if focused == salt.with("prompt")
+                        || focused == salt.with("answer")
+                        || focused == salt.with("remark")
+                        || focused == salt.with("edit_prompt")
+                    {
+                        return true;
+                    }
+                    let row = self.row_by_idx(turn.row_idx);
+                    row.said.keys().any(|idx| focused == salt.with(("said", *idx)))
+                        || row
+                            .shots
+                            .keys()
+                            .any(|id| focused == salt.with(("shots", id.as_str())))
+                });
+                let focused_or_editing = editing_this || has_focus;
+
+                if !visible && !focused_or_editing {
+                    let row = self.row_by_idx_mut(turn.row_idx);
+                    row.last_bubble = match turn.prompt {
+                        PromptLayout::Bubble { lay: b_lay, .. } => Some(b_lay),
+                        PromptLayout::Notice { .. } | PromptLayout::InlineEdit { .. } => None,
+                    };
+                    row.last_queued = turn.queued.map(|(_, q_lay)| q_lay);
+                    match turn.trace {
+                        TraceLayout::WorkTrace { open, lay: t_lay, .. } => {
+                            row.trace = if open {
+                                t_lay
+                                    .disclosure
+                                    .body_rect
+                                    .unwrap_or(t_lay.rect)
+                                    .translate(scroll_vec)
+                            } else {
+                                Rect::NOTHING
+                            };
+                            row.last_trace = Some(t_lay);
+                        }
+                        TraceLayout::None | TraceLayout::QuietHeader { .. } => {
+                            row.trace = Rect::NOTHING;
+                            row.last_trace = None;
+                        }
+                    }
+                    row.last_reply = turn.reply.map(|r| r.lay);
+                    row.area = screen_area;
+                    if let Some((label, d_lay)) = turn.divider {
+                        let d_screen = p.apply_rect(d_lay.rect);
+                        if d_screen.intersects(cull_rect) {
+                            let d_props = status_banner::divider::Props::new(&label);
+                            status_banner::divider::paint(&d_props, &d_lay, cs, p);
+                            let _ = ui_bridge::register_rect(
+                                &transcript_ui,
+                                d_screen,
+                                self.salt.with(("session_divider", turn.turn_id)),
+                            );
+                        }
+                    }
+                    continue;
+                }
 
                 // Prompt
                 match turn.prompt {
@@ -2033,10 +2274,10 @@ impl Thread {
 
         valid_until = ui_bridge::merge_valid_until(valid_until, p.valid_until);
 
-        // Finalize TabEmbeds across all readers.
+        // Finalize TabEmbeds on the rows ticked this frame.
         let mut tab_embeds_pending = false;
-        for row in self.rows.iter_mut().chain(&mut self.sending) {
-            row.for_each_reader_mut(|reader| {
+        for &idx in &embed_active_rows {
+            self.row_by_idx_mut(idx).for_each_reader_mut(|reader| {
                 reader.renderer.tab_embeds.end_frame();
                 tab_embeds_pending |= reader.renderer.tab_embeds.pending();
             });
@@ -2071,7 +2312,7 @@ impl Thread {
         }
 
         let count = approvals.len();
-        let active_idx = self.active_approval_idx(ui.ctx(), count);
+        let active_idx = self.machine.selected_approval().min(count.saturating_sub(1));
         let approval = approvals[active_idx].clone();
         let title = format!("{} asks for permission", self.agent().title());
         let width = (lay.width - 2.0 * APPROVAL_SIDE_INSET).max(240.0);
@@ -2099,12 +2340,15 @@ impl Thread {
         );
         effects.merge(out.effects);
         if let Some(decision) = out.decision {
-            let answer = match decision {
-                approval_deck::Decision::Allow => Answer::Allow,
-                approval_deck::Decision::AllowAlways => Answer::AllowWider,
-                approval_deck::Decision::Deny => Answer::Deny,
+            let decision = match decision {
+                approval_deck::Decision::Allow => machine::ApprovalDecision::Allow,
+                approval_deck::Decision::AllowAlways => machine::ApprovalDecision::AllowAlways,
+                approval_deck::Decision::Deny => machine::ApprovalDecision::Deny,
             };
-            self.approve(&approval.id, answer);
+            self.apply_machine(machine::Action::ResolveApproval {
+                id: approval.id.clone(),
+                decision,
+            });
             self.last_approval_layout = None;
             return (None, effects, None);
         }
@@ -2119,8 +2363,7 @@ impl Thread {
                     .is_some_and(|(_, bl)| bl.rect.contains(pt))
                 {
                     let next_idx = (active_idx + 1) % count;
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(self.salt.with("approval_idx"), next_idx));
+                    self.apply_machine(machine::Action::SelectApproval(next_idx));
                     effects.request_repaint();
                 }
             }

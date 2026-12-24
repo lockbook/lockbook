@@ -14,7 +14,7 @@
 //!    devices, mobile, or missing host files, opens a calm sheet with Copy path and optional
 //!    Open on GitHub.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -325,10 +325,22 @@ pub struct ThreadLinkContext {
 const IS_DESKTOP_PLATFORM: bool =
     cfg!(not(any(target_family = "wasm", target_os = "ios", target_os = "android")));
 
-impl ThreadLinkContext {
-    /// Builds link context from a thread `Buffer`, current account `me`, current `device`, and
-    /// optional `turn` id.
-    pub fn from_buffer(buffer: &Buffer, me: &str, device: &str, turn: Option<Uuid>) -> Self {
+/// Precomputed single-pass snapshot of a thread `Buffer` used to construct
+/// per-turn [`ThreadLinkContext`] / [`ThreadLinkResolver`] instances in O(1)
+/// instead of re-scanning all turns and lines on every turn during `Thread::rebuild`.
+pub struct ThreadLinkSnapshot {
+    cwd: Option<String>,
+    host_device: Option<String>,
+    is_host_here: bool,
+    repo_root: Option<String>,
+    latest_checkout: Option<Checkout>,
+    turn_checkouts: HashMap<Uuid, Checkout>,
+    artifacts: Vec<ArtifactBinding>,
+}
+
+impl ThreadLinkSnapshot {
+    /// Scans `buffer` once in O(N + L) time.
+    pub fn from_buffer(buffer: &Buffer, me: &str, device: &str) -> Self {
         let session = buffer.latest_session();
         let coding_session = session
             .as_ref()
@@ -352,22 +364,19 @@ impl ThreadLinkContext {
             .filter(|r| is_valid_host_cwd(r))
             .map(normalize_host_path);
 
-        let checkout = match turn {
-            Some(target_turn) => {
-                // Prefer this turn's checkout, else the latest checkout at or before this turn,
-                // else the latest checkout anywhere in the thread.
-                let pos = turns.iter().position(|t| t.id == target_turn);
-                let up_to = match pos {
-                    Some(idx) => turns[..=idx]
-                        .iter()
-                        .rev()
-                        .find_map(|t| t.checkout.cloned()),
-                    None => None,
-                };
-                up_to.or_else(|| turns.iter().rev().find_map(|t| t.checkout.cloned()))
+        let latest_checkout = turns.iter().rev().find_map(|t| t.checkout.cloned());
+
+        // Single forward scan: for each turn, record the latest checkout seen at or before it.
+        let mut turn_checkouts = HashMap::with_capacity(turns.len());
+        let mut running_checkout: Option<Checkout> = None;
+        for t in &turns {
+            if let Some(c) = t.checkout {
+                running_checkout = Some(c.clone());
             }
-            None => turns.iter().rev().find_map(|t| t.checkout.cloned()),
-        };
+            if let Some(c) = &running_checkout {
+                turn_checkouts.insert(t.id, c.clone());
+            }
+        }
 
         let artifacts = buffer
             .lines()
@@ -391,7 +400,51 @@ impl ThreadLinkContext {
             })
             .collect();
 
-        Self { cwd, host_device, is_host_here, checkout, repo_root, turn, artifacts }
+        Self {
+            cwd,
+            host_device,
+            is_host_here,
+            repo_root,
+            latest_checkout,
+            turn_checkouts,
+            artifacts,
+        }
+    }
+
+    /// Builds a [`ThreadLinkContext`] for `turn` in O(1) time.
+    pub fn context_for_turn(&self, turn: Option<Uuid>) -> ThreadLinkContext {
+        let checkout = match turn {
+            Some(target_turn) => self
+                .turn_checkouts
+                .get(&target_turn)
+                .cloned()
+                .or_else(|| self.latest_checkout.clone()),
+            None => self.latest_checkout.clone(),
+        };
+        ThreadLinkContext {
+            cwd: self.cwd.clone(),
+            host_device: self.host_device.clone(),
+            is_host_here: self.is_host_here,
+            checkout,
+            repo_root: self.repo_root.clone(),
+            turn,
+            artifacts: self.artifacts.clone(),
+        }
+    }
+
+    /// Builds a [`ThreadLinkResolver`] for `turn` in O(1) time.
+    pub fn resolver_for_turn(
+        &self, files: Arc<RwLock<FileCache>>, file_id: Uuid, turn: Option<Uuid>,
+    ) -> ThreadLinkResolver {
+        ThreadLinkResolver::new(files, file_id, self.context_for_turn(turn))
+    }
+}
+
+impl ThreadLinkContext {
+    /// Builds link context from a thread `Buffer`, current account `me`, current `device`, and
+    /// optional `turn` id.
+    pub fn from_buffer(buffer: &Buffer, me: &str, device: &str, turn: Option<Uuid>) -> Self {
+        ThreadLinkSnapshot::from_buffer(buffer, me, device).context_for_turn(turn)
     }
 }
 

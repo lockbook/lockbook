@@ -194,6 +194,13 @@ fn all_ended(thread: &Thread, turns: usize) -> bool {
     thread.rows.len() == turns && thread.rows.iter().all(|row| row.view.ended.is_some())
 }
 
+fn set_trace_open(thread: &mut Thread, row_idx: usize, open: bool) {
+    let key = thread.rows[row_idx].view.id.into_bytes();
+    if thread.machine.is_trace_open(key) != open {
+        thread.apply_machine(machine::Action::ToggleFold(key));
+    }
+}
+
 #[test]
 fn a_message_runs_a_turn_and_its_answer_arrives() {
     let Some((mut t, id)) = open(&Buffer::default()) else { return };
@@ -349,7 +356,7 @@ fn a_picture_a_call_returns_shows_under_the_call() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("shot please".into());
     until(&mut t, "the turn ends", |thread| ended(thread) == [Some(Outcome::Done)]);
-    thread(&mut t).rows[0].fold.chosen = Some(true);
+    set_trace_open(thread(&mut t), 0, true);
 
     let drawn = |thread: &Thread| {
         let shots = thread.rows[0].shots.values().next()?;
@@ -386,7 +393,7 @@ fn a_queued_message_can_be_sent_now_or_removed() {
     let third = thread(&mut t).rows[2].view.id;
     thread(&mut t).tell(Command::Unsend(third));
     until(&mut t, "the third is taken back", |thread| thread.rows[2].view.ended.is_some());
-    thread(&mut t).tell(Command::SendNow);
+    thread(&mut t).tell(Command::SendNow(None));
     until(&mut t, "all end", |thread| all_ended(thread, 3));
 
     let thread = thread(&mut t);
@@ -546,7 +553,7 @@ fn a_turn_left_open_by_a_session_that_went_away_is_ended_on_opening() {
 }
 
 #[test]
-fn a_turn_folds_when_it_ends_unless_its_being_read() {
+fn a_turn_folds_when_it_ends_unless_user_explicitly_toggled_it() {
     let now = chrono::Local::now().timestamp_millis();
     // a finished turn, and one underway on its host's device
     let (lines, underway) = sample(now);
@@ -559,7 +566,8 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
     assert!(!open(thread, 0), "a turn that ended unseen arrives folded");
     assert!(open(thread, 1), "a turn underway shows its work");
 
-    // it ends with the pointer resting on its work
+    // When the turn ends Done without an explicit user toggle, it folds deterministically
+    // regardless of where the pointer sits (no pointer-hover lingering heuristic).
     let over = thread.rows[1].trace.center();
     let end = Body::End { turn: underway, outcome: Outcome::Done, detail: None };
     let mut ended = thread.buffer.clone();
@@ -568,11 +576,16 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
     self::thread(&mut t).reload(&ended.serialize());
     t.frame();
     t.frame();
-    assert!(open(self::thread(&mut t), 1), "work being read stays open");
+    assert!(!open(self::thread(&mut t), 1), "a done turn folds once when it ends");
 
-    t.frame_with(vec![egui::Event::PointerMoved(pos2(2.0, 2.0))]);
+    // Once the user explicitly toggles the fold open, reloads and pointer moves never override it.
+    set_trace_open(self::thread(&mut t), 1, true);
     t.frame();
-    assert!(!open(self::thread(&mut t), 1), "and folds once the reader leaves");
+    assert!(open(self::thread(&mut t), 1), "explicit user toggle opens the trace");
+    t.frame_with(vec![egui::Event::PointerMoved(pos2(2.0, 2.0))]);
+    self::thread(&mut t).reload(&ended.serialize());
+    t.frame();
+    assert!(open(self::thread(&mut t), 1), "user fold sovereignty survives reload and pointer move");
 }
 
 #[test]
@@ -1598,7 +1611,7 @@ fn antigravity_approvals_and_review_work_in_the_tab() {
 }
 
 #[test]
-fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
+fn antigravity_queued_messages_show_send_now_on_every_queued_turn() {
     let Some((mut t, _)) = open_antigravity() else { return };
     thread(&mut t).send("sleep:20000 first".into());
     until(&mut t, "first is underway", |a| {
@@ -1621,8 +1634,8 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
         "first queued message shows Send now"
     );
     assert!(
-        t.ctx.read_response(send_now(third)).is_none(),
-        "second queued message must not show Send now"
+        t.ctx.read_response(send_now(third)).is_some(),
+        "every queued message shows Send now"
     );
     let remove_third = t
         .ctx
@@ -2057,7 +2070,7 @@ fn collapsed_tool_step_summary_groups_settled_tools_and_expands_on_click() {
         Body::End { turn, outcome: Outcome::Done, detail: None },
     ));
     let Some((mut t, _)) = open(&lines) else { return };
-    thread(&mut t).rows[0].fold.chosen = Some(true);
+    set_trace_open(thread(&mut t), 0, true);
     t.frame();
     t.frame();
 
@@ -3256,7 +3269,7 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
     let reopen_thread = |t: &mut TestWs, step: &str| {
         t.ws.open_file(thread_id, true, false);
         t.idle(thread_id);
-        thread(t).rows[0].fold.chosen = Some(true);
+        set_trace_open(thread(t), 0, true);
         for _ in 0..40 {
             t.frame();
             if let Some(chat) = opened(t) {
@@ -3287,7 +3300,7 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
                     .next()
                     .map(|s| embed_rects(&s.renderer.fragments).len()),
                 embed_rects(&row.answer.renderer.fragments).len(),
-                row.fold.chosen,
+                chat.machine.fold_entry(row.view.id.into_bytes()),
             )
         });
         panic!("step {step}: images not laid out; dest={dest:?}, details={details:?}");
@@ -3549,7 +3562,7 @@ fn intermediate_item_said_renders_as_markdown_prose_not_muted_thinking_trace() {
 
     // Expanding the trace renders Thought/Tools in the collapsible gutter while intermediate
     // `Step::Said` renders as indented parsed Markdown prose via its `MdEdit`.
-    thread(&mut t).rows[0].fold.chosen = Some(true);
+    set_trace_open(thread(&mut t), 0, true);
     t.frame();
     t.frame();
     let row = &thread(&mut t).rows[0];
@@ -4169,7 +4182,7 @@ fn folded_turn_keeps_intermediate_said_inside_trace_and_falls_back_when_answer_e
     }
 
     // Expanding Turn 0 renders its intermediate Step::Said indented inside the work trace.
-    thread(&mut t).rows[0].fold.chosen = Some(true);
+    set_trace_open(thread(&mut t), 0, true);
     t.frame();
     t.frame();
     {
@@ -4373,4 +4386,746 @@ fn markdown_and_thread_embed_pdf_via_lb_url_and_wiki_syntax() {
         !tab_urls.iter().any(|u| u == &format!("lb://{thread_id}")),
         "thread self-embed must be blocked by TabEmbeds cycle guard: {tab_urls:?}"
     );
+}
+
+#[test]
+fn thread_machine_prop_invariants_with_shrinking() {
+    use crate::test_utils::{byte_source::ByteSource, prop};
+    use lb_ui::compositions::thread::machine::{
+        Action, ApprovalDecision, ApprovalSummary, FoldEntry, FoldOrigin, FoldState, StreamPhase,
+        ThreadMachine, TurnKey, TurnLifecycle, TurnOutcome, TurnSummary,
+    };
+
+    fn key(n: u8) -> TurnKey {
+        [n; 16]
+    }
+
+    fn run_sequence(buf: &[u8], log: &mut Vec<String>) -> Result<(), String> {
+        let mut src = ByteSource::new(buf);
+        let mut m = ThreadMachine::new();
+        let initial_turns = 1 + src.draw(5);
+        let mut next_turn_id = initial_turns as u8;
+        let mut summaries: Vec<TurnSummary> = (0..initial_turns)
+            .map(|i| {
+                let lc = match src.draw(4) {
+                    0 => TurnLifecycle::Ended(TurnOutcome::Done),
+                    1 => TurnLifecycle::Running,
+                    2 => TurnLifecycle::Ended(TurnOutcome::Stopped),
+                    _ => TurnLifecycle::Sent,
+                };
+                let has_work = src.draw(2) == 1;
+                let has_answer = src.draw(2) == 1;
+                let queued = lc == TurnLifecycle::Sent && src.draw(2) == 1;
+                TurnSummary { key: key((i + 1) as u8), lifecycle: lc, has_work, has_answer, queued }
+            })
+            .collect();
+        log.push(format!("Init({} turns)", summaries.len()));
+        m.apply(Action::SyncTurns(summaries.clone()));
+
+        let steps = 1 + src.draw(32);
+        for step in 0..steps {
+            let prev_pinned = m.is_pinned();
+            let prev_folds: Vec<(TurnKey, FoldState, Option<FoldEntry>)> = summaries
+                .iter()
+                .map(|t| (t.key, m.fold_state(t.key), m.fold_entry(t.key)))
+                .collect();
+
+            match src.draw(12) {
+                0 => {
+                    // ToggleFold: strict per-turn isolation + User origin + no scroll snap.
+                    let idx = src.draw(summaries.len());
+                    let target = summaries[idx].key;
+                    let before = m.fold_state(target);
+                    log.push(format!("step {step}: ToggleFold(turn {})", target[0]));
+                    m.apply(Action::ToggleFold(target));
+                    if m.fold_state(target) != before.toggled() {
+                        return Err(format!("step {step}: ToggleFold did not flip target turn"));
+                    }
+                    if m.fold_entry(target).map(|e| e.origin) != Some(FoldOrigin::User) {
+                        return Err(format!("step {step}: ToggleFold did not mark FoldOrigin::User"));
+                    }
+                    for &(k, st, _) in &prev_folds {
+                        if k != target && m.fold_state(k) != st {
+                            return Err(format!(
+                                "step {step}: ToggleFold({}) leaked to turn {}",
+                                target[0], k[0]
+                            ));
+                        }
+                    }
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: ToggleFold snapped Free -> Pinned"));
+                    }
+                }
+                1 => {
+                    // ScrollUser: upward scroll always enters Free; never mutates any fold.
+                    let up = src.draw(2) == 1;
+                    let offset = (src.draw(200) * 4) as f32;
+                    let at_bottom = !up && src.draw(2) == 1;
+                    let delta_y = if up { 32.0 } else { -32.0 };
+                    log.push(format!(
+                        "step {step}: ScrollUser(dy={delta_y}, y={offset}, bot={at_bottom})"
+                    ));
+                    m.apply(Action::ScrollUser { delta_y, new_offset_y: offset, at_bottom });
+                    if up && m.is_pinned() {
+                        return Err(format!("step {step}: upward ScrollUser stayed Pinned"));
+                    }
+                    for &(k, st, _) in &prev_folds {
+                        if m.fold_state(k) != st {
+                            return Err(format!(
+                                "step {step}: ScrollUser altered fold for turn {}",
+                                k[0]
+                            ));
+                        }
+                    }
+                }
+                2 => {
+                    // StreamThinking: NEVER demotes settled answer to remark; never snaps scroll.
+                    let idx = src.draw(summaries.len());
+                    let target = summaries[idx].key;
+                    let text = if src.draw(2) == 0 { "thinking..." } else { "" }.to_string();
+                    log.push(format!("step {step}: StreamThinking(turn {}, len={})", target[0], text.len()));
+                    m.apply(Action::StreamThinking { turn: target, text });
+                    if m.should_demote_answer_to_remark(target, true) {
+                        return Err(format!(
+                            "step {step}: StreamThinking demoted settled answer to remark"
+                        ));
+                    }
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: StreamThinking snapped Free -> Pinned"));
+                    }
+                    for &(k, st, entry) in &prev_folds {
+                        if entry.is_some_and(|e| e.origin == FoldOrigin::User)
+                            && m.fold_state(k) != st
+                        {
+                            return Err(format!(
+                                "step {step}: StreamThinking overrode User fold on turn {}",
+                                k[0]
+                            ));
+                        }
+                    }
+                }
+                3 => {
+                    // StreamAnswer: never snaps Free -> Pinned or overrides User fold.
+                    let idx = src.draw(summaries.len());
+                    let target = summaries[idx].key;
+                    log.push(format!("step {step}: StreamAnswer(turn {})", target[0]));
+                    m.apply(Action::StreamAnswer { turn: target, text: "answer chunk".into() });
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: StreamAnswer snapped Free -> Pinned"));
+                    }
+                }
+                4 => {
+                    // TurnEnded: respects User fold sovereignty, keeps abnormal empty end open,
+                    // clears stream for ended turn, never snaps Free -> Pinned.
+                    let idx = src.draw(summaries.len());
+                    let target = summaries[idx].key;
+                    let outcome = match src.draw(5) {
+                        0 => TurnOutcome::Done,
+                        1 => TurnOutcome::Stopped,
+                        2 => TurnOutcome::Steered,
+                        3 => TurnOutcome::Failed,
+                        _ => TurnOutcome::Lost,
+                    };
+                    let has_answer = src.draw(2) == 1;
+                    let has_work = summaries[idx].has_work;
+                    let prev_entry = m.fold_entry(target);
+                    summaries[idx].lifecycle = TurnLifecycle::Ended(outcome);
+                    summaries[idx].has_answer |= has_answer;
+                    log.push(format!(
+                        "step {step}: TurnEnded(turn {}, {outcome:?}, ans={has_answer})",
+                        target[0]
+                    ));
+                    m.apply(Action::TurnEnded { turn: target, outcome, has_answer });
+                    if let Some(pe) = prev_entry {
+                        if pe.origin == FoldOrigin::User && m.fold_state(target) != pe.state {
+                            return Err(format!(
+                                "step {step}: TurnEnded overrode User fold on turn {}",
+                                target[0]
+                            ));
+                        }
+                    }
+                    if prev_entry.is_none_or(|e| e.origin == FoldOrigin::Auto)
+                        && matches!(
+                            outcome,
+                            TurnOutcome::Stopped | TurnOutcome::Failed | TurnOutcome::Lost
+                        )
+                        && !has_answer
+                        && has_work
+                        && m.fold_state(target) != FoldState::Open
+                    {
+                        return Err(format!(
+                            "step {step}: abnormal empty end collapsed Auto fold on turn {}",
+                            target[0]
+                        ));
+                    }
+                    if m.stream_phase().turn() == Some(target) {
+                        return Err(format!(
+                            "step {step}: TurnEnded left stream active on ended turn {}",
+                            target[0]
+                        ));
+                    }
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: TurnEnded snapped Free -> Pinned"));
+                    }
+                }
+                5 => {
+                    // SyncTurns: optionally add a turn, never override User folds or Free scroll.
+                    if summaries.len() < 8 && src.draw(2) == 1 && next_turn_id < u8::MAX {
+                        next_turn_id += 1;
+                        summaries.push(TurnSummary {
+                            key: key(next_turn_id),
+                            lifecycle: TurnLifecycle::Running,
+                            has_work: true,
+                            has_answer: false,
+                            queued: false,
+                        });
+                    }
+                    log.push(format!("step {step}: SyncTurns({})", summaries.len()));
+                    m.apply(Action::SyncTurns(summaries.clone()));
+                    for &(k, st, entry) in &prev_folds {
+                        if entry.is_some_and(|e| e.origin == FoldOrigin::User)
+                            && m.fold_state(k) != st
+                        {
+                            return Err(format!(
+                                "step {step}: SyncTurns overrode User fold on turn {}",
+                                k[0]
+                            ));
+                        }
+                    }
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: SyncTurns snapped Free -> Pinned"));
+                    }
+                }
+                6 => {
+                    // CancelRun: always clears StreamPhase to Idle.
+                    log.push(format!("step {step}: CancelRun"));
+                    m.apply(Action::CancelRun);
+                    if *m.stream_phase() != StreamPhase::Idle {
+                        return Err(format!("step {step}: CancelRun did not clear stream phase"));
+                    }
+                }
+                7 => {
+                    let count = src.draw(5);
+                    let apps: Vec<ApprovalSummary> = (0..count)
+                        .map(|i| ApprovalSummary {
+                            id: format!("a-{i}"),
+                            title: format!("Command {i}"),
+                            command_preview: Some("cargo test".into()),
+                            supports_always: true,
+                        })
+                        .collect();
+                    log.push(format!("step {step}: SyncApprovals({count})"));
+                    m.apply(Action::SyncApprovals(apps));
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: SyncApprovals snapped Free -> Pinned"));
+                    }
+                }
+                8 => {
+                    let idx = src.draw(6);
+                    log.push(format!("step {step}: SelectApproval({idx})"));
+                    m.apply(Action::SelectApproval(idx));
+                }
+                9 => {
+                    if let Some(app) = m.approvals().first().cloned() {
+                        let decision = match src.draw(3) {
+                            0 => ApprovalDecision::Allow,
+                            1 => ApprovalDecision::AllowAlways,
+                            _ => ApprovalDecision::Deny,
+                        };
+                        log.push(format!("step {step}: ResolveApproval({}, {decision:?})", app.id));
+                        m.apply(Action::ResolveApproval { id: app.id, decision });
+                    }
+                }
+                10 => {
+                    let content_h = (200 + src.draw(200) * 10) as f32;
+                    let eff_y = (src.draw(200) * 4) as f32;
+                    log.push(format!("step {step}: LayoutMeasured(h={content_h}, y={eff_y})"));
+                    m.apply(Action::LayoutMeasured {
+                        content_height: content_h,
+                        viewport_height: 600.0,
+                        effective_scroll_y: eff_y,
+                    });
+                    if !prev_pinned && m.is_pinned() {
+                        return Err(format!("step {step}: LayoutMeasured snapped Free -> Pinned"));
+                    }
+                }
+                _ => {
+                    let cmds = m.available_commands();
+                    if !cmds.is_empty() {
+                        let cmd = cmds[src.draw(cmds.len())];
+                        log.push(format!("step {step}: RunCommand({cmd:?})"));
+                        m.apply_command(cmd);
+                    }
+                }
+            }
+
+            // Universal approval bounds invariant checked after EVERY step.
+            if m.approvals().is_empty() {
+                if m.selected_approval() != 0 {
+                    return Err(format!(
+                        "step {step}: empty approval queue has non-zero selected_approval={}",
+                        m.selected_approval()
+                    ));
+                }
+            } else if m.selected_approval() >= m.approvals().len() {
+                return Err(format!(
+                    "step {step}: selected_approval {} out of bounds (len={})",
+                    m.selected_approval(),
+                    m.approvals().len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    prop::run(
+        512,
+        192,
+        |buf| {
+            let mut log = Vec::new();
+            run_sequence(buf, &mut log)
+        },
+        |buf| {
+            let mut log = Vec::new();
+            let _ = run_sequence(buf, &mut log);
+            log.join("\n")
+        },
+    );
+}
+
+#[test]
+fn cancelled_turn_fold_isolated_from_other_turns_and_scroll_in_ui() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let (t0, t1, t2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let long_prose = "Detailed explanation paragraph for scrolling.\n\n".repeat(12);
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 30_000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    // Turn 0: settled Done with work and long answer.
+    buf.push(line(now - 25_000, "travis", ask(t0, "First question")));
+    buf.push(line(
+        now - 24_000,
+        "travis",
+        Body::Item { turn: t0, agent: None, item: Item::Thought { text: "Checking...".into() } },
+    ));
+    buf.push(line(now - 23_000, "travis", Body::Item { turn: t0, agent: None, item: said(&long_prose) }));
+    buf.push(line(now - 22_000, "travis", Body::End { turn: t0, outcome: Outcome::Done, detail: None }));
+
+    // Turn 1: cancelled (Stopped) with work steps and NO answer -> must remain Open.
+    buf.push(line(now - 18_000, "travis", ask(t1, "Second cancelled request")));
+    buf.push(line(
+        now - 17_000,
+        "travis",
+        Body::Item { turn: t1, agent: None, item: call("c1", "Bash", "cargo test") },
+    ));
+    buf.push(line(
+        now - 16_000,
+        "travis",
+        Body::Item { turn: t1, agent: None, item: result("c1", Detail::None) },
+    ));
+    buf.push(line(
+        now - 15_000,
+        "travis",
+        Body::End { turn: t1, outcome: Outcome::Stopped, detail: None },
+    ));
+
+    // Turn 2: settled Done with work and answer (bottom of viewport, visible for clicking).
+    buf.push(line(now - 10_000, "travis", ask(t2, "Third settled request")));
+    buf.push(line(
+        now - 9_000,
+        "travis",
+        Body::Item { turn: t2, agent: None, item: call("c2", "Read", "surface.rs") },
+    ));
+    buf.push(line(
+        now - 8_000,
+        "travis",
+        Body::Item { turn: t2, agent: None, item: result("c2", Detail::None) },
+    ));
+    buf.push(line(now - 7_000, "travis", Body::Item { turn: t2, agent: None, item: said("All done.") }));
+    buf.push(line(now - 6_000, "travis", Body::End { turn: t2, outcome: Outcome::Done, detail: None }));
+
+    let mut t = TestWs::on(&lb);
+    t.size = egui::vec2(1200.0, 560.0);
+    let id = t.doc("cancel_fold_iso.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    let (k0, k1, k2) = (t0.into_bytes(), t1.into_bytes(), t2.into_bytes());
+    {
+        let chat = thread(&mut t);
+        assert!(!chat.machine.is_trace_open(k0), "settled turn 0 starts folded");
+        assert!(chat.machine.is_trace_open(k1), "cancelled empty-answer turn 1 starts open");
+        assert!(!chat.machine.is_trace_open(k2), "settled turn 2 starts folded");
+    }
+
+    // Click Turn 2's fold header to open it -> Turn 1 MUST stay open, Turn 0 MUST stay closed.
+    let salt = thread(&mut t).salt;
+    let fold2_resp = t
+        .ctx
+        .read_response(salt.with(t2).with("fold"))
+        .expect("turn 2 fold header is visible and registered");
+    click(&mut t, fold2_resp.rect.center());
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(!chat.machine.is_trace_open(k0), "turn 0 unchanged after toggling turn 2");
+        assert!(chat.machine.is_trace_open(k1), "cancelled turn 1 unchanged after toggling turn 2");
+        assert!(chat.machine.is_trace_open(k2), "turn 2 opened on click");
+    }
+
+    // Scroll up and back down across multiple frames -> NEVER flips any fold!
+    let center = pos2(t.size.x / 2.0, t.size.y / 2.0);
+    t.frame_with(vec![egui::Event::PointerMoved(center)]);
+    for _ in 0..3 {
+        t.frame_with(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    for _ in 0..3 {
+        t.frame_with(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(!chat.machine.is_trace_open(k0), "scroll never flips turn 0");
+        assert!(chat.machine.is_trace_open(k1), "scroll never flips cancelled turn 1");
+        assert!(chat.machine.is_trace_open(k2), "scroll never flips user-opened turn 2");
+    }
+
+    // Close Turn 2 again via click -> Turn 1 still stays open.
+    thread(&mut t).apply_command(ThreadCommand::JumpToBottom);
+    t.frame();
+    t.frame();
+    let fold2_resp = t
+        .ctx
+        .read_response(salt.with(t2).with("fold"))
+        .expect("turn 2 fold header visible after JumpToBottom");
+    click(&mut t, fold2_resp.rect.center());
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(!chat.machine.is_trace_open(k2), "turn 2 closed on second click");
+        assert!(chat.machine.is_trace_open(k1), "cancelled turn 1 still open");
+    }
+}
+
+#[test]
+fn five_frame_idle_zero_drift_and_non_overlapping_row_areas() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 60_000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    for i in 0..5 {
+        let turn = Uuid::new_v4();
+        let ts = now - (50_000 - i * 8_000);
+        buf.push(line(ts, "travis", ask(turn, &format!("Prompt number {i}"))));
+        buf.push(line(ts + 500, "travis", Body::Delivered { turn }));
+        if i == 2 {
+            // Coalesced empty steered turn stacks cleanly with no empty QuietHeader.
+            buf.push(line(
+                ts + 1_000,
+                "travis",
+                Body::End { turn, outcome: Outcome::Steered, detail: None },
+            ));
+        } else {
+            buf.push(line(
+                ts + 1_000,
+                "travis",
+                Body::Item { turn, agent: None, item: call(&format!("c{i}"), "Read", "mod.rs") },
+            ));
+            buf.push(line(
+                ts + 1_500,
+                "travis",
+                Body::Item { turn, agent: None, item: result(&format!("c{i}"), Detail::None) },
+            ));
+            buf.push(line(
+                ts + 2_000,
+                "travis",
+                Body::Item {
+                    turn,
+                    agent: None,
+                    item: said(&format!("Answer {i} with multiple lines.\n\n- bullet A\n- bullet B")),
+                },
+            ));
+            buf.push(line(
+                ts + 3_000,
+                "travis",
+                Body::End { turn, outcome: Outcome::Done, detail: None },
+            ));
+        }
+    }
+
+    let mut t = TestWs::on(&lb);
+    t.size = egui::vec2(1200.0, 720.0);
+    let id = t.doc("idle_zero_drift.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    // Warm up layout.
+    t.frame();
+    t.frame();
+
+    let (base_areas, base_scroll) = {
+        let chat = thread(&mut t);
+        let areas: Vec<Rect> = chat.rows.iter().map(|r| r.area).collect();
+        (areas, chat.last_scroll_offset)
+    };
+    assert_eq!(base_areas.len(), 5);
+    for (i, area) in base_areas.iter().enumerate() {
+        assert!(area.height() > 0.0, "row {i} has positive height: {area:?}");
+        if i > 0 {
+            assert!(
+                base_areas[i - 1].bottom() <= area.top() + 0.5,
+                "rows {} and {i} overlap: prev={:?}, cur={:?}",
+                i - 1,
+                base_areas[i - 1],
+                area
+            );
+        }
+    }
+
+    for frame_idx in 0..5 {
+        t.frame();
+        let chat = thread(&mut t);
+        assert!(
+            (chat.last_scroll_offset - base_scroll).abs() <= 0.5,
+            "idle frame {frame_idx}: scroll drifted from {base_scroll} to {}",
+            chat.last_scroll_offset
+        );
+        for (i, (row, base)) in chat.rows.iter().zip(&base_areas).enumerate() {
+            let a = row.area;
+            assert!(
+                (a.top() - base.top()).abs() <= 0.5
+                    && (a.bottom() - base.bottom()).abs() <= 0.5
+                    && (a.left() - base.left()).abs() <= 0.5
+                    && (a.right() - base.right()).abs() <= 0.5,
+                "idle frame {frame_idx}: row {i} drifted from {base:?} to {a:?}"
+            );
+            if i > 0 {
+                let prev = chat.rows[i - 1].area;
+                assert!(
+                    prev.bottom() <= a.top() + 0.5,
+                    "idle frame {frame_idx}: rows {} and {i} overlap",
+                    i - 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn free_vs_pinned_scroll_contract_in_real_thread_ui() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let long_reply = "Paragraph of markdown text for scrollback height.\n\n".repeat(10);
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 40_000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    for i in 0..4 {
+        let turn = Uuid::new_v4();
+        buf.push(line(now - 35_000 + i * 5_000, "travis", ask(turn, &format!("Turn {i}"))));
+        buf.push(line(
+            now - 34_000 + i * 5_000,
+            "travis",
+            Body::Item { turn, agent: None, item: said(&long_reply) },
+        ));
+        buf.push(line(
+            now - 33_000 + i * 5_000,
+            "travis",
+            Body::End { turn, outcome: Outcome::Done, detail: None },
+        ));
+    }
+    let active_turn = Uuid::new_v4();
+    buf.push(line(now - 5_000, "travis", ask(active_turn, "Live streaming turn")));
+    buf.push(line(now - 4_500, "travis", Body::Delivered { turn: active_turn }));
+
+    let mut t = TestWs::on(&lb);
+    t.size = egui::vec2(1200.0, 500.0);
+    let id = t.doc("free_pinned_ui.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    {
+        let chat = thread(&mut t);
+        assert!(chat.following && chat.machine.is_pinned(), "starts Pinned");
+        assert!(!chat.available_commands().contains(&ThreadCommand::JumpToBottom));
+    }
+
+    // Scroll up into Free mode.
+    let center = pos2(t.size.x / 2.0, t.size.y / 2.0);
+    t.frame_with(vec![egui::Event::PointerMoved(center)]);
+    t.frame_with(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 140.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(!chat.following && !chat.machine.is_pinned(), "upward scroll enters Free mode");
+        assert!(chat.available_commands().contains(&ThreadCommand::JumpToBottom));
+    }
+
+    // Streaming Thinking updates must keep scroll mode Free.
+    thread(&mut t).writing = Some(Writing {
+        turn: active_turn,
+        thinking: true,
+        text: "Analyzing architecture...".into(),
+        done: false,
+    });
+    t.frame();
+    t.frame();
+    assert!(!thread(&mut t).following && !thread(&mut t).machine.is_pinned());
+
+    // Streaming Answer updates must keep scroll mode Free.
+    thread(&mut t).writing = Some(Writing {
+        turn: active_turn,
+        thinking: false,
+        text: "Here is the streaming answer.\n\n".repeat(12),
+        done: false,
+    });
+    t.frame();
+    t.frame();
+    assert!(!thread(&mut t).following && !thread(&mut t).machine.is_pinned());
+
+    // Syncing new turns/items via reload must keep scroll mode Free.
+    let mut synced = thread(&mut t).buffer.clone();
+    synced.push(line(
+        now - 1_000,
+        "travis",
+        Body::Item { turn: active_turn, agent: None, item: call("c9", "Read", "lib.rs") },
+    ));
+    synced.push(line(
+        now - 500,
+        "travis",
+        Body::Item { turn: active_turn, agent: None, item: result("c9", Detail::None) },
+    ));
+    thread(&mut t).reload(&synced.serialize());
+    t.frame();
+    t.frame();
+    assert!(!thread(&mut t).following && !thread(&mut t).machine.is_pinned());
+
+    // Explicit JumpToBottom returns to Pinned.
+    thread(&mut t).apply_command(ThreadCommand::JumpToBottom);
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(chat.following && chat.machine.is_pinned(), "JumpToBottom re-pins");
+        assert!(!chat.available_commands().contains(&ThreadCommand::JumpToBottom));
+    }
+}
+
+#[test]
+fn cancel_integrity_and_live_thinking_isolation_in_real_thread_ui() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 8_000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    buf.push(line(now - 7_000, "travis", ask(turn, "Analyze thread invariants")));
+    buf.push(line(now - 6_500, "travis", Body::Delivered { turn }));
+    buf.push(line(
+        now - 5_000,
+        "travis",
+        Body::Item { turn, agent: None, item: call("c1", "Read", "machine.rs") },
+    ));
+    buf.push(line(
+        now - 4_500,
+        "travis",
+        Body::Item { turn, agent: None, item: result("c1", Detail::None) },
+    ));
+    buf.push(line(
+        now - 4_000,
+        "travis",
+        Body::Item { turn, agent: None, item: said("Initial settled findings.") },
+    ));
+
+    let mut t = TestWs::on(&lb);
+    t.size = egui::vec2(1200.0, 720.0);
+    let id = t.doc("cancel_thinking_ui.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+
+    // Live Thinking alongside a settled view.answer must NEVER demote answer into remark.
+    thread(&mut t).writing = Some(Writing {
+        turn,
+        thinking: true,
+        text: "Thinking through follow-up verification...".into(),
+        done: false,
+    });
+    t.frame();
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(
+            chat.rows[0].remark.is_none(),
+            "live Thinking must never allocate or demote settled view.answer into remark"
+        );
+        assert!(matches!(chat.machine.stream_phase(), machine::StreamPhase::Thinking { .. }));
+        assert!(
+            chat.available_commands().contains(&ThreadCommand::StopGeneration),
+            "running turn exposes StopGeneration command"
+        );
+    }
+
+    // CancelRun immediately clears writing and resets StreamPhase to Idle.
+    thread(&mut t).apply_command(ThreadCommand::StopGeneration);
+    {
+        let chat = thread(&mut t);
+        assert!(chat.writing.is_none(), "StopActiveRun clears writing");
+        assert_eq!(*chat.machine.stream_phase(), machine::StreamPhase::Idle);
+    }
+
+    // Once Stopped lands in the buffer, StopGeneration leaves available_commands().
+    let mut stopped = thread(&mut t).buffer.clone();
+    stopped.push(line(now, "travis", Body::End { turn, outcome: Outcome::Stopped, detail: None }));
+    thread(&mut t).reload(&stopped.serialize());
+    t.frame();
+    {
+        let chat = thread(&mut t);
+        assert!(
+            !chat.available_commands().contains(&ThreadCommand::StopGeneration),
+            "stopped turn must remove StopGeneration from available_commands()"
+        );
+        assert_eq!(*chat.machine.stream_phase(), machine::StreamPhase::Idle);
+        assert!(chat.rows[0].remark.is_none());
+    }
+
+    // Public auto-attach setter updates prefs and machine capabilities synchronously.
+    thread(&mut t).set_auto_attach_embeds(false);
+    assert!(!thread(&mut t).prefs.auto_attach_embeds);
+    assert!(!thread(&mut t).machine.capabilities().auto_attach_embeds);
+    thread(&mut t).set_auto_attach_embeds(true);
+    assert!(thread(&mut t).prefs.auto_attach_embeds);
+    assert!(thread(&mut t).machine.capabilities().auto_attach_embeds);
 }

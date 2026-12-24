@@ -20,11 +20,12 @@ use lb_thread::{
     Account, Answer, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Signing,
     Update, Writing,
 };
+use lb_ui::compositions::thread::machine::{self, ThreadCommand, ThreadMachine};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::{FileCache, FilesExt as _};
 use crate::resolvers::image_embed::ImageEmbedResolver;
-use crate::resolvers::{LinkResolver, ResolvedLink, ThreadLinkResolver};
+use crate::resolvers::{LinkResolver, ResolvedLink, ThreadLinkResolver, ThreadLinkSnapshot};
 use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdRender};
 use crate::widgets::image_cache::ImageCache;
@@ -160,6 +161,7 @@ pub struct Thread {
     embed_gen: u64,
 
     // `lb-ui` 3-phase retained states and previous-frame layouts.
+    machine: ThreadMachine,
     theme_cache: ui_bridge::ThemeCache,
     kb_focus_visible: bool,
     viewport_ui: lb_ui::containers::sticky_viewport::State,
@@ -215,7 +217,6 @@ struct Row {
     /// Read-only Markdown renderer for `remark` (prior `view.answer` while new text streams).
     remark: Option<MdEdit>,
     shots: HashMap<String, MdEdit>,
-    fold: Fold,
     opened: HashSet<String>,
     area: Rect,
     /// Where the open trace drew last frame.
@@ -226,6 +227,9 @@ struct Row {
     last_queued: Option<lb_ui::compositions::thread::status_banner::Layout>,
     trace_ui: lb_ui::compositions::thread::work_trace::State,
     last_trace: Option<lb_ui::compositions::thread::work_trace::Layout>,
+    cached_closed_trace:
+        Option<(u32, u32, String, lb_ui::compositions::thread::work_trace::Layout)>,
+    cached_quiet_header: Option<(u32, u32, String, lb_ui::tokens::ShapedText)>,
     reply_ui: lb_ui::compositions::thread::assistant_reply::State,
     last_reply: Option<lb_ui::compositions::thread::assistant_reply::Layout>,
 }
@@ -252,16 +256,6 @@ impl Row {
             || self.remark.as_ref().is_some_and(&mut f)
             || self.shots.values().any(f)
     }
-}
-
-/// Whether a turn's trace shows. It stays open while the turn runs and folds once when it ends,
-/// unless the reader is in it; a turn that ended unseen arrives folded.
-#[derive(Default)]
-struct Fold {
-    /// What a click on the header chose, which stands from then on.
-    chosen: Option<bool>,
-    /// The turn was seen running here and hasn't folded since.
-    lingering: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -641,6 +635,7 @@ impl Thread {
             following: true,
             last_scroll_offset: 0.0,
             embed_gen: 0,
+            machine: ThreadMachine::new(),
             theme_cache: ui_bridge::ThemeCache::default(),
             kb_focus_visible: false,
             viewport_ui: lb_ui::containers::sticky_viewport::State::with_detent(0.0),
@@ -713,7 +708,8 @@ impl Thread {
 
     fn rebuild(&mut self) {
         self.embed_gen = self.embed_gen.wrapping_add(1);
-        let composer_resolver = self.thread_link_resolver(None);
+        let link_snap = ThreadLinkSnapshot::from_buffer(&self.buffer, &self.me, &self.device);
+        let composer_resolver = link_snap.resolver_for_turn(Arc::clone(&self.files), self.id, None);
         self.composer.renderer.link_resolver = Box::new(composer_resolver.clone());
         self.composer.renderer.embeds = Box::new(
             ImageEmbedResolver::new(self.images.clone(), self.id)
@@ -722,7 +718,8 @@ impl Thread {
         let mut rows: HashMap<Uuid, Row> = self.rows.drain(..).map(|r| (r.view.id, r)).collect();
         for view in render::turns(&self.buffer) {
             let turn_id = view.id;
-            let resolver = self.thread_link_resolver(Some(turn_id));
+            let resolver =
+                link_snap.resolver_for_turn(Arc::clone(&self.files), self.id, Some(turn_id));
             let mut row = match rows.remove(&turn_id) {
                 Some(mut row) => {
                     row.view = view;
@@ -735,22 +732,24 @@ impl Thread {
                     });
                     row
                 }
-                None => self.row(view),
+                None => self.row_with_resolver(view, resolver.clone()),
             };
             let mut active_said: HashSet<usize> = HashSet::new();
             for (idx, step) in row.view.steps.iter().enumerate() {
                 match step {
                     render::Step::Tool(tool) => {
                         if !tool.pictures.is_empty() && !row.shots.contains_key(&tool.id) {
-                            row.shots
-                                .insert(tool.id.clone(), self.shot_reader(Some(turn_id)));
+                            row.shots.insert(
+                                tool.id.clone(),
+                                self.shot_reader_with_resolver(resolver.clone()),
+                            );
                         }
                     }
                     render::Step::Said(_) => {
                         active_said.insert(idx);
                         row.said
                             .entry(idx)
-                            .or_insert_with(|| self.reader(Some(turn_id)));
+                            .or_insert_with(|| self.reader_with_resolver(resolver.clone()));
                     }
                     render::Step::Thought(_) | render::Step::Note(_) => {}
                 }
@@ -759,7 +758,8 @@ impl Thread {
             self.rows.push(row);
         }
         if let Some(turn) = self.editing.as_ref().map(|edit| edit.turn) {
-            let resolver = self.thread_link_resolver(Some(turn));
+            let resolver =
+                link_snap.resolver_for_turn(Arc::clone(&self.files), self.id, Some(turn));
             if let Some(edit) = &mut self.editing {
                 edit.field.renderer.link_resolver = Box::new(resolver.clone());
                 edit.field.renderer.embeds = Box::new(
@@ -770,12 +770,13 @@ impl Thread {
         }
         self.tasks = render::tasks(&self.buffer);
         self.asking = self.asked();
-        self.has_local_refs = self.detect_local_file_refs();
+        self.has_local_refs = self.detect_local_file_refs(&link_snap);
+        self.sync_machine(chrono::Local::now().timestamp_millis());
     }
 
     /// Pure in-memory check (zero disk IO) for whether active turns reference local files
     /// or carry artifact bindings that can be imported/updated via "Import artifacts…".
-    fn detect_local_file_refs(&self) -> bool {
+    fn detect_local_file_refs(&self, link_snap: &ThreadLinkSnapshot) -> bool {
         if !self.buffer.artifacts().is_empty() {
             return true;
         }
@@ -783,7 +784,7 @@ impl Thread {
         if active_turns.is_empty() {
             return false;
         }
-        let resolver = self.thread_link_resolver(None);
+        let resolver = link_snap.resolver_for_turn(Arc::clone(&self.files), self.id, None);
         for line in self.buffer.lines() {
             let Body::Item { turn, item: Item::Said { text, .. }, .. } = &line.body else {
                 continue;
@@ -843,9 +844,8 @@ impl Thread {
         });
     }
 
-    fn prose_reader(&self, turn: Option<Uuid>, image_cap: f32) -> MdEdit {
+    fn prose_reader_with_resolver(&self, resolver: ThreadLinkResolver, image_cap: f32) -> MdEdit {
         let mut reader = MdEdit::measured_prose(self.ctx.clone());
-        let resolver = self.thread_link_resolver(turn);
         wire(
             &mut reader.renderer,
             &self.files,
@@ -861,30 +861,32 @@ impl Thread {
         reader
     }
 
-    fn shot_reader(&self, turn: Option<Uuid>) -> MdEdit {
-        self.prose_reader(turn, SHOT_IMAGE)
+    fn shot_reader_with_resolver(&self, resolver: ThreadLinkResolver) -> MdEdit {
+        self.prose_reader_with_resolver(resolver, SHOT_IMAGE)
     }
 
-    fn prompt_reader(&self, turn: Option<Uuid>) -> MdEdit {
-        let mut reader = self.prose_reader(turn, PROMPT_IMAGE);
+    fn prompt_reader_with_resolver(&self, resolver: ThreadLinkResolver) -> MdEdit {
+        let mut reader = self.prose_reader_with_resolver(resolver, PROMPT_IMAGE);
         reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
         reader
     }
 
-    fn reader(&self, turn: Option<Uuid>) -> MdEdit {
-        self.prose_reader(turn, ANSWER_IMAGE)
+    fn reader_with_resolver(&self, resolver: ThreadLinkResolver) -> MdEdit {
+        self.prose_reader_with_resolver(resolver, ANSWER_IMAGE)
     }
 
-    fn row(&self, view: TurnView) -> Row {
-        let turn = Some(view.id);
+    fn reader(&self, turn: Option<Uuid>) -> MdEdit {
+        self.reader_with_resolver(self.thread_link_resolver(turn))
+    }
+
+    fn row_with_resolver(&self, view: TurnView, resolver: ThreadLinkResolver) -> Row {
         Row {
             view,
-            prompt: self.prompt_reader(turn),
-            answer: self.reader(turn),
+            prompt: self.prompt_reader_with_resolver(resolver.clone()),
+            answer: self.reader_with_resolver(resolver),
             said: HashMap::new(),
             remark: None,
             shots: HashMap::new(),
-            fold: Fold::default(),
             opened: HashSet::new(),
             area: Rect::NOTHING,
             trace: Rect::NOTHING,
@@ -894,8 +896,210 @@ impl Thread {
             last_queued: None,
             trace_ui: lb_ui::compositions::thread::work_trace::State::collapsed(),
             last_trace: None,
+            cached_closed_trace: None,
+            cached_quiet_header: None,
             reply_ui: lb_ui::compositions::thread::assistant_reply::State::new(),
             last_reply: None,
+        }
+    }
+
+    fn row(&self, view: TurnView) -> Row {
+        let resolver = self.thread_link_resolver(Some(view.id));
+        self.row_with_resolver(view, resolver)
+    }
+
+    pub fn available_commands(&self) -> Vec<ThreadCommand> {
+        self.machine.available_commands()
+    }
+
+    pub fn apply_command(&mut self, cmd: ThreadCommand) {
+        self.apply_machine(machine::Action::RunCommand(cmd));
+    }
+
+    pub fn set_auto_attach_embeds(&mut self, enabled: bool) {
+        let mut prefs = self.settings();
+        prefs.auto_attach_embeds = enabled;
+        self.set_prefs(prefs);
+        self.close_idle_run();
+        self.sync_machine_capabilities();
+    }
+
+    fn current_capabilities(&self) -> machine::ThreadCapabilities {
+        machine::ThreadCapabilities {
+            can_send_queued_now: self.agent() != Agent::Runs(Harness::Codex),
+            has_sessions: lb_thread::latest_session(&self.buffer).is_some(),
+            has_local_refs: self.has_local_refs,
+            auto_attach_embeds: self.prefs.auto_attach_embeds,
+        }
+    }
+
+    fn sync_machine_capabilities(&mut self) {
+        let caps = self.current_capabilities();
+        if self.machine.capabilities() != caps {
+            self.apply_machine(machine::Action::SyncCapabilities(caps));
+        }
+    }
+
+    fn sync_machine_stream(&mut self) {
+        let desired = match &self.writing {
+            Some(w) if !w.text.trim().is_empty() => {
+                let turn = w.turn.into_bytes();
+                if w.thinking {
+                    machine::StreamPhase::Thinking { turn, text: w.text.clone() }
+                } else {
+                    machine::StreamPhase::Answering { turn, text: w.text.clone() }
+                }
+            }
+            _ => machine::StreamPhase::Idle,
+        };
+        if *self.machine.stream_phase() != desired {
+            let action = match desired {
+                machine::StreamPhase::Idle => machine::Action::StreamClear,
+                machine::StreamPhase::Thinking { turn, text } => {
+                    machine::Action::StreamThinking { turn, text }
+                }
+                machine::StreamPhase::Answering { turn, text } => {
+                    machine::Action::StreamAnswer { turn, text }
+                }
+            };
+            self.apply_machine(action);
+        }
+    }
+
+    pub(super) fn sync_machine(&mut self, now: i64) {
+        let states: Vec<State> = self
+            .rows
+            .iter()
+            .map(|row| self.state(&row.view, now))
+            .chain(self.sending.iter().map(|_| State::Sending))
+            .collect();
+        let busy = states.contains(&State::Running);
+        let summaries: Vec<machine::TurnSummary> = self
+            .rows
+            .iter()
+            .chain(&self.sending)
+            .zip(&states)
+            .map(|(row, &state)| {
+                let queued = busy
+                    && state == State::Sent
+                    && self
+                        .run
+                        .as_ref()
+                        .is_some_and(|r| r.open.contains(&row.view.id));
+                let has_live_work = self.writing.as_ref().is_some_and(|w| {
+                    w.turn == row.view.id
+                        && !w.text.trim().is_empty()
+                        && (w.thinking || !row.view.answer.is_empty())
+                });
+                machine::TurnSummary {
+                    key: row.view.id.into_bytes(),
+                    lifecycle: to_machine_lifecycle(state),
+                    has_work: !row.view.steps.is_empty() || has_live_work,
+                    has_answer: !row.view.answer.trim().is_empty(),
+                    queued,
+                }
+            })
+            .collect();
+        if self.machine.turns() != summaries.as_slice() {
+            self.apply_machine(machine::Action::SyncTurns(summaries));
+        }
+        self.sync_machine_capabilities();
+        let approval_summaries: Vec<machine::ApprovalSummary> = self
+            .approvals()
+            .into_iter()
+            .map(|a| machine::ApprovalSummary {
+                id: a.id,
+                title: a.asks,
+                command_preview: a.command,
+                supports_always: a.wider.is_some(),
+            })
+            .collect();
+        if self.machine.approvals() != approval_summaries.as_slice() {
+            self.apply_machine(machine::Action::SyncApprovals(approval_summaries));
+        }
+        self.sync_machine_stream();
+    }
+
+    pub(super) fn apply_machine(&mut self, action: machine::Action) {
+        let effects = self.machine.apply(action);
+        for effect in effects {
+            match effect {
+                machine::Effect::StopActiveRun => {
+                    self.tell(Command::Stop);
+                    self.writing = None;
+                }
+                machine::Effect::SendQueuedNow(until) => {
+                    self.tell(Command::SendNow(until.map(Uuid::from_bytes)));
+                }
+                machine::Effect::UnsendTurn(k) => {
+                    self.tell(Command::Unsend(Uuid::from_bytes(k)));
+                }
+                machine::Effect::ScrollToBottom => {
+                    self.jump = true;
+                    self.following = true;
+                    self.viewport_ui.follow_bottom();
+                }
+                machine::Effect::ScrollToOffset(y) => {
+                    self.following = false;
+                    self.viewport_ui.following = false;
+                    self.viewport_ui.scroll_y = y;
+                    self.viewport_ui.scroll_bar.offset = y;
+                    if self.viewport_ui.pending_reveal.is_some() {
+                        self.viewport_ui.pending_reveal = Some(y);
+                    }
+                }
+                machine::Effect::ScrollToTurn(k) => {
+                    let turn_id = Uuid::from_bytes(k);
+                    let frame = self.ctx.cumulative_frame_nr();
+                    self.seek = Some((turn_id, frame));
+                    self.following = false;
+                    self.viewport_ui.following = false;
+                    let total = self.rows.len() + self.sending.len();
+                    if let Some(row_idx) = (0..total).find(|&i| {
+                        let r = match i.checked_sub(self.rows.len()) {
+                            Some(s) => &self.sending[s],
+                            None => &self.rows[i],
+                        };
+                        r.view.id == turn_id
+                    }) {
+                        if let Some(&(_, y_local)) =
+                            self.last_turn_ys.iter().find(|&&(idx, _)| idx == row_idx)
+                        {
+                            let vp_top = self.last_viewport.map_or(0.0, |v| v.viewport.top());
+                            let target_y = (y_local - vp_top - view::TURN_GAP / 2.0).max(0.0);
+                            self.viewport_ui.reveal_y(target_y);
+                        }
+                    }
+                }
+                machine::Effect::CopyLastReply(k) => {
+                    let turn_id = Uuid::from_bytes(k);
+                    if let Some(row) = self.rows.iter().find(|r| r.view.id == turn_id) {
+                        if !row.view.answer.is_empty() {
+                            self.ctx.copy_text(row.view.answer.clone());
+                        }
+                    }
+                }
+                machine::Effect::ResolveApproval { id, decision } => {
+                    let answer = match decision {
+                        machine::ApprovalDecision::Allow => Answer::Allow,
+                        machine::ApprovalDecision::AllowAlways => Answer::AllowWider,
+                        machine::ApprovalDecision::Deny => Answer::Deny,
+                    };
+                    self.approve(&id, answer);
+                }
+                machine::Effect::OpenSessions => {}
+                machine::Effect::ImportLocalArtifacts => {
+                    if self.has_local_refs && self.artifact_modal.is_none() {
+                        self.open_artifact_modal();
+                    }
+                }
+                machine::Effect::PersistAutoAttachEmbeds(v) => {
+                    self.set_auto_attach_embeds(v);
+                }
+                machine::Effect::RequestRepaint => {
+                    self.ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -987,7 +1191,7 @@ impl Thread {
         });
         self.sending.push(echo);
         self.recalled = None;
-        self.jump = true;
+        self.apply_machine(machine::Action::UserSend);
         let command = Command::Send {
             prompt: text,
             model: prefs.model,
@@ -1010,6 +1214,7 @@ impl Thread {
             all(&run);
             self.run = Some(run);
         }
+        self.sync_machine(now);
     }
 
     fn can_edit_messages(&self, now: i64) -> bool {
@@ -1914,7 +2119,7 @@ impl Thread {
                 .map_err(|err| err.to_string())
         };
         self.clearing = Some(spawn(&self.ctx, persist));
-        self.jump = true;
+        self.apply_machine(machine::Action::JumpToBottom);
     }
 
     fn poll_clear(&mut self) {
@@ -1965,10 +2170,8 @@ impl Thread {
     }
 
     fn toggle_auto_attach_embeds(&mut self) {
-        let mut prefs = self.settings();
-        prefs.auto_attach_embeds = !prefs.auto_attach_embeds;
-        self.set_prefs(prefs);
-        self.close_idle_run();
+        let next = !self.prefs.auto_attach_embeds;
+        self.apply_machine(machine::Action::SetAutoAttachEmbeds(next));
     }
 
     fn toggle_capture_git_checkpoint(&mut self) {
@@ -2444,6 +2647,7 @@ impl Thread {
         let Some(run) = &mut self.run else { return false };
         let finished = run.listen();
         let mut lines = Vec::new();
+        let mut ended_turns = Vec::new();
         let mut done = None;
         for ran in run.heard.drain(..) {
             match ran {
@@ -2452,6 +2656,9 @@ impl Thread {
                         let sent = matches!(line.body, Body::Start { from: None, .. });
                         if sent && !self.sending.is_empty() {
                             self.sending.remove(0);
+                        }
+                        if let Body::End { turn, outcome, .. } = &line.body {
+                            ended_turns.push((*turn, *outcome));
                         }
                         let ended = |writing: &Writing| match &line.body {
                             Body::End { turn, .. } => *turn == writing.turn,
@@ -2471,6 +2678,18 @@ impl Thread {
             }
         }
         self.take(lines);
+        for (turn, outcome) in ended_turns {
+            let has_answer = self
+                .rows
+                .iter()
+                .find(|r| r.view.id == turn)
+                .is_some_and(|r| !r.view.answer.trim().is_empty());
+            self.apply_machine(machine::Action::TurnEnded {
+                turn: turn.into_bytes(),
+                outcome: to_machine_outcome(outcome),
+                has_answer,
+            });
+        }
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
@@ -2484,6 +2703,7 @@ impl Thread {
             }
             self.recover();
         }
+        self.sync_machine(chrono::Local::now().timestamp_millis());
         finished
     }
 
@@ -2491,6 +2711,7 @@ impl Thread {
         self.check_speed(&mut prefs);
         self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
+        self.sync_machine_capabilities();
     }
 
     fn bookmark(&mut self, turn: Uuid) {
@@ -2781,6 +3002,26 @@ enum State {
     /// Never ended, and nothing is heard from it.
     Quiet,
     Ended(Outcome),
+}
+
+fn to_machine_outcome(outcome: Outcome) -> machine::TurnOutcome {
+    match outcome {
+        Outcome::Done => machine::TurnOutcome::Done,
+        Outcome::Stopped => machine::TurnOutcome::Stopped,
+        Outcome::Steered => machine::TurnOutcome::Steered,
+        Outcome::Failed => machine::TurnOutcome::Failed,
+        Outcome::Lost | Outcome::Unknown => machine::TurnOutcome::Lost,
+    }
+}
+
+fn to_machine_lifecycle(state: State) -> machine::TurnLifecycle {
+    match state {
+        State::Sending => machine::TurnLifecycle::Sending,
+        State::Sent => machine::TurnLifecycle::Sent,
+        State::Running => machine::TurnLifecycle::Running,
+        State::Quiet => machine::TurnLifecycle::Quiet,
+        State::Ended(outcome) => machine::TurnLifecycle::Ended(to_machine_outcome(outcome)),
+    }
 }
 
 pub fn settle(hosting: Vec<JoinHandle<()>>, within: Duration) {

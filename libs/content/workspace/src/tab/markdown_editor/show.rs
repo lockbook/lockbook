@@ -1634,18 +1634,28 @@ impl MdEdit {
     }
 
     /// Measure the rendered height at the given `width` without drawing.
-    /// Chat composers call this between `handle_input` and `show` to size
-    /// the composer bubble for this frame — otherwise the bubble tracks
-    /// content a frame late. The parse is cheap (~µs); `height()` is
-    /// memoized by `LayoutCache`, so the subsequent `show` re-uses the
-    /// cached work.
+    /// Chat composers and thread transcripts call this between `handle_input`
+    /// and `show` to size blocks on the same frame. Memoized on
+    /// `MdRender::layout_cache.measured_height` so steady-frame calls return
+    /// in O(1) without reparsing Markdown ASTs on every scroll frame.
     pub fn measure_height(&mut self, width: f32) -> f32 {
+        if !width.is_finite() || width <= 0.0 {
+            return 0.0;
+        }
         self.renderer.dark_mode = self.renderer.ctx.global_style().visuals.dark_mode;
         self.renderer.follow_fonts();
+        let key = self.renderer.measure_key(width);
+        if let Some((cached_key, height)) = self.renderer.layout_cache.measured_height.get() {
+            if cached_key == key {
+                return height;
+            }
+        }
         self.renderer.set_width(width);
         let arena = Arena::new();
         let root = self.renderer.reparse(&arena);
-        self.renderer.height(root)
+        let height = self.renderer.height(root);
+        self.renderer.layout_cache.measured_height.set(Some((key, height)));
+        height
     }
 
     /// Parse `md` at `width` using `family` (if already loaded into the font

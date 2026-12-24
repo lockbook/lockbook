@@ -298,6 +298,7 @@ impl Thread {
 
         let t = ui.ctx().get_lb_theme();
         let now = Local::now().timestamp_millis();
+        self.sync_machine(now);
         let full = ui.available_rect_before_wrap();
         let narrow = full.width() < NARROW;
         let width = (full.width() - 2.0 * EDGE).clamp(120.0, COLUMN);
@@ -412,7 +413,7 @@ impl Thread {
                     self.stop_signing();
                     took = Some(Key::Escape);
                 } else if pressed(Key::Escape) && running {
-                    self.tell(Command::Stop);
+                    self.apply_machine(machine::Action::CancelRun);
                     took = Some(Key::Escape);
                 } else if pressed(Key::ArrowUp) && self.recall(true) {
                     took = Some(Key::ArrowUp);
@@ -1037,12 +1038,6 @@ impl Thread {
         answer
     }
 
-    pub(super) fn active_approval_idx(&self, ctx: &egui::Context, len: usize) -> usize {
-        let id = self.salt.with("approval_idx");
-        let idx = ctx.data_mut(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-        idx.min(len.saturating_sub(1))
-    }
-
     pub(super) fn approval_code_md(approval: &Approval) -> String {
         let (lang, body) = match approval.command.as_deref() {
             Some(cmd) => ("bash", cmd),
@@ -1213,7 +1208,7 @@ impl Thread {
             ui.painter().rect_filled(square, 2, t.danger());
             tip_text(ui.ctx(), &stop, "Stop (Esc)");
             if stop.clicked() {
-                self.tell(Command::Stop);
+                self.apply_machine(machine::Action::CancelRun);
             }
         }
 
