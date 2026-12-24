@@ -24,18 +24,6 @@ impl<'ast> MdRender {
         let annotation_size = Vec2 { x: self.layout.indent, y: self.layout.row_height };
         let annotation_space = Rect::from_min_size(top_left, annotation_size);
 
-        // when revealed, the raw `[^x]:` marker occupies this column instead
-        if !self.reveal_line(node, self.node_first_line(node)) {
-            let color = self.ctx.get_lb_theme().neutral_fg_secondary();
-            let text = format!("{}.", self.definition_number(node));
-            GlyphonLabel::new(&text, color)
-                .font_size(self.layout.row_height)
-                .mono()
-                .interface()
-                .build(ui.ctx())
-                .paint(ui.painter(), annotation_space.left_top());
-        }
-
         // debug
         // ui.painter()
         //     .rect_stroke(annotation_space, 2., egui::Stroke::new(1., self.theme.fg().blue));
@@ -57,6 +45,19 @@ impl<'ast> MdRender {
 
         top_left.x += annotation_space.width();
         self.show_block_children(ui, node, top_left);
+
+        // The number, over the selection's highlight on its column. When
+        // revealed, the raw `[^x]:` marker occupies this column instead.
+        if !self.reveal_line(node, self.node_first_line(node)) {
+            let color = self.ctx.get_lb_theme().neutral_fg_secondary();
+            let text = format!("{}.", self.definition_number(node));
+            GlyphonLabel::new(&text, color)
+                .font_size(self.layout.row_height)
+                .mono()
+                .interface()
+                .build(ui.ctx())
+                .paint(ui.painter(), annotation_space.left_top());
+        }
     }
 
     // A clean spec is not available because these are a GFM extension, so

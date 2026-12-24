@@ -739,6 +739,9 @@ impl<'ast> MdRender {
     /// indentation. A revealed level renders its own column as ordinary
     /// source syntax in place of the `Spacer` and its decoration.
     ///
+    /// Paints the selection's highlight on the columns, so a container
+    /// draws its marker after the lines it marks.
+    ///
     /// Resolves the line's columns from its [`deepest_gutter_level`], not
     /// `node`'s ancestors: a spacing line sits in a shallower node than
     /// the content it spaces, so walking up from `node` would miss the
@@ -762,6 +765,7 @@ impl<'ast> MdRender {
         let line_inflated = self.row_height_inflated_at_line(node, line);
         let line_row_height = line_inflated.unwrap_or(row_height);
 
+        let first_column = self.fragments.len();
         for (k, level) in levels.iter().enumerate() {
             let range = self.line_own_prefix(level, line);
             if range.is_empty() {
@@ -798,7 +802,10 @@ impl<'ast> MdRender {
                 let marker_left = left + indent - marker_width;
                 let top = Pos2::new(marker_left, content_top_left.y + baseline_shift);
                 let first = self.fragments.len();
+                // highlighted with the columns below, at the row's height
+                let selection_paint = self.selection_paint.take();
                 self.show_wrap_layout(ui, top, &result);
+                self.selection_paint = selection_paint;
                 // Cursor reads `rect`: give the small marker the row's full
                 // height so an offset inside it shares the row's center y
                 // (vertical nav round-trips).
@@ -829,6 +836,10 @@ impl<'ast> MdRender {
                 far: false,
             });
         }
+
+        let columns = self.fragments.split_off(first_column);
+        self.paint_selection_over(ui, &columns);
+        self.fragments.extend(columns);
     }
 
     /// Makes each gutter column (marker / per-level indentation) a word

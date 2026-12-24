@@ -158,9 +158,9 @@ impl TestEditor {
     /// Runs a full headless egui frame through `Editor::show`,
     /// processing all queued markdown events. Requests focus so
     /// `reveal_ranges` tracks the selection (`handle_input` skips it
-    /// when unfocused).
-    pub fn enter_frame(&mut self) {
-        self.enter_frame_at(SCREEN_SIZE);
+    /// when unfocused). Returns what the frame painted, in paint order.
+    pub fn enter_frame(&mut self) -> Vec<egui::epaint::ClippedShape> {
+        self.enter_frame_inner(SCREEN_SIZE, true)
     }
 
     /// Same as [`enter_frame`] but with a caller-provided viewport size —
@@ -177,7 +177,7 @@ impl TestEditor {
         self.enter_frame_inner(Vec2::new(SCREEN_SIZE.x, 100_000.0), false);
     }
 
-    fn enter_frame_inner(&mut self, size: Vec2, focused: bool) {
+    fn enter_frame_inner(&mut self, size: Vec2, focused: bool) -> Vec<egui::epaint::ClippedShape> {
         let ctx = self.editor.edit.renderer.ctx.clone();
         let pending = std::mem::take(&mut self.pending);
         let screen_rect = Rect::from_min_size(Pos2::ZERO, size);
@@ -203,6 +203,7 @@ impl TestEditor {
         );
         out.textures_delta.clear();
         self.record(out.platform_output);
+        out.shapes
     }
 
     fn record(&mut self, output: egui::PlatformOutput) {

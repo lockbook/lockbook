@@ -360,6 +360,8 @@ impl<'ast> MdRender {
         clipped.set_clip_rect(clip);
         for row in &rows {
             let top_left = Pos2::new(text_left, row.top);
+            // the code paints over the block's fill
+            let page = std::mem::replace(&mut self.ground, fill);
             if row.scrolls && scrolls {
                 self.show_wrap_layout(&mut clipped, top_left - Vec2::new(scroll, 0.), &row.layout);
                 if !self.painting_drag_float {
@@ -370,6 +372,7 @@ impl<'ast> MdRender {
             } else {
                 self.show_wrap_layout(ui, top_left, &row.layout);
             }
+            self.ground = page;
             // Container gutter columns sit at the code block's outer left (the
             // deepest container's content origin), not inside the padded box.
             self.show_block_line_prefixes(
