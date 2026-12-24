@@ -453,6 +453,9 @@ pub enum NodeMiniature {
     StatusBanner {
         label: ShapedText,
     },
+    Threads {
+        badge: ShapedText,
+    },
 }
 
 pub struct MapNodeLayout {
@@ -1121,6 +1124,10 @@ fn layout_node_miniature(state: &State, id: ComponentId, tile: Rect, z: f32, m: 
             let label = shape_role_scaled(m, TextRole::Caption, Some(Weight::Strong), "Queued", (tile.width() - Space::S32.pts() * z).max(28.0), 1, z);
             NodeMiniature::StatusBanner { label }
         }
+        ComponentId::Threads => {
+            let badge = shape_role_scaled(m, TextRole::Mono, Some(Weight::Strong), "Pin", 36.0 * z, 1, z);
+            NodeMiniature::Threads { badge }
+        }
         _ => NodeMiniature::None,
     }
 }
@@ -1743,6 +1750,90 @@ fn paint_node_miniature(
                 label.paint_at(p, pos2(bar.left() + 14.0 * z, ty), Ink::Primary.resolve(cs));
                 let dy = inner.bottom() - 6.0 * z;
                 p.line_segment([pos2(inner.left(), dy), pos2(inner.right(), dy)], hairline(cs));
+            });
+        }
+        (ComponentId::Threads, NodeMiniature::Threads { badge }) => {
+            let inner = tile.shrink2(vec2(Space::S8.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let gap = Space::S4.pts() * z;
+                let left_w = (inner.width() - gap) * 0.62;
+                let right_w = (inner.width() - gap - left_w).max(16.0 * z);
+                let left = Rect::from_min_size(inner.min, vec2(left_w, inner.height()));
+                let right = Rect::from_min_size(pos2(left.right() + gap, inner.top()), vec2(right_w, inner.height()));
+
+                // Left: mini transcript (right-aligned prompt bubble + work-trace guide + reply lines)
+                let bub_w = left.width() * 0.68;
+                let bub_h = (9.0 * z).clamp(6.0, 12.0);
+                let bub = Rect::from_min_size(pos2(left.right() - bub_w - 6.0 * z, left.top() + 2.0 * z), vec2(bub_w, bub_h));
+                p.rect_filled(bub, (3.0 * z).max(2.0), cs.neutral.fill);
+
+                let trace_top = bub.bottom() + 4.0 * z;
+                let gx = left.left() + 3.0 * z;
+                p.line_segment(
+                    [pos2(gx, trace_top), pos2(gx, trace_top + 14.0 * z)],
+                    hairline(cs),
+                );
+                let dot_r = (1.8 * z).clamp(1.2, 2.6);
+                paint_status_dot(p, pos2(gx + 6.0 * z, trace_top + 3.5 * z), dot_r, status::Tone::Success, cs);
+                paint_status_dot(p, pos2(gx + 6.0 * z, trace_top + 10.5 * z), dot_r, status::Tone::Accent, cs);
+                let lh = (3.0 * z).clamp(2.0, 4.0);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(gx + 11.0 * z, trace_top + 2.0 * z), vec2((left.width() - 24.0 * z) * 0.72, lh)),
+                    Radii::pill(lh),
+                    cs.neutral.border,
+                );
+                p.rect_filled(
+                    Rect::from_min_size(pos2(gx + 11.0 * z, trace_top + 9.0 * z), vec2((left.width() - 24.0 * z) * 0.54, lh)),
+                    Radii::pill(lh),
+                    cs.accent().tint_fill,
+                );
+
+                // Settled reply lines below trace
+                let rep_y = trace_top + 19.0 * z;
+                p.rect_filled(
+                    Rect::from_min_size(pos2(left.left(), rep_y), vec2((left.width() - 10.0 * z) * 0.88, lh)),
+                    Radii::pill(lh),
+                    cs.neutral.border_strong,
+                );
+                p.rect_filled(
+                    Rect::from_min_size(pos2(left.left(), rep_y + 5.5 * z), vec2((left.width() - 10.0 * z) * 0.62, lh)),
+                    Radii::pill(lh),
+                    cs.neutral.border,
+                );
+
+                // Tiny right-edge minimap ticks inside transcript column
+                for (i, tw) in [4.0_f32, 6.0, 4.0].into_iter().enumerate() {
+                    let ty = left.top() + (10.0 + i as f32 * 8.0) * z;
+                    let w = (tw * z).max(2.5);
+                    let h = (2.0 * z).max(1.5);
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(left.right() - w, ty), vec2(w, h)),
+                        Radii::pill(h),
+                        if i == 1 { cs.accent().solid } else { cs.neutral.border_strong },
+                    );
+                }
+
+                // Right: borderless Chrome state inspector miniature
+                p.rect_filled(right, (4.0 * z).max(2.0), cs.neutral.subtle);
+                let pill_h = (12.0 * z).clamp(8.0, 15.0);
+                let pill = Rect::from_min_size(
+                    pos2(right.left() + 3.0 * z, right.top() + 3.0 * z),
+                    vec2((right.width() - 6.0 * z).max(10.0), pill_h),
+                );
+                p.rect_filled(pill, Radii::pill(pill_h), cs.accent().tint_fill);
+                badge.paint_centered(p, pill, cs.accent().ink);
+
+                for (i, frac) in [0.85_f32, 0.68, 0.78].into_iter().enumerate() {
+                    let ry = pill.bottom() + (5.0 + i as f32 * 6.5) * z;
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(right.left() + 4.0 * z, ry),
+                            vec2(((right.width() - 8.0 * z) * frac).max(6.0), lh),
+                        ),
+                        Radii::pill(lh),
+                        if i == 1 { cs.accent().border } else { cs.neutral.border },
+                    );
+                }
             });
         }
         _ => {}

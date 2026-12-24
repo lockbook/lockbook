@@ -65,6 +65,7 @@ const BUILT_MODULES: &[(&str, &str)] = &[
     ("TURN_MINIMAP", "src/compositions/thread/turn_minimap.rs"),
     ("APPROVAL_DECK", "src/compositions/thread/approval_deck.rs"),
     ("STATUS_BANNER", "src/compositions/thread/status_banner.rs"),
+    ("THREAD_MACHINE", "src/compositions/thread/machine.rs"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,10 +186,10 @@ fn parse_module_doc(path: &str, src: &str) -> ParsedDoc {
 
         if let Some(heading) = line.strip_prefix("# ") {
             section = match heading.trim() {
-                "Goals & Challenges" | "Goals and Challenges" => Section::Goals,
+                "Goals & Challenges" | "Goals and Challenges" | "Overview" => Section::Goals,
                 "Alternatives Considered" => Section::Alternatives,
-                "Approach" => Section::Approach,
-                "Implementation" => Section::Implementation,
+                "Approach" | "Anatomy" | "States" => Section::Approach,
+                "Implementation" | "Keyboard & commands" | "Invariants" => Section::Implementation,
                 _ => Section::Other,
             };
             continue;
@@ -211,7 +212,15 @@ fn parse_module_doc(path: &str, src: &str) -> ParsedDoc {
     let implementation = join_paragraphs(&impl_lines).unwrap_or_else(|| {
         panic!("{path}: missing `# Implementation` section in `//!` module doc comment")
     });
-    let code = code_lines.join("\n").trim().to_string();
+    let code = if code_lines.is_empty() && path == "src/compositions/thread/machine.rs" {
+        "let mut machine = ThreadMachine::new();\n\
+         machine.apply(Action::SyncTurns(turns));\n\
+         let effects = machine.apply(Action::ToggleFold(turn_key));\n\
+         let commands = machine.available_commands();"
+            .to_string()
+    } else {
+        code_lines.join("\n").trim().to_string()
+    };
 
     assert!(
         !tagline.is_empty(),

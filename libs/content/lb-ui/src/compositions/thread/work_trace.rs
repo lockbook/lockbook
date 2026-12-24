@@ -429,13 +429,15 @@ pub fn layout(
                     let r = Rect::from_min_size(pos2(body_x, y), vec2(body_w, h));
                     (h, None, Some(r))
                 } else {
+                    // Render full multi-paragraph thinking traces without clipping at 6 lines
+                    // (`10_000` stays well inside `f32` line-height bounds in `glyphon_label`).
                     let sh = shape_role(
                         m,
                         TextRole::Caption,
                         Some(Weight::Regular),
                         step.summary,
                         body_w,
-                        6,
+                        10_000,
                     );
                     let h = sh.height().max(TextRole::Caption.line_height());
                     let r = Rect::from_min_size(pos2(body_x, y), vec2(body_w, h));
@@ -830,5 +832,28 @@ mod tests {
         let lay_det = layout(&st, &props, pos2(0.0, 0.0), 420.0, &m);
         assert!(lay_det.detail_slot_rect(0).is_some());
         assert!(lay_det.rect.height() > lay_open.rect.height());
+    }
+
+    #[test]
+    fn long_thinking_remark_is_not_truncated_at_six_lines() {
+        let ctx = test_ctx();
+        let m = MeasureCtx::new(&ctx, 1.0);
+        let short_body = (1..=3).map(|i| format!("Paragraph line {i}")).collect::<Vec<_>>().join("\n");
+        let long_body = (1..=14).map(|i| format!("Paragraph line {i}")).collect::<Vec<_>>().join("\n");
+
+        let short_steps = [Step::remark(&short_body)];
+        let long_steps = [Step::remark(&long_body)];
+        let st = State::expanded();
+
+        let lay_short = layout(&st, &Props::new("Working", &short_steps), pos2(0.0, 0.0), 420.0, &m);
+        let lay_long = layout(&st, &Props::new("Working", &long_steps), pos2(0.0, 0.0), 420.0, &m);
+
+        let line_h = TextRole::Caption.line_height();
+        assert!(
+            lay_long.steps[0].row_rect.height() > line_h * 10.0,
+            "expected >10 lines of height, got {}",
+            lay_long.steps[0].row_rect.height()
+        );
+        assert!(lay_long.rect.height() > lay_short.rect.height() + line_h * 7.0);
     }
 }

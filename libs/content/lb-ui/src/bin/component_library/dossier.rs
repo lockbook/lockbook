@@ -14,7 +14,13 @@ use lb_ui::phosphor;
 use lb_ui::compositions::{
     composer,
     thread::{
-        approval_deck, assistant_reply, message_bubble, status_banner, turn_minimap, work_trace,
+        approval_deck, assistant_reply,
+        machine::{
+            Action as ThreadAction, ApprovalDecision, ApprovalSummary, Effect as ThreadEffect,
+            FoldOrigin, FoldState, ScrollMode, ThreadCommand, ThreadMachine, TurnKey,
+            TurnLifecycle, TurnOutcome, TurnSummary,
+        },
+        message_bubble, status_banner, turn_minimap, work_trace,
     },
     tool_activity, tool_permissions,
 };
@@ -455,6 +461,746 @@ impl Default for StatusBannerDemoState {
     }
 }
 
+pub struct PlaygroundStep {
+    pub kind: work_trace::StepKind,
+    pub icon: Option<&'static str>,
+    pub name: String,
+    pub summary: String,
+    pub status: work_trace::StepStatus,
+    pub duration: Option<String>,
+    pub detail: Option<String>,
+}
+
+pub struct PlaygroundTurn {
+    pub key: TurnKey,
+    pub num: usize,
+    pub prompt: String,
+    pub timestamp: String,
+    pub lifecycle: TurnLifecycle,
+    pub queued: bool,
+    pub steps: Vec<PlaygroundStep>,
+    pub answer: String,
+    pub bubble: message_bubble::State,
+    pub trace: work_trace::State,
+    pub reply: assistant_reply::State,
+}
+
+fn playground_work_steps<'a>(
+    raw: &'a [PlaygroundStep],
+    active_thought: Option<&'a str>,
+) -> Vec<work_trace::Step<'a>> {
+    let mut steps: Vec<work_trace::Step<'a>> = raw
+        .iter()
+        .map(|s| {
+            let mut step = match s.kind {
+                work_trace::StepKind::ToolCall => {
+                    work_trace::Step::tool_call(&s.name, &s.summary, s.status)
+                }
+                work_trace::StepKind::Subagent => {
+                    work_trace::Step::subagent(&s.name, &s.summary, s.status)
+                }
+                work_trace::StepKind::Remark => work_trace::Step::remark(&s.summary),
+            };
+            if let Some(ic) = s.icon {
+                step = step.icon(ic);
+            }
+            if let Some(dur) = s.duration.as_deref() {
+                step = step.duration(dur);
+            }
+            if let Some(det) = s.detail.as_deref() {
+                step = step.detail_text(det);
+            }
+            step
+        })
+        .collect();
+    if let Some(thought) = active_thought {
+        steps.push(work_trace::Step::remark(thought));
+    }
+    steps
+}
+
+impl PlaygroundTurn {
+    fn work_steps<'a>(&'a self, active_thought: Option<&'a str>) -> Vec<work_trace::Step<'a>> {
+        playground_work_steps(&self.steps, active_thought)
+    }
+
+    fn work_header(&self) -> &'static str {
+        match self.lifecycle {
+            TurnLifecycle::Running | TurnLifecycle::Quiet => "Working…",
+            TurnLifecycle::Ended(TurnOutcome::Stopped) => "Stopped",
+            TurnLifecycle::Ended(TurnOutcome::Failed) => "Failed",
+            TurnLifecycle::Ended(TurnOutcome::Lost) => "Lost",
+            TurnLifecycle::Ended(TurnOutcome::Steered) => "Steered",
+            TurnLifecycle::Ended(TurnOutcome::Done) => "Worked",
+            TurnLifecycle::Sending | TurnLifecycle::Sent => "Queued",
+        }
+    }
+}
+
+pub struct ThreadPlaygroundState {
+    pub machine: ThreadMachine,
+    pub turns: Vec<PlaygroundTurn>,
+    pub viewport: sticky_viewport::State,
+    pub queued_banner: status_banner::State,
+    pub approval_deck: approval_deck::State,
+    pub minimap: turn_minimap::State,
+    pub action_btns: [button::State; 10],
+    pub cmd_chips: [chip::State; 13],
+    pub next_turn_num: usize,
+    pub next_approval_num: usize,
+    pub think_cycle: usize,
+    pub tool_cycle: usize,
+    pub last_event: String,
+}
+
+impl Default for ThreadPlaygroundState {
+    fn default() -> Self {
+        Self::seeded()
+    }
+}
+
+fn playground_turn_key(num: usize) -> TurnKey {
+    let mut k = [0u8; 16];
+    let bytes = (num as u64).to_be_bytes();
+    k[0] = (num & 0xff) as u8;
+    k[1] = ((num >> 8) & 0xff) as u8;
+    k[8..16].copy_from_slice(&bytes);
+    k
+}
+
+fn thread_cmd_idx(cmd: ThreadCommand) -> usize {
+    match cmd {
+        ThreadCommand::StopGeneration => 0,
+        ThreadCommand::SendQueuedNow => 1,
+        ThreadCommand::JumpToBottom => 2,
+        ThreadCommand::CollapseAllTraces => 3,
+        ThreadCommand::ExpandAllTraces => 4,
+        ThreadCommand::CopyLastReply => 5,
+        ThreadCommand::PreviousTurn => 6,
+        ThreadCommand::NextTurn => 7,
+        ThreadCommand::ApproveRequest => 8,
+        ThreadCommand::DenyRequest => 9,
+        ThreadCommand::OpenSessions => 10,
+        ThreadCommand::ImportLocalArtifacts => 11,
+        ThreadCommand::ToggleAutoAttachEmbeds => 12,
+    }
+}
+
+fn thread_cmd_short_label(cmd: ThreadCommand) -> &'static str {
+    match cmd {
+        ThreadCommand::StopGeneration => "Stop",
+        ThreadCommand::SendQueuedNow => "Send queued",
+        ThreadCommand::JumpToBottom => "Jump bottom",
+        ThreadCommand::CollapseAllTraces => "Collapse all",
+        ThreadCommand::ExpandAllTraces => "Expand all",
+        ThreadCommand::CopyLastReply => "Copy reply",
+        ThreadCommand::PreviousTurn => "Prev turn",
+        ThreadCommand::NextTurn => "Next turn",
+        ThreadCommand::ApproveRequest => "Approve",
+        ThreadCommand::DenyRequest => "Deny",
+        ThreadCommand::OpenSessions => "Sessions",
+        ThreadCommand::ImportLocalArtifacts => "Import",
+        ThreadCommand::ToggleAutoAttachEmbeds => "Auto-attach",
+    }
+}
+
+fn thread_cmd_tone(cmd: ThreadCommand) -> status::Tone {
+    match cmd {
+        ThreadCommand::StopGeneration | ThreadCommand::DenyRequest => status::Tone::Danger,
+        ThreadCommand::ApproveRequest | ThreadCommand::SendQueuedNow => status::Tone::Accent,
+        ThreadCommand::JumpToBottom => status::Tone::Warning,
+        _ => status::Tone::Neutral,
+    }
+}
+
+fn thread_lifecycle_short(lc: TurnLifecycle, queued: bool) -> &'static str {
+    if queued {
+        return "Queue";
+    }
+    match lc {
+        TurnLifecycle::Sending => "Send",
+        TurnLifecycle::Sent => "Sent",
+        TurnLifecycle::Running => "Run",
+        TurnLifecycle::Quiet => "Quiet",
+        TurnLifecycle::Ended(TurnOutcome::Done) => "Done",
+        TurnLifecycle::Ended(TurnOutcome::Stopped) => "Stop",
+        TurnLifecycle::Ended(TurnOutcome::Steered) => "Steer",
+        TurnLifecycle::Ended(TurnOutcome::Failed) => "Fail",
+        TurnLifecycle::Ended(TurnOutcome::Lost) => "Lost",
+    }
+}
+
+fn thread_fold_label(state: FoldState, origin: FoldOrigin) -> &'static str {
+    match (state, origin) {
+        (FoldState::Open, FoldOrigin::Auto) => "Open/Auto",
+        (FoldState::Closed, FoldOrigin::Auto) => "Closed/Auto",
+        (FoldState::Open, FoldOrigin::User) => "Open/User",
+        (FoldState::Closed, FoldOrigin::User) => "Closed/User",
+    }
+}
+
+const THREAD_ACTION_LABELS: [&str; 10] = [
+    "Send",
+    "Think",
+    "Answer",
+    "Add Tool",
+    "Queue",
+    "Approval",
+    "Cancel",
+    "Finish",
+    "Sync Reload",
+    "Reset",
+];
+
+const THREAD_TRANSCRIPT_H: f32 = 264.0;
+
+impl ThreadPlaygroundState {
+    pub fn seeded() -> Self {
+        let k1 = playground_turn_key(1);
+        let k2 = playground_turn_key(2);
+        let k3 = playground_turn_key(3);
+
+        let turns = vec![
+            PlaygroundTurn {
+                key: k1,
+                num: 1,
+                prompt: "Audit Q4 sync latency and summarize the p99 bottleneck.".to_owned(),
+                timestamp: "9:10 AM".to_owned(),
+                lifecycle: TurnLifecycle::Ended(TurnOutcome::Done),
+                queued: false,
+                steps: vec![
+                    PlaygroundStep {
+                        kind: work_trace::StepKind::ToolCall,
+                        icon: Some(phosphor::FILE_TEXT),
+                        name: "Read".to_owned(),
+                        summary: "/q4/sync.md".to_owned(),
+                        status: work_trace::StepStatus::Done,
+                        duration: Some("18 ms".to_owned()),
+                        detail: Some("read 142 lines · checksum ok".to_owned()),
+                    },
+                    PlaygroundStep {
+                        kind: work_trace::StepKind::ToolCall,
+                        icon: Some(phosphor::SEARCH),
+                        name: "Searched".to_owned(),
+                        summary: "INDEX_TTL cache".to_owned(),
+                        status: work_trace::StepStatus::Done,
+                        duration: Some("24 ms".to_owned()),
+                        detail: Some("3 matches in rfcs/015-ts-runner.md".to_owned()),
+                    },
+                ],
+                answer: "p99 dropped from 210 ms to 147.6 ms after batching reads; cold search-index rebuilds remain the top spike.".to_owned(),
+                bubble: message_bubble::State::new(),
+                trace: work_trace::State::collapsed(),
+                reply: assistant_reply::State::new(),
+            },
+            PlaygroundTurn {
+                key: k2,
+                num: 2,
+                prompt: "Rewrite the sync daemon to use speculative merges.".to_owned(),
+                timestamp: "9:12 AM".to_owned(),
+                lifecycle: TurnLifecycle::Ended(TurnOutcome::Stopped),
+                queued: false,
+                steps: vec![
+                    PlaygroundStep {
+                        kind: work_trace::StepKind::ToolCall,
+                        icon: Some(phosphor::FILE_TEXT),
+                        name: "Read".to_owned(),
+                        summary: "/core/sync/merge.rs".to_owned(),
+                        status: work_trace::StepStatus::Done,
+                        duration: Some("21 ms".to_owned()),
+                        detail: Some("inspected conflict resolver".to_owned()),
+                    },
+                    PlaygroundStep {
+                        kind: work_trace::StepKind::Subagent,
+                        icon: Some(phosphor::USERS),
+                        name: "Researcher".to_owned(),
+                        summary: "Audit merge invariants".to_owned(),
+                        status: work_trace::StepStatus::Failed,
+                        duration: Some("stopped".to_owned()),
+                        detail: Some("Cancelled before reply — trace stays Open/Auto".to_owned()),
+                    },
+                ],
+                answer: String::new(),
+                bubble: message_bubble::State::new(),
+                trace: work_trace::State::expanded(),
+                reply: assistant_reply::State::new(),
+            },
+            PlaygroundTurn {
+                key: k3,
+                num: 3,
+                prompt: "Increase the search cache TTL to 30s and run tests.".to_owned(),
+                timestamp: "9:14 AM".to_owned(),
+                lifecycle: TurnLifecycle::Running,
+                queued: false,
+                steps: vec![
+                    PlaygroundStep {
+                        kind: work_trace::StepKind::ToolCall,
+                        icon: Some(phosphor::FILE_TEXT),
+                        name: "Read".to_owned(),
+                        summary: "/core/search/cache.rs".to_owned(),
+                        status: work_trace::StepStatus::Done,
+                        duration: Some("12 ms".to_owned()),
+                        detail: Some("const TTL_SECS = 15;".to_owned()),
+                    },
+                    PlaygroundStep {
+                        kind: work_trace::StepKind::ToolCall,
+                        icon: Some(phosphor::PENCIL),
+                        name: "Edit".to_owned(),
+                        summary: "/core/search/cache.rs".to_owned(),
+                        status: work_trace::StepStatus::WaitingApproval,
+                        duration: Some("pending".to_owned()),
+                        detail: Some("- const TTL_SECS = 15;\n+ const TTL_SECS = 30;".to_owned()),
+                    },
+                ],
+                answer: String::new(),
+                bubble: message_bubble::State::new(),
+                trace: work_trace::State::expanded(),
+                reply: assistant_reply::State::new(),
+            },
+        ];
+
+        let mut pg = Self {
+            machine: ThreadMachine::new(),
+            turns,
+            viewport: sticky_viewport::State::new(),
+            queued_banner: status_banner::State::new(),
+            approval_deck: approval_deck::State::new(),
+            minimap: turn_minimap::State::new(),
+            action_btns: [button::State::new(); 10],
+            cmd_chips: [chip::State::new(); 13],
+            next_turn_num: 4,
+            next_approval_num: 2,
+            think_cycle: 1,
+            tool_cycle: 0,
+            last_event: "Live ThreadMachine: toggle folds, scroll up, click commands or action strip".to_owned(),
+        };
+
+        let summaries = pg.turn_summaries();
+        pg.machine.apply(ThreadAction::SyncTurns(summaries));
+        pg.machine.apply(ThreadAction::StreamThinking {
+            turn: k3,
+            text: "Verifying cache invalidation paths before applying TTL edit…".to_owned(),
+        });
+        pg.machine.apply(ThreadAction::SyncApprovals(vec![ApprovalSummary {
+            id: "apr-1".to_owned(),
+            title: "Edit note".to_owned(),
+            command_preview: Some("- const TTL_SECS = 15;\n+ const TTL_SECS = 30;".to_owned()),
+            supports_always: true,
+        }]));
+        pg.sync_trace_folds(0.0, true);
+        pg
+    }
+
+    fn turn_summaries(&self) -> Vec<TurnSummary> {
+        self.turns
+            .iter()
+            .map(|t| TurnSummary {
+                key: t.key,
+                lifecycle: t.lifecycle,
+                has_work: !t.steps.is_empty() || self.machine.active_thought(t.key).is_some(),
+                has_answer: !t.answer.is_empty(),
+                queued: t.queued,
+            })
+            .collect()
+    }
+
+    fn active_or_last_turn_key(&self) -> Option<TurnKey> {
+        self.turns
+            .iter()
+            .rev()
+            .find(|t| t.lifecycle == TurnLifecycle::Running)
+            .or_else(|| self.turns.iter().rev().find(|t| !t.queued))
+            .or_else(|| self.turns.last())
+            .map(|t| t.key)
+    }
+
+    fn first_queued_turn(&self) -> Option<&PlaygroundTurn> {
+        self.turns.iter().find(|t| t.queued)
+    }
+
+    fn sync_trace_folds(&mut self, now: f64, instant: bool) {
+        for turn in &mut self.turns {
+            let want_open = self.machine.is_trace_open(turn.key);
+            if turn.trace.open != want_open {
+                turn.trace.open = want_open;
+                if instant {
+                    turn.trace.body_opacity.snap(if want_open { 1.0 } else { 0.0 });
+                } else if want_open {
+                    turn.trace.body_opacity.snap(0.0);
+                    turn.trace.body_opacity.set_target(1.0, now, MotionToken::Smooth);
+                } else {
+                    turn.trace.body_opacity.snap(0.0);
+                }
+            }
+        }
+    }
+
+    fn sync_scroll_from_machine(&mut self) {
+        if self.machine.is_pinned() && !self.viewport.following {
+            self.viewport.follow_bottom();
+        }
+    }
+
+    fn handle_effects(&mut self, effects: &[ThreadEffect], turn_tops: &[(TurnKey, f32)], now: f64) {
+        for eff in effects {
+            match eff {
+                ThreadEffect::RequestRepaint => {}
+                ThreadEffect::ScrollToBottom => {
+                    self.viewport.follow_bottom();
+                }
+                ThreadEffect::ScrollToOffset(y) => {
+                    self.viewport.reveal_y(*y);
+                }
+                ThreadEffect::ScrollToTurn(key) => {
+                    if let Some(&(_, y)) = turn_tops.iter().find(|&&(k, _)| k == *key) {
+                        self.viewport.reveal_y(y);
+                    }
+                }
+                ThreadEffect::StopActiveRun => {
+                    if let Some(t) = self.turns.iter_mut().find(|t| t.lifecycle == TurnLifecycle::Running) {
+                        let key = t.key;
+                        let has_answer = !t.answer.is_empty();
+                        t.lifecycle = TurnLifecycle::Ended(TurnOutcome::Stopped);
+                        for s in &mut t.steps {
+                            if matches!(
+                                s.status,
+                                work_trace::StepStatus::Running | work_trace::StepStatus::WaitingApproval
+                            ) {
+                                s.status = work_trace::StepStatus::Failed;
+                                s.duration = Some("stopped".to_owned());
+                            }
+                        }
+                        self.machine.apply(ThreadAction::TurnEnded {
+                            turn: key,
+                            outcome: TurnOutcome::Stopped,
+                            has_answer,
+                        });
+                        self.last_event = format!("Cancelled Turn #{} (trace isolated)", t.num);
+                    }
+                }
+                ThreadEffect::SendQueuedNow(until) => {
+                    self.promote_queued_turns(*until);
+                }
+                ThreadEffect::UnsendTurn(key) => {
+                    self.turns.retain(|t| t.key != *key);
+                    let summaries = self.turn_summaries();
+                    self.machine.apply(ThreadAction::SyncTurns(summaries));
+                    self.last_event = "Removed queued turn".to_owned();
+                }
+                ThreadEffect::CopyLastReply(key) => {
+                    if let Some(t) = self.turns.iter().find(|t| t.key == *key) {
+                        self.last_event = format!("Copied Turn #{} reply", t.num);
+                    }
+                }
+                ThreadEffect::ResolveApproval { id, decision } => {
+                    if let Some(t) = self
+                        .turns
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.lifecycle == TurnLifecycle::Running)
+                    {
+                        if let Some(step) = t
+                            .steps
+                            .iter_mut()
+                            .find(|s| s.status == work_trace::StepStatus::WaitingApproval)
+                        {
+                            step.status = match decision {
+                                ApprovalDecision::Allow | ApprovalDecision::AllowAlways => {
+                                    work_trace::StepStatus::Done
+                                }
+                                ApprovalDecision::Deny => work_trace::StepStatus::Failed,
+                            };
+                            step.duration = Some(match decision {
+                                ApprovalDecision::Allow => "allowed".to_owned(),
+                                ApprovalDecision::AllowAlways => "always".to_owned(),
+                                ApprovalDecision::Deny => "denied".to_owned(),
+                            });
+                        }
+                    }
+                    self.last_event = format!("Approval {id} -> {decision:?}");
+                }
+                ThreadEffect::OpenSessions => {
+                    self.last_event = "Command -> OpenSessions".to_owned();
+                }
+                ThreadEffect::ImportLocalArtifacts => {
+                    self.last_event = "Command -> ImportLocalArtifacts".to_owned();
+                }
+                ThreadEffect::PersistAutoAttachEmbeds(v) => {
+                    self.last_event = format!("Auto-attach embeds -> {v}");
+                }
+            }
+        }
+        self.sync_trace_folds(now, false);
+        self.sync_scroll_from_machine();
+    }
+
+    fn promote_queued_turns(&mut self, until: Option<TurnKey>) {
+        // Settle any currently running turn as Steered before promoting the queued turn(s).
+        if let Some(running) = self
+            .turns
+            .iter_mut()
+            .find(|t| t.lifecycle == TurnLifecycle::Running)
+        {
+            let rk = running.key;
+            let has_ans = !running.answer.is_empty();
+            running.lifecycle = TurnLifecycle::Ended(TurnOutcome::Steered);
+            self.machine.apply(ThreadAction::TurnEnded {
+                turn: rk,
+                outcome: TurnOutcome::Steered,
+                has_answer: has_ans,
+            });
+        }
+
+        let mut promoted = 0usize;
+        for t in &mut self.turns {
+            if t.queued {
+                t.queued = false;
+                t.lifecycle = TurnLifecycle::Running;
+                promoted += 1;
+                if until == Some(t.key) {
+                    break;
+                }
+            }
+        }
+        if promoted > 0 {
+            let summaries = self.turn_summaries();
+            self.machine.apply(ThreadAction::SyncTurns(summaries));
+            self.last_event = format!("Promoted {promoted} queued turn(s) to Running");
+        }
+    }
+
+    fn run_action_button(&mut self, idx: usize, turn_tops: &[(TurnKey, f32)], now: f64) {
+        match idx {
+            0 => {
+                // Send: settle any running turn, append a fresh Running turn, and fire UserSend.
+                if let Some(running) = self
+                    .turns
+                    .iter_mut()
+                    .find(|t| t.lifecycle == TurnLifecycle::Running)
+                {
+                    let rk = running.key;
+                    if running.answer.is_empty() {
+                        running.answer = "Settled before follow-up turn.".to_owned();
+                    }
+                    running.lifecycle = TurnLifecycle::Ended(TurnOutcome::Done);
+                    for s in &mut running.steps {
+                        if matches!(
+                            s.status,
+                            work_trace::StepStatus::Running | work_trace::StepStatus::WaitingApproval
+                        ) {
+                            s.status = work_trace::StepStatus::Done;
+                        }
+                    }
+                    self.machine.apply(ThreadAction::TurnEnded {
+                        turn: rk,
+                        outcome: TurnOutcome::Done,
+                        has_answer: true,
+                    });
+                }
+                let num = self.next_turn_num;
+                self.next_turn_num += 1;
+                let key = playground_turn_key(num);
+                self.turns.push(PlaygroundTurn {
+                    key,
+                    num,
+                    prompt: format!("Follow-up #{num}: verify fold isolation and scroll pinning."),
+                    timestamp: format!("9:{:02} AM", (14 + num) % 60),
+                    lifecycle: TurnLifecycle::Running,
+                    queued: false,
+                    steps: vec![PlaygroundStep {
+                        kind: work_trace::StepKind::ToolCall,
+                        icon: Some(phosphor::SEARCH),
+                        name: "Searched".to_owned(),
+                        summary: "ThreadMachine invariants".to_owned(),
+                        status: work_trace::StepStatus::Running,
+                        duration: Some("live".to_owned()),
+                        detail: Some("scanning fold & scroll transitions".to_owned()),
+                    }],
+                    answer: String::new(),
+                    bubble: message_bubble::State::new(),
+                    trace: work_trace::State::expanded(),
+                    reply: assistant_reply::State::new(),
+                });
+                let summaries = self.turn_summaries();
+                self.machine.apply(ThreadAction::SyncTurns(summaries));
+                let fx = self.machine.apply(ThreadAction::UserSend);
+                self.handle_effects(&fx, turn_tops, now);
+                self.last_event = format!("Sent Turn #{num} -> ScrollMode::Pinned");
+            }
+            1 => {
+                // Think
+                if let Some(key) = self.active_or_last_turn_key() {
+                    let thoughts = [
+                        "Checking per-turn fold isolation before editing cache TTL…",
+                        "Comparing pinned vs free scroll transitions across sync reloads…",
+                        "Inspecting approval queue bounds and command derivation…",
+                    ];
+                    let text = thoughts[self.think_cycle % thoughts.len()].to_owned();
+                    self.think_cycle += 1;
+                    let fx = self.machine.apply(ThreadAction::StreamThinking { turn: key, text });
+                    self.handle_effects(&fx, turn_tops, now);
+                    self.last_event = "StreamThinking -> StreamPhase::Thinking".to_owned();
+                }
+            }
+            2 => {
+                // Answer
+                if let Some(key) = self.active_or_last_turn_key() {
+                    let text = "Updated `TTL_SECS` to 30s and verified zero cold-index stalls across all 24 sync tests.".to_owned();
+                    let fx = self.machine.apply(ThreadAction::StreamAnswer { turn: key, text });
+                    self.handle_effects(&fx, turn_tops, now);
+                    self.last_event = "StreamAnswer -> StreamPhase::Answering".to_owned();
+                }
+            }
+            3 => {
+                // Add Tool
+                if let Some(key) = self.active_or_last_turn_key() {
+                    let templates: [(&str, &str, &str, &str, &str); 3] = [
+                        ("Read", "/core/sync/tests.rs", "14 ms", "read 88 lines", phosphor::FILE_TEXT),
+                        ("Searched", "scroll_mode Pinned", "19 ms", "4 matches in machine.rs", phosphor::SEARCH),
+                        ("Run", "cargo test -p lb-ui", "1.1 s", "all 2000 seeds passed", phosphor::CODE),
+                    ];
+                    let (name, summary, dur, det, icon) =
+                        templates[self.tool_cycle % templates.len()];
+                    self.tool_cycle += 1;
+                    if let Some(t) = self.turns.iter_mut().find(|t| t.key == key) {
+                        for s in &mut t.steps {
+                            if s.status == work_trace::StepStatus::Running {
+                                s.status = work_trace::StepStatus::Done;
+                                s.duration = Some("22 ms".to_owned());
+                            }
+                        }
+                        t.steps.push(PlaygroundStep {
+                            kind: work_trace::StepKind::ToolCall,
+                            icon: Some(icon),
+                            name: name.to_owned(),
+                            summary: summary.to_owned(),
+                            status: if t.lifecycle.is_active() {
+                                work_trace::StepStatus::Running
+                            } else {
+                                work_trace::StepStatus::Done
+                            },
+                            duration: Some(dur.to_owned()),
+                            detail: Some(det.to_owned()),
+                        });
+                    }
+                    let summaries = self.turn_summaries();
+                    let fx = self.machine.apply(ThreadAction::SyncTurns(summaries));
+                    self.handle_effects(&fx, turn_tops, now);
+                    self.last_event = format!("Added {name} tool step ({summary})");
+                }
+            }
+            4 => {
+                // Queue
+                let num = self.next_turn_num;
+                self.next_turn_num += 1;
+                let key = playground_turn_key(num);
+                self.turns.push(PlaygroundTurn {
+                    key,
+                    num,
+                    prompt: format!("Queued #{num}: also verify High Contrast borders."),
+                    timestamp: "Queued".to_owned(),
+                    lifecycle: TurnLifecycle::Sent,
+                    queued: true,
+                    steps: Vec::new(),
+                    answer: String::new(),
+                    bubble: message_bubble::State::new(),
+                    trace: work_trace::State::collapsed(),
+                    reply: assistant_reply::State::new(),
+                });
+                let summaries = self.turn_summaries();
+                let fx = self.machine.apply(ThreadAction::SyncTurns(summaries));
+                self.handle_effects(&fx, turn_tops, now);
+                self.last_event = format!("Queued Turn #{num} -> StatusBanner visible");
+            }
+            5 => {
+                // Approval
+                let id_num = self.next_approval_num;
+                self.next_approval_num += 1;
+                let mut apps = self.machine.approvals().to_vec();
+                let samples = [
+                    ("Run cargo test", Some("cargo test -p lb-ui machine::tests")),
+                    ("Share folder", Some("/engineering/rfcs -> @sam (Read)")),
+                    ("Edit note", Some("- TTL_SECS = 15;\n+ TTL_SECS = 30;")),
+                ];
+                let (title, preview) = samples[id_num % samples.len()];
+                apps.push(ApprovalSummary {
+                    id: format!("apr-{id_num}"),
+                    title: title.to_owned(),
+                    command_preview: preview.map(str::to_owned),
+                    supports_always: true,
+                });
+                let count = apps.len();
+                let fx = self.machine.apply(ThreadAction::SyncApprovals(apps));
+                self.handle_effects(&fx, turn_tops, now);
+                self.last_event = format!("Enqueued approval #{id_num} ({count} pending)");
+            }
+            6 => {
+                // Cancel
+                let fx = self.machine.apply(ThreadAction::CancelRun);
+                self.handle_effects(&fx, turn_tops, now);
+            }
+            7 => {
+                // Finish
+                if let Some(t_idx) = self
+                    .turns
+                    .iter()
+                    .position(|t| t.lifecycle == TurnLifecycle::Running)
+                {
+                    let key = self.turns[t_idx].key;
+                    let num = self.turns[t_idx].num;
+                    let streamed = self
+                        .machine
+                        .active_answer_stream(key)
+                        .map(str::to_owned);
+                    let turn = &mut self.turns[t_idx];
+                    for s in &mut turn.steps {
+                        if matches!(
+                            s.status,
+                            work_trace::StepStatus::Running | work_trace::StepStatus::WaitingApproval
+                        ) {
+                            s.status = work_trace::StepStatus::Done;
+                            s.duration = Some("19 ms".to_owned());
+                        }
+                    }
+                    if let Some(txt) = streamed {
+                        turn.answer = txt;
+                    } else if turn.answer.is_empty() {
+                        turn.answer = "Cache TTL updated to 30s and all 24 sync tests pass.".to_owned();
+                    }
+                    turn.lifecycle = TurnLifecycle::Ended(TurnOutcome::Done);
+                    let fx = self.machine.apply(ThreadAction::TurnEnded {
+                        turn: key,
+                        outcome: TurnOutcome::Done,
+                        has_answer: true,
+                    });
+                    self.handle_effects(&fx, turn_tops, now);
+
+                    // Promote next queued turn if one is waiting.
+                    if let Some(q) = self.turns.iter_mut().find(|t| t.queued) {
+                        q.queued = false;
+                        q.lifecycle = TurnLifecycle::Running;
+                        let summaries = self.turn_summaries();
+                        let fx2 = self.machine.apply(ThreadAction::SyncTurns(summaries));
+                        self.handle_effects(&fx2, turn_tops, now);
+                    }
+                    self.last_event = format!("Finished Turn #{num} -> Auto folds closed; User folds kept");
+                }
+            }
+            8 => {
+                // Sync Reload
+                let summaries = self.turn_summaries();
+                let fx = self.machine.apply(ThreadAction::SyncTurns(summaries));
+                self.handle_effects(&fx, turn_tops, now);
+                self.last_event = "Sync Reload -> Free scroll & User folds preserved".to_owned();
+            }
+            _ => {
+                // Reset
+                *self = Self::seeded();
+            }
+        }
+    }
+}
+
 pub struct OverlayDemoState {
     pub pop_trigger: button::State,
     pub pop: popover::State,
@@ -887,6 +1633,7 @@ pub struct State {
     pub turn_minimap_demo: TurnMinimapDemoState,
     pub approval_deck_demo: ApprovalDeckDemoState,
     pub status_banner_demo: StatusBannerDemoState,
+    pub threads_demo: ThreadPlaygroundState,
 
     pub event_log: VecDeque<String>,
 }
@@ -960,6 +1707,7 @@ impl Default for State {
             turn_minimap_demo: TurnMinimapDemoState::default(),
             approval_deck_demo: ApprovalDeckDemoState::default(),
             status_banner_demo: StatusBannerDemoState::default(),
+            threads_demo: ThreadPlaygroundState::default(),
             event_log,
         }
     }
@@ -1222,6 +1970,44 @@ pub struct StatusBannerSpecimenLayout {
     pub status_line: (ShapedText, Pos2),
 }
 
+pub struct ThreadTurnLayout {
+    pub key: TurnKey,
+    pub top_y: f32,
+    pub bubble: message_bubble::Layout,
+    pub trace: Option<work_trace::Layout>,
+    pub reply: Option<assistant_reply::Layout>,
+}
+
+pub struct ThreadInspectorTurnRow {
+    pub left: (ShapedText, Pos2),
+    pub right: (ShapedText, Pos2),
+    pub is_user_origin: bool,
+}
+
+pub struct ThreadsSpecimenLayout {
+    pub action_kicker: (ShapedText, Pos2),
+    pub action_btns: Vec<(button::Props<'static>, button::Layout)>,
+    pub transcript_frame: Rect,
+    pub viewport_rect: Rect,
+    pub transcript_content_h: f32,
+    pub viewport: sticky_viewport::Layout,
+    pub turns: Vec<ThreadTurnLayout>,
+    pub minimap: turn_minimap::Layout,
+    pub queued_banner: Option<(TurnKey, status_banner::Layout)>,
+    pub approval_deck: Option<approval_deck::Layout>,
+    pub inspector_rect: Rect,
+    pub inspector_kicker: (ShapedText, Pos2),
+    pub scroll_row: (ShapedText, Pos2, ShapedText, Pos2, bool),
+    pub stream_row: (ShapedText, Pos2, ShapedText, Pos2),
+    pub turns_kicker: (ShapedText, Pos2),
+    pub inspector_turns: Vec<ThreadInspectorTurnRow>,
+    pub cmds_kicker: (ShapedText, Pos2),
+    pub inspector_cmds: Vec<(ThreadCommand, chip::Props<'static>, chip::Layout)>,
+    pub history_kicker: (ShapedText, Pos2),
+    pub inspector_history: Vec<(ShapedText, Pos2)>,
+    pub status_line: (ShapedText, Pos2),
+}
+
 pub struct OverlayPopoverDemoLayout {
     pub popover: popover::Layout,
     pub title: (ShapedText, Pos2),
@@ -1331,6 +2117,7 @@ pub enum SpecimenLayout {
     TurnMinimap(Box<TurnMinimapSpecimenLayout>),
     ApprovalDeck(Box<ApprovalDeckSpecimenLayout>),
     StatusBanner(Box<StatusBannerSpecimenLayout>),
+    Threads(Box<ThreadsSpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -2301,6 +3088,9 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
         ) || matches!(
             &lay.specimen,
             SpecimenLayout::StickyViewport(sv) if base_input.pointer.pos.is_some_and(|p| sv.frame_rect.contains(p))
+        ) || matches!(
+            &lay.specimen,
+            SpecimenLayout::Threads(th) if base_input.pointer.pos.is_some_and(|p| th.transcript_frame.contains(p))
         );
         let in_scroll = base_input.pointer.pos.is_some_and(|p| lay.scroll_viewport.contains(p));
         if in_scroll && !pointer_in_inner_scroll && base_input.pointer.wheel_delta.y.abs() > 0.01 {
@@ -3609,6 +4399,299 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                 if oa.primary_clicked {
                     d.last_event = "Auth banner -> Opening sign-in flow".to_owned();
                 }
+            }
+            SpecimenLayout::Threads(th) => {
+                let d = &mut state.threads_demo;
+                let turn_tops: Vec<(TurnKey, f32)> =
+                    th.turns.iter().map(|t| (t.key, t.top_y)).collect();
+
+                // 1. Action strip buttons -> machine.apply(...)
+                let mut clicked_action: Option<usize> = None;
+                for (i, (bp, bl)) in th.action_btns.iter().enumerate() {
+                    let r = button::handle_input(&mut d.action_btns[i], bp, Some(bl), &panel_input);
+                    out.effects.merge(r.effects);
+                    if r.clicked {
+                        clicked_action = Some(i);
+                    }
+                }
+                if let Some(idx) = clicked_action {
+                    d.run_action_button(idx, &turn_tops, input.time);
+                    out.effects.request_repaint();
+                }
+
+                // 2. Inspector available_commands() clickable chips -> machine.apply_command(cmd)
+                let mut clicked_cmd: Option<ThreadCommand> = None;
+                for (cmd, cp, cl) in &th.inspector_cmds {
+                    let ci = thread_cmd_idx(*cmd);
+                    let r = chip::handle_input(&mut d.cmd_chips[ci], cp, Some(cl), &panel_input);
+                    out.effects.merge(r.effects);
+                    if r.clicked {
+                        clicked_cmd = Some(*cmd);
+                    }
+                }
+                if let Some(cmd) = clicked_cmd {
+                    let fx = d.machine.apply_command(cmd);
+                    d.handle_effects(&fx, &turn_tops, input.time);
+                    out.effects.request_repaint();
+                }
+
+                // 3. TurnMinimap rail -> ScrollToTurn
+                let active_mm_idx = d
+                    .machine
+                    .focused_turn()
+                    .and_then(|fk| d.turns.iter().position(|t| t.key == fk))
+                    .or_else(|| d.turns.len().checked_sub(1));
+                let mm_marks: Vec<turn_minimap::TurnMark<'_>> = d
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        turn_minimap::TurnMark::new(i, &t.prompt)
+                            .meta(&t.timestamp)
+                            .running(t.lifecycle == TurnLifecycle::Running)
+                    })
+                    .collect();
+                let mm_props =
+                    turn_minimap::Props::new(th.minimap.rail_rect, th.transcript_frame, &mm_marks)
+                        .active_turn(active_mm_idx);
+                let mm_out = turn_minimap::handle_input(
+                    &mut d.minimap,
+                    &mm_props,
+                    Some(&th.minimap),
+                    &panel_input,
+                );
+                out.effects.merge(mm_out.effects);
+                if let Some(turn_idx) = mm_out.jump_to_turn {
+                    if let Some(turn) = d.turns.get(turn_idx) {
+                        let key = turn.key;
+                        let target_y = turn_tops
+                            .iter()
+                            .find(|&&(k, _)| k == key)
+                            .map_or(0.0, |&(_, y)| y);
+                        let fx = d.machine.apply(ThreadAction::ScrollToTurn {
+                            turn: key,
+                            target_offset_y: target_y,
+                        });
+                        d.handle_effects(&fx, &turn_tops, input.time);
+                        d.last_event = format!("Minimap -> Turn #{}", turn_idx + 1);
+                        out.effects.request_repaint();
+                    }
+                }
+
+                // 4. StickyViewport -> JumpToBottom / ScrollUser
+                let vp_input = if mm_out.consumed_pointer {
+                    panel_input.occlude_pointer()
+                } else {
+                    panel_input.clone()
+                };
+                let prev_scroll_y = d.viewport.scroll_y;
+                let sv_props = sticky_viewport::Props::new(th.viewport_rect, th.transcript_content_h)
+                    .bottom_pad(Space::S12.pts());
+                let sv_out = sticky_viewport::handle_input(
+                    &mut d.viewport,
+                    &sv_props,
+                    Some(&th.viewport),
+                    &vp_input,
+                );
+                out.effects.merge(sv_out.effects);
+                if sv_out.jumped_to_bottom {
+                    d.machine.apply(ThreadAction::JumpToBottom);
+                    d.last_event = "Jump pill -> ScrollMode::Pinned".to_owned();
+                    out.effects.request_repaint();
+                } else if sv_out.scrolled {
+                    let max_s = sticky_viewport::State::max_scroll(
+                        th.viewport_rect.height(),
+                        th.transcript_content_h,
+                        Space::S12.pts(),
+                    );
+                    let delta_y = if vp_input.pointer.wheel_delta.y.abs() > 1e-4 {
+                        vp_input.pointer.wheel_delta.y
+                    } else {
+                        prev_scroll_y - sv_out.effective_scroll_y
+                    };
+                    let at_bottom =
+                        sv_out.following || (max_s - sv_out.effective_scroll_y) <= d.viewport.detent_px;
+                    d.machine.apply(ThreadAction::ScrollUser {
+                        delta_y,
+                        new_offset_y: sv_out.effective_scroll_y,
+                        at_bottom,
+                    });
+                    d.last_event = if d.machine.is_pinned() {
+                        "Scrolled to bottom -> ScrollMode::Pinned".to_owned()
+                    } else {
+                        format!("Scrolled up -> ScrollMode::Free(y={:.0})", sv_out.effective_scroll_y)
+                    };
+                    out.effects.request_repaint();
+                }
+
+                // 5. Per-turn MessageBubble, WorkTrace (ToggleFold!), AssistantReply
+                let mut content_input = th.viewport.child_input(&vp_input);
+                if sv_out.consumed_pointer {
+                    content_input = content_input.occlude_pointer();
+                } else if let Some(p) = content_input.pointer.pos {
+                    content_input.pointer.pos = Some(th.viewport.to_content_pos(p));
+                }
+
+                let mut toggled_fold_key: Option<(TurnKey, usize)> = None;
+                for t_lay in &th.turns {
+                    let Some(t_idx) = d.turns.iter().position(|t| t.key == t_lay.key) else {
+                        continue;
+                    };
+                    let key = d.turns[t_idx].key;
+                    let turn_num = d.turns[t_idx].num;
+                    let thought_owned = d.machine.active_thought(key).map(str::to_owned);
+                    let stream_ans_owned = d.machine.active_answer_stream(key).map(str::to_owned);
+                    let machine_open = d.machine.is_trace_open(key);
+
+                    let turn = &mut d.turns[t_idx];
+                    let mb_props = message_bubble::Props::new(vec2(0.0, 0.0))
+                        .timestamp(&turn.timestamp)
+                        .preview_text(&turn.prompt)
+                        .actions(true, false, false);
+                    let mb_out = message_bubble::handle_input(
+                        &mut turn.bubble,
+                        &mb_props,
+                        Some(&t_lay.bubble),
+                        &content_input,
+                    );
+                    out.effects.merge(mb_out.effects);
+                    if mb_out.copy_clicked {
+                        d.last_event = format!("Copied Turn #{turn_num} prompt");
+                    }
+
+                    if let Some(wt_lay) = &t_lay.trace {
+                        let turn = &mut d.turns[t_idx];
+                        turn.trace.open = machine_open;
+                        let header = turn.work_header();
+                        let running = turn.lifecycle.is_active();
+                        let steps = playground_work_steps(&turn.steps, thought_owned.as_deref());
+                        let meta_str = format!("{} steps", steps.len());
+                        let wt_props = if running {
+                            work_trace::Props::new(header, &steps)
+                                .running(true)
+                                .meta_badge(&meta_str)
+                        } else {
+                            work_trace::Props::new(header, &steps).meta(&meta_str)
+                        };
+                        let wt_out = work_trace::handle_input(
+                            &mut turn.trace,
+                            &wt_props,
+                            Some(wt_lay),
+                            &content_input,
+                        );
+                        out.effects.merge(wt_out.effects);
+                        if wt_out.toggled_open {
+                            toggled_fold_key = Some((key, turn_num));
+                        } else if let Some(step_i) = wt_out.toggled_step {
+                            d.last_event = format!("Turn #{turn_num} step #{step_i} toggled");
+                        }
+                    }
+
+                    if let Some(ar_lay) = &t_lay.reply {
+                        let turn = &mut d.turns[t_idx];
+                        let (txt, streaming) = if let Some(s) = stream_ans_owned.as_deref() {
+                            (s, true)
+                        } else {
+                            (turn.answer.as_str(), false)
+                        };
+                        let mut ar_props = assistant_reply::Props::new(0.0)
+                            .preview_text(txt)
+                            .streaming(streaming)
+                            .actions(true, false);
+                        if !streaming {
+                            ar_props = ar_props.timestamp(&turn.timestamp);
+                        }
+                        let ar_out = assistant_reply::handle_input(
+                            &mut turn.reply,
+                            &ar_props,
+                            Some(ar_lay),
+                            &content_input,
+                        );
+                        out.effects.merge(ar_out.effects);
+                        if ar_out.copy_clicked {
+                            d.last_event = format!("Copied Turn #{turn_num} answer");
+                        }
+                    }
+                }
+                if let Some((key, num)) = toggled_fold_key {
+                    let fx = d.machine.apply(ThreadAction::ToggleFold(key));
+                    d.handle_effects(&fx, &turn_tops, input.time);
+                    let entry = d.machine.fold_entry(key);
+                    d.last_event = format!(
+                        "ToggleFold(Turn #{num}) -> {}",
+                        entry.map_or("User", |e| thread_fold_label(e.state, e.origin))
+                    );
+                    out.effects.request_repaint();
+                }
+
+                // 6. Queued StatusBanner -> Action::SendQueuedNow(Some(turn_key)) / UnsendTurn
+                if let Some((q_key, q_lay)) = &th.queued_banner {
+                    let prompt_owned = d
+                        .turns
+                        .iter()
+                        .find(|t| t.key == *q_key)
+                        .map(|t| t.prompt.clone());
+                    if let Some(prompt) = prompt_owned {
+                        let qp = status_banner::Props::queued(&prompt);
+                        let o = status_banner::handle_input(
+                            &mut d.queued_banner,
+                            &qp,
+                            Some(q_lay),
+                            &panel_input,
+                        );
+                        out.effects.merge(o.effects);
+                        if o.primary_clicked {
+                            let fx = d.machine.apply(ThreadAction::SendQueuedNow(Some(*q_key)));
+                            d.handle_effects(&fx, &turn_tops, input.time);
+                            out.effects.request_repaint();
+                        } else if o.secondary_clicked {
+                            let fx = d.machine.apply(ThreadAction::UnsendTurn(*q_key));
+                            d.handle_effects(&fx, &turn_tops, input.time);
+                            out.effects.request_repaint();
+                        }
+                    }
+                }
+
+                // 7. ApprovalDeck -> Action::ResolveApproval
+                if let Some(ad_lay) = &th.approval_deck {
+                    let sel_idx = d.machine.selected_approval();
+                    let total = d.machine.approvals().len();
+                    if let Some(app) = d.machine.approvals().get(sel_idx).cloned() {
+                        let mut ap = approval_deck::Props::new(&app.title)
+                            .icon(phosphor::LOCK_SIMPLE)
+                            .queue(sel_idx, total)
+                            .shortcuts(None, None, None);
+                        if let Some(prev) = app.command_preview.as_deref() {
+                            ap = ap.code_preview_text(prev);
+                        }
+                        if app.supports_always {
+                            ap = ap.allow_always_label("Allow always");
+                        }
+                        let o = approval_deck::handle_input(
+                            &mut d.approval_deck,
+                            &ap,
+                            Some(ad_lay),
+                            &panel_input,
+                        );
+                        out.effects.merge(o.effects);
+                        if let Some(dec) = o.decision {
+                            let decision = match dec {
+                                approval_deck::Decision::Allow => ApprovalDecision::Allow,
+                                approval_deck::Decision::AllowAlways => ApprovalDecision::AllowAlways,
+                                approval_deck::Decision::Deny => ApprovalDecision::Deny,
+                            };
+                            let fx = d.machine.apply(ThreadAction::ResolveApproval {
+                                id: app.id,
+                                decision,
+                            });
+                            d.handle_effects(&fx, &turn_tops, input.time);
+                            out.effects.request_repaint();
+                        }
+                    }
+                }
+
+                d.sync_trace_folds(input.time, false);
+                d.sync_scroll_from_machine();
             }
             _ => {}
         }
@@ -6185,6 +7268,364 @@ fn layout_specimen(
                 y - origin.y,
             )
         }
+        ComponentId::Threads => {
+            let d = &state.threads_demo;
+            let mut y = origin.y;
+
+            // 1. Action strip (real compact lb-ui buttons, wrapped cleanly)
+            let action_kicker = (
+                shape_role(
+                    m,
+                    TextRole::Caption,
+                    Some(Weight::Strong),
+                    "THREADMACHINE PLAYGROUND · ACTIONS",
+                    width,
+                    1,
+                ),
+                pos2(origin.x, y),
+            );
+            y += action_kicker.0.height() + Space::S8.pts();
+
+            let is_busy = d.machine.is_busy();
+            let mut action_btns = Vec::with_capacity(THREAD_ACTION_LABELS.len());
+            let mut bx = origin.x;
+            let mut by = y;
+            let gap = Space::S4.pts();
+            let btn_h = button::Size::Compact.height();
+            for (i, &label) in THREAD_ACTION_LABELS.iter().enumerate() {
+                let bp = match i {
+                    0 => button::Props::primary(label).compact(),
+                    6 | 7 => button::Props::secondary(label).compact().disabled(!is_busy),
+                    8 | 9 => button::Props::ghost(label).compact(),
+                    _ => button::Props::secondary(label).compact(),
+                };
+                let bm = button::measure(&bp, m);
+                if bx > origin.x && bx + bm.rect.width() > origin.x + width {
+                    bx = origin.x;
+                    by += btn_h + gap;
+                }
+                let bl = bm.at(pos2(bx, by));
+                bx += bl.rect.width() + gap;
+                action_btns.push((bp, bl));
+            }
+            y = by + btn_h + Space::S12.pts();
+
+            // 2. Two-column split: Left = Live Transcript (~62%), Right = Live State Inspector (~38%)
+            let col_gap = Space::S8.pts();
+            let (left_w, right_w, side_by_side) = if width >= 360.0 {
+                let lw = ((width - col_gap) * 0.62)
+                    .clamp(240.0, (width - col_gap - 128.0).max(240.0));
+                let rw = (width - col_gap - lw).max(120.0);
+                (lw, rw, true)
+            } else {
+                (width, width, false)
+            };
+
+            let cols_top = y;
+            let left_x = origin.x;
+
+            // Left column: Transcript frame (StickyViewport + TurnMinimap) + Queued StatusBanner + ApprovalDeck
+            let transcript_frame =
+                Rect::from_min_size(pos2(left_x, cols_top), vec2(left_w, THREAD_TRANSCRIPT_H));
+            let rail_rect = Rect::from_min_size(
+                pos2(
+                    transcript_frame.right() - turn_minimap::RAIL_WIDTH,
+                    transcript_frame.top(),
+                ),
+                vec2(turn_minimap::RAIL_WIDTH, transcript_frame.height()),
+            );
+            let viewport_rect = Rect::from_min_max(
+                transcript_frame.min,
+                pos2(rail_rect.left(), transcript_frame.bottom()),
+            );
+
+            // Layout turns in content-local coords inside viewport_rect
+            let inner_pad = Space::S8.pts();
+            let col_x = viewport_rect.left() + inner_pad;
+            let col_w = (viewport_rect.width() - inner_pad * 2.0).max(120.0);
+            let mut cy = viewport_rect.top() + inner_pad;
+            let mut turns = Vec::with_capacity(d.turns.len());
+
+            for turn in &d.turns {
+                let top_y = (cy - viewport_rect.top()).max(0.0);
+
+                let mb_props = message_bubble::Props::new(vec2(0.0, 0.0))
+                    .timestamp(&turn.timestamp)
+                    .preview_text(&turn.prompt)
+                    .actions(true, false, false)
+                    .max_bubble_width((col_w * 0.92).max(96.0));
+                let bubble = message_bubble::layout(&mb_props, pos2(col_x, cy), col_w, m);
+                cy = bubble.rect.bottom() + Space::S8.pts();
+
+                let active_thought = d.machine.active_thought(turn.key);
+                let steps = turn.work_steps(active_thought);
+                let trace = if !steps.is_empty() || turn.lifecycle.is_active() {
+                    let meta_str = format!("{} steps", steps.len());
+                    let running = turn.lifecycle.is_active();
+                    let wt_props = if running {
+                        work_trace::Props::new(turn.work_header(), &steps)
+                            .running(true)
+                            .meta_badge(&meta_str)
+                    } else {
+                        work_trace::Props::new(turn.work_header(), &steps).meta(&meta_str)
+                    };
+                    let wt_lay = work_trace::layout(&turn.trace, &wt_props, pos2(col_x, cy), col_w, m);
+                    cy = wt_lay.rect.bottom() + Space::S8.pts();
+                    Some(wt_lay)
+                } else {
+                    None
+                };
+
+                let stream_ans = d.machine.active_answer_stream(turn.key);
+                let reply = if let Some(s) = stream_ans {
+                    let ar_props = assistant_reply::Props::new(0.0)
+                        .preview_text(s)
+                        .streaming(true)
+                        .actions(true, false);
+                    let ar_lay = assistant_reply::layout(&ar_props, pos2(col_x, cy), col_w, m);
+                    cy = ar_lay.rect.bottom() + Space::S8.pts();
+                    Some(ar_lay)
+                } else if !turn.answer.is_empty() {
+                    let ar_props = assistant_reply::Props::new(0.0)
+                        .preview_text(&turn.answer)
+                        .timestamp(&turn.timestamp)
+                        .actions(true, false);
+                    let ar_lay = assistant_reply::layout(&ar_props, pos2(col_x, cy), col_w, m);
+                    cy = ar_lay.rect.bottom() + Space::S8.pts();
+                    Some(ar_lay)
+                } else {
+                    None
+                };
+
+                turns.push(ThreadTurnLayout { key: turn.key, top_y, bubble, trace, reply });
+                cy += Space::S4.pts();
+            }
+
+            let transcript_content_h = (cy - viewport_rect.top()).max(viewport_rect.height());
+            let sv_props = sticky_viewport::Props::new(viewport_rect, transcript_content_h)
+                .bottom_pad(Space::S12.pts());
+            let viewport = sticky_viewport::layout(&d.viewport, &sv_props);
+
+            let active_mm_idx = d
+                .machine
+                .focused_turn()
+                .and_then(|fk| d.turns.iter().position(|t| t.key == fk))
+                .or_else(|| d.turns.len().checked_sub(1));
+            let mm_marks: Vec<turn_minimap::TurnMark<'_>> = d
+                .turns
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    turn_minimap::TurnMark::new(i, &t.prompt)
+                        .meta(&t.timestamp)
+                        .running(t.lifecycle == TurnLifecycle::Running)
+                })
+                .collect();
+            let mm_props = turn_minimap::Props::new(rail_rect, transcript_frame, &mm_marks)
+                .active_turn(active_mm_idx);
+            let minimap = turn_minimap::layout(&d.minimap, &mm_props, m);
+
+            let mut left_y = transcript_frame.bottom() + Space::S8.pts();
+            let queued_banner = d.first_queued_turn().map(|qt| {
+                let qp = status_banner::Props::queued(&qt.prompt);
+                let lay = status_banner::layout(&qp, pos2(left_x, left_y), left_w, m);
+                left_y = lay.rect.bottom() + Space::S8.pts();
+                (qt.key, lay)
+            });
+
+            let approval_deck = {
+                let sel_idx = d.machine.selected_approval();
+                let total = d.machine.approvals().len();
+                d.machine.approvals().get(sel_idx).map(|app| {
+                    let mut ap = approval_deck::Props::new(&app.title)
+                        .icon(phosphor::LOCK_SIMPLE)
+                        .queue(sel_idx, total)
+                        .shortcuts(None, None, None);
+                    if let Some(prev) = app.command_preview.as_deref() {
+                        ap = ap.code_preview_text(prev);
+                    }
+                    if app.supports_always {
+                        ap = ap.allow_always_label("Allow always");
+                    }
+                    let lay = approval_deck::layout(&ap, pos2(left_x, left_y), left_w, m);
+                    left_y = lay.rect.bottom() + Space::S8.pts();
+                    lay
+                })
+            };
+
+            // Right column: Live State Inspector (borderless SurfaceGround::Chrome)
+            let insp_x = if side_by_side { left_x + left_w + col_gap } else { origin.x };
+            let insp_top = if side_by_side { cols_top } else { left_y };
+            let insp_pad = Space::S8.pts();
+            let insp_inner_x = insp_x + insp_pad;
+            let insp_inner_w = (right_w - insp_pad * 2.0).max(96.0);
+            let mut iy = insp_top + insp_pad;
+
+            let inspector_kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "STATE INSPECTOR", insp_inner_w, 1),
+                pos2(insp_inner_x, iy),
+            );
+            iy += inspector_kicker.0.height() + Space::S8.pts();
+
+            let (scroll_val_str, scroll_pinned) = match d.machine.scroll_mode() {
+                ScrollMode::Pinned => ("Pinned".to_owned(), true),
+                ScrollMode::Free { offset_y } => (format!("Free({offset_y:.0})"), false),
+            };
+            let s_lbl = shape_role(m, TextRole::Caption, Some(Weight::Regular), "Scroll", 48.0, 1);
+            let s_val = shape_role(
+                m,
+                TextRole::Mono,
+                Some(Weight::Strong),
+                &scroll_val_str,
+                (insp_inner_w - 46.0).max(48.0),
+                1,
+            );
+            let s_val_pos = pos2(
+                (insp_inner_x + insp_inner_w - s_val.width()).max(insp_inner_x + 42.0),
+                s_val.metrics.box_top_for_optical_center(iy + s_lbl.height() * 0.5),
+            );
+            let scroll_row = (s_lbl, pos2(insp_inner_x, iy), s_val, s_val_pos, scroll_pinned);
+            iy += scroll_row.0.height() + Space::S4.pts();
+
+            let st_lbl = shape_role(m, TextRole::Caption, Some(Weight::Regular), "Stream", 48.0, 1);
+            let st_val = shape_role(
+                m,
+                TextRole::Mono,
+                Some(Weight::Strong),
+                d.machine.stream_phase().label(),
+                (insp_inner_w - 46.0).max(48.0),
+                1,
+            );
+            let st_val_pos = pos2(
+                (insp_inner_x + insp_inner_w - st_val.width()).max(insp_inner_x + 42.0),
+                st_val.metrics.box_top_for_optical_center(iy + st_lbl.height() * 0.5),
+            );
+            let stream_row = (st_lbl, pos2(insp_inner_x, iy), st_val, st_val_pos);
+            iy += stream_row.0.height() + Space::S12.pts();
+
+            // Per-turn lifecycle & fold table
+            let turns_kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "TURNS · FOLD", insp_inner_w, 1),
+                pos2(insp_inner_x, iy),
+            );
+            iy += turns_kicker.0.height() + Space::S4.pts();
+
+            let mut inspector_turns = Vec::with_capacity(d.turns.len());
+            for turn in &d.turns {
+                let entry = d.machine.fold_entry(turn.key);
+                let (fs, fo) = entry.map_or((FoldState::Closed, FoldOrigin::Auto), |e| (e.state, e.origin));
+                let left_txt = format!("#{} {}", turn.num, thread_lifecycle_short(turn.lifecycle, turn.queued));
+                let right_txt = thread_fold_label(fs, fo);
+                let l_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &left_txt, insp_inner_w * 0.52, 1);
+                let r_sh = shape_role(m, TextRole::Mono, Some(Weight::Strong), right_txt, insp_inner_w * 0.58, 1);
+                let r_pos = pos2(
+                    (insp_inner_x + insp_inner_w - r_sh.width()).max(insp_inner_x + l_sh.width() + Space::S4.pts()),
+                    iy,
+                );
+                let row_h = l_sh.height().max(r_sh.height());
+                inspector_turns.push(ThreadInspectorTurnRow {
+                    left: (l_sh, pos2(insp_inner_x, iy)),
+                    right: (r_sh, r_pos),
+                    is_user_origin: fo == FoldOrigin::User,
+                });
+                iy += row_h + Space::Micro.pts();
+            }
+            iy += Space::S8.pts();
+
+            // Live available_commands() clickable chips
+            let cmds_kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "COMMANDS", insp_inner_w, 1),
+                pos2(insp_inner_x, iy),
+            );
+            iy += cmds_kicker.0.height() + Space::S4.pts();
+
+            let cmds = d.machine.available_commands();
+            let mut inspector_cmds = Vec::with_capacity(cmds.len());
+            let mut cx = insp_inner_x;
+            let mut cy_cmd = iy;
+            let chip_gap = Space::S4.pts();
+            for cmd in cmds {
+                let cp = chip::Props::new(thread_cmd_short_label(cmd))
+                    .tone(thread_cmd_tone(cmd))
+                    .clickable(true);
+                let cm = chip::measure(&cp, m);
+                if cx > insp_inner_x && cx + cm.rect.width() > insp_inner_x + insp_inner_w {
+                    cx = insp_inner_x;
+                    cy_cmd += chip::HEIGHT + chip_gap;
+                }
+                let cl = cm.at(pos2(cx, cy_cmd));
+                cx += cl.rect.width() + chip_gap;
+                inspector_cmds.push((cmd, cp, cl));
+            }
+            if !inspector_cmds.is_empty() {
+                iy = cy_cmd + chip::HEIGHT + Space::S12.pts();
+            } else {
+                iy += Space::S8.pts();
+            }
+
+            // Transition history (last 6 Action -> Effect entries)
+            let history_kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "HISTORY (LAST 6)", insp_inner_w, 1),
+                pos2(insp_inner_x, iy),
+            );
+            iy += history_kicker.0.height() + Space::S4.pts();
+
+            let mut inspector_history = Vec::new();
+            for rec in d.machine.history().iter().rev().take(6) {
+                let fx_str = if rec.effects.is_empty() {
+                    "—".to_owned()
+                } else {
+                    rec.effects
+                        .iter()
+                        .map(|e| e.split('(').next().unwrap_or(e.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let line = format!("#{} {} -> {}", rec.seq, rec.action, fx_str);
+                let sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &line, insp_inner_w, 2);
+                let h = sh.height();
+                inspector_history.push((sh, pos2(insp_inner_x, iy)));
+                iy += h + Space::Micro.pts();
+            }
+
+            let insp_bot = (iy + insp_pad).max(if side_by_side { left_y - Space::S8.pts() } else { iy + insp_pad });
+            let inspector_rect = Rect::from_min_max(
+                pos2(insp_x, insp_top),
+                pos2(insp_x + right_w, insp_bot),
+            );
+
+            let body_bot = left_y.max(inspector_rect.bottom() + Space::S8.pts());
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, body_bot));
+            let total_h = (body_bot + status_line.0.height()) - origin.y;
+
+            (
+                SpecimenLayout::Threads(Box::new(ThreadsSpecimenLayout {
+                    action_kicker,
+                    action_btns,
+                    transcript_frame,
+                    viewport_rect,
+                    transcript_content_h,
+                    viewport,
+                    turns,
+                    minimap,
+                    queued_banner,
+                    approval_deck,
+                    inspector_rect,
+                    inspector_kicker,
+                    scroll_row,
+                    stream_row,
+                    turns_kicker,
+                    inspector_turns,
+                    cmds_kicker,
+                    inspector_cmds,
+                    history_kicker,
+                    inspector_history,
+                    status_line,
+                })),
+                total_h,
+            )
+        }
         _ => {
             let reqs = reduced_built_from(selected);
             let ready = reqs.iter().filter(|id| id.spec().status.is_built()).count();
@@ -7059,6 +8500,177 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             status_banner::divider::paint(&sb.divider_props, &sb.divider, cs, p);
             sb.status_line.0.paint_at(p, sb.status_line.1, Ink::Tertiary.resolve(cs));
         }
+        SpecimenLayout::Threads(th) => {
+            let d = &state.threads_demo;
+            let hc = cs.contrast == lb_ui::tokens::Contrast::High;
+
+            // 1. Action strip
+            th.action_kicker.0.paint_at(p, th.action_kicker.1, Ink::Tertiary.resolve(cs));
+            for (i, (bp, bl)) in th.action_btns.iter().enumerate() {
+                button::paint(&d.action_btns[i], bp, bl, cs, p);
+            }
+
+            // 2. Left column: Transcript (StickyViewport + TurnMinimap + Queued Banner + ApprovalDeck)
+            p.rect_filled(th.transcript_frame, Radii::SURFACE, SurfaceGround::Canvas.fill(cs));
+            sticky_viewport::paint_clipped(&th.viewport, p, |p| {
+                for t_lay in &th.turns {
+                    let Some(turn) = d.turns.iter().find(|t| t.key == t_lay.key) else {
+                        continue;
+                    };
+                    let mb_props = message_bubble::Props::new(vec2(0.0, 0.0))
+                        .timestamp(&turn.timestamp)
+                        .preview_text(&turn.prompt)
+                        .actions(true, false, false);
+                    message_bubble::paint(&turn.bubble, &mb_props, &t_lay.bubble, cs, p);
+
+                    if let Some(wt_lay) = &t_lay.trace {
+                        let active_thought = d.machine.active_thought(turn.key);
+                        let steps = turn.work_steps(active_thought);
+                        let meta_str = format!("{} steps", steps.len());
+                        let running = turn.lifecycle.is_active();
+                        let wt_props = if running {
+                            work_trace::Props::new(turn.work_header(), &steps)
+                                .running(true)
+                                .meta_badge(&meta_str)
+                        } else {
+                            work_trace::Props::new(turn.work_header(), &steps).meta(&meta_str)
+                        };
+                        work_trace::paint(&turn.trace, &wt_props, wt_lay, cs, p);
+                    }
+
+                    if let Some(ar_lay) = &t_lay.reply {
+                        let stream_ans = d.machine.active_answer_stream(turn.key);
+                        let (txt, streaming) = if let Some(s) = stream_ans {
+                            (s, true)
+                        } else {
+                            (turn.answer.as_str(), false)
+                        };
+                        let mut ar_props = assistant_reply::Props::new(0.0)
+                            .preview_text(txt)
+                            .streaming(streaming)
+                            .actions(true, false);
+                        if !streaming {
+                            ar_props = ar_props.timestamp(&turn.timestamp);
+                        }
+                        assistant_reply::paint(&turn.reply, &ar_props, ar_lay, cs, p);
+                    }
+                }
+            });
+            let sv_props = sticky_viewport::Props::new(th.viewport_rect, th.transcript_content_h)
+                .bottom_pad(Space::S12.pts());
+            sticky_viewport::paint_chrome(
+                &d.viewport,
+                &sv_props,
+                &th.viewport,
+                SurfaceGround::Canvas,
+                cs,
+                p,
+            );
+            turn_minimap::paint_rail(&d.minimap, &th.minimap, cs, p);
+            if hc {
+                p.rect_stroke(
+                    th.transcript_frame,
+                    Radii::SURFACE,
+                    Stroke::new(1.0, cs.neutral.border),
+                    StrokeKind::Inside,
+                );
+            }
+
+            if let Some((q_key, q_lay)) = &th.queued_banner {
+                if let Some(qt) = d.turns.iter().find(|t| t.key == *q_key) {
+                    let qp = status_banner::Props::queued(&qt.prompt);
+                    status_banner::paint(&d.queued_banner, &qp, q_lay, cs, p);
+                }
+            }
+
+            if let Some(ad_lay) = &th.approval_deck {
+                let sel_idx = d.machine.selected_approval();
+                let total = d.machine.approvals().len();
+                if let Some(app) = d.machine.approvals().get(sel_idx) {
+                    let mut ap = approval_deck::Props::new(&app.title)
+                        .icon(phosphor::LOCK_SIMPLE)
+                        .queue(sel_idx, total)
+                        .shortcuts(None, None, None);
+                    if let Some(prev) = app.command_preview.as_deref() {
+                        ap = ap.code_preview_text(prev);
+                    }
+                    if app.supports_always {
+                        ap = ap.allow_always_label("Allow always");
+                    }
+                    approval_deck::paint(&d.approval_deck, &ap, ad_lay, cs, p);
+                }
+            }
+
+            // 3. Right column: Live State Inspector (borderless SurfaceGround::Chrome; 1pt border in High Contrast)
+            p.rect_filled(th.inspector_rect, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
+            if hc {
+                p.rect_stroke(
+                    th.inspector_rect,
+                    Radii::SURFACE,
+                    Stroke::new(1.0, cs.neutral.border),
+                    StrokeKind::Inside,
+                );
+            }
+            th.inspector_kicker
+                .0
+                .paint_at(p, th.inspector_kicker.1, Ink::Tertiary.resolve(cs));
+
+            th.scroll_row
+                .0
+                .paint_at(p, th.scroll_row.1, Ink::Secondary.resolve(cs));
+            let scroll_ink = if th.scroll_row.4 {
+                cs.success().ink
+            } else {
+                cs.warning().ink
+            };
+            th.scroll_row.2.paint_at(p, th.scroll_row.3, scroll_ink);
+
+            th.stream_row
+                .0
+                .paint_at(p, th.stream_row.1, Ink::Secondary.resolve(cs));
+            let stream_ink = if d.machine.stream_phase().label() == "Idle" {
+                Ink::Tertiary.resolve(cs)
+            } else {
+                cs.accent().ink
+            };
+            th.stream_row.2.paint_at(p, th.stream_row.3, stream_ink);
+
+            th.turns_kicker
+                .0
+                .paint_at(p, th.turns_kicker.1, Ink::Tertiary.resolve(cs));
+            for row in &th.inspector_turns {
+                row.left.0.paint_at(p, row.left.1, Ink::Primary.resolve(cs));
+                let fold_ink = if row.is_user_origin {
+                    cs.accent().ink
+                } else {
+                    Ink::Secondary.resolve(cs)
+                };
+                row.right.0.paint_at(p, row.right.1, fold_ink);
+            }
+
+            th.cmds_kicker
+                .0
+                .paint_at(p, th.cmds_kicker.1, Ink::Tertiary.resolve(cs));
+            for (cmd, cp, cl) in &th.inspector_cmds {
+                chip::paint(&d.cmd_chips[thread_cmd_idx(*cmd)], cp, cl, cs, p);
+            }
+
+            th.history_kicker
+                .0
+                .paint_at(p, th.history_kicker.1, Ink::Tertiary.resolve(cs));
+            for (idx, (sh, pos)) in th.inspector_history.iter().enumerate() {
+                let ink = if idx == 0 {
+                    Ink::Primary.resolve(cs)
+                } else {
+                    Ink::Tertiary.resolve(cs)
+                };
+                sh.paint_at(p, *pos, ink);
+            }
+
+            th.status_line
+                .0
+                .paint_at(p, th.status_line.1, Ink::Tertiary.resolve(cs));
+        }
         SpecimenLayout::Planned { title, rows } => {
             title.0.paint_at(p, title.1, Ink::Primary.resolve(cs));
             for (name, bp, bl, pos) in rows {
@@ -7162,6 +8774,9 @@ fn paint_specimen_overlay(
         SpecimenLayout::TurnMinimap(tm) => {
             turn_minimap::paint_popover(&state.turn_minimap_demo.minimap, &tm.minimap, cs, p);
         }
+        SpecimenLayout::Threads(th) => {
+            turn_minimap::paint_popover(&state.threads_demo.minimap, &th.minimap, cs, p);
+        }
         _ => {}
     }
 }
@@ -7208,6 +8823,7 @@ mod tests {
             ComponentId::TurnMinimap,
             ComponentId::ApprovalDeck,
             ComponentId::StatusBanner,
+            ComponentId::Threads,
         ];
 
         for id in targets {
@@ -7268,6 +8884,7 @@ mod tests {
             ("turn_minimap", ComponentId::TurnMinimap),
             ("approval_deck", ComponentId::ApprovalDeck),
             ("status_banner", ComponentId::StatusBanner),
+            ("threads", ComponentId::Threads),
         ];
 
         for (slug, id) in targets {

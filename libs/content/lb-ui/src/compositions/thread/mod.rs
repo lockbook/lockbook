@@ -26,8 +26,14 @@
 //!   (`Queued · Send now · Remove`), error/offline/auth notice banners, and
 //!   centered `session_divider` rules.
 
+//! - [`machine`] (`ComponentId::Threads`): Pure, IO-free deterministic state
+//!   machine (`ThreadMachine::apply`) governing per-turn fold isolation,
+//!   sticky scroll modes, streaming phases, approval queues, and command
+//!   derivation.
+
 pub mod approval_deck;
 pub mod assistant_reply;
+pub mod machine;
 pub mod message_bubble;
 pub mod status_banner;
 pub mod turn_minimap;
