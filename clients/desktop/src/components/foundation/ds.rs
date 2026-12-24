@@ -42,7 +42,6 @@ use kit::overlays::{
     ModalFooter, OverlayStyle, ScrimStyle, TooltipPlacement, TooltipSurface,
     show_floating_tooltip_placed,
 };
-use kit::scroll::{ScrollStyle, Scrollbar};
 use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
 
 use super::style::{
@@ -64,7 +63,6 @@ pub struct DesktopDs {
     pub file: FileStyle,
     pub sidebar: SidebarStyle,
     pub overlays: OverlayStyle,
-    pub scroll: ScrollStyle,
     pub dnd: DndStyle,
 }
 
@@ -143,7 +141,6 @@ impl DesktopDs {
             ..OverlayStyle::default()
         };
 
-        let scroll = ScrollStyle { bar: Scrollbar::OnHover, ..ScrollStyle::default() };
         let dnd = DndStyle { glow: DragGlowStyle::AmbientShadow, ..DndStyle::default() };
 
         let high_contrast = cs.contrast == Contrast::High;
@@ -165,8 +162,6 @@ impl DesktopDs {
             surface: SurfaceStyle { border: surface_border, shadow: SurfaceShadow::Contact },
             list_grouping: ListGrouping::Tiles,
             overlay_border: overlays.border,
-            scroll,
-            scroll_under: sticky_separator,
             ..DesignElements::default()
         };
 
@@ -190,7 +185,7 @@ impl DesktopDs {
             mask_glyph: MaskGlyph::Asterisk,
             focus_entry: FocusEntry::SelectAll,
         };
-        Self { cs, el, input, file, sidebar, overlays, scroll, dnd }
+        Self { cs, el, input, file, sidebar, overlays, dnd }
     }
 
     pub const fn el(&self) -> DesignElements {
@@ -727,7 +722,8 @@ pub fn is_any_popup_open(ctx: &Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<ActivePopup>(active_popup_key()).is_some()
             || d.get_temp::<bool>(sync_popover_open_key()).unwrap_or(false)
-    }) || crate::components::domain::object_bar::is_any_info_popover_open(ctx)
+    }) || super::ui_host::is_any_select_open(ctx)
+        || crate::components::domain::object_bar::is_any_info_popover_open(ctx)
         || crate::components::domain::attachments::is_any_popover_open(ctx)
 }
 
@@ -943,7 +939,6 @@ mod tests {
         assert_eq!(dark.el().selection_border, SelectionBorder::None);
         assert_eq!(dark.el().motion_attack, MotionAttack::Smooth);
         assert_eq!(dark.el().stack_stagger, StackStagger::Relaxed);
-        assert_eq!(dark.scroll.bar, Scrollbar::OnHover);
         assert_eq!(dark.dnd.glow, DragGlowStyle::AmbientShadow);
         assert_eq!(dark.el().file_icon_palette, FileIconPalette::Accent);
         assert_eq!(light.el().file_icon_palette, FileIconPalette::Accent);

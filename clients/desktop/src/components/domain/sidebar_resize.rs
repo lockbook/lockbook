@@ -3,7 +3,7 @@
 //! egui store width from content; resize chrome and the floating bar fight over
 //! the right edge. These helpers codify grab size, latch, and content-side half.
 
-use crate::components::compounds::scroll::SIDEBAR_RESIZING_LATCH;
+use workspace_rs::style::SIDEBAR_RESIZING_LATCH;
 use crate::components::ds::DesktopDs;
 
 /// Must match the [`egui::Panel::left`] id salt in the shell.

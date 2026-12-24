@@ -1,5 +1,5 @@
 //! Shared-with-me workspace view (`Model 1`): expandable share trees grouped
-//! by sharer on `kit::file_row::FileRow` + `kit::scroll::ScrollView` +
+//! by sharer on `kit::file_row::FileRow` + `scroll_host::ScrollView` +
 //! `MenuMotion::Paper` menus.
 
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
@@ -11,9 +11,9 @@ use lb_ui::tokens::{Space, SurfaceGround, TextRole, Weight};
 use crate::components::ds::{
     self, DesktopDs,
     kit::file_row::{FileRow, FileRowState},
-    kit::scroll::{Edge, Extent, ScrollView},
     kit::sticky::RowGeom,
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{LIST_PAD, phosphor, remaining_height, ui_width};
@@ -98,7 +98,7 @@ pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut 
     let view_h = remaining_height(ui).max(sub_h);
     let scroll_id = ui.make_persistent_id("shell_shared_scroll");
 
-    ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+    ScrollView::vertical(&ds.cs, scroll_id)
         .extent(Extent::Fixed(view_h))
         .cross(full_w)
         .ground(ds.cs.neutral.canvas)

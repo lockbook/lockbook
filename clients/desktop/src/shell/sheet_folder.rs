@@ -181,8 +181,8 @@ fn show_fuzzy_destination_palette(
         kit::elements::paint_icon_centered,
         kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
         kit::input::{InputSize, TextInput},
-        kit::scroll::{Edge, Extent, ScrollView},
     };
+    use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
     use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
     use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
     use crate::components::phosphor;
@@ -426,7 +426,7 @@ fn show_fuzzy_destination_palette(
                     let list_w = ui.available_width().max(120.0);
                     let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.01);
 
-                    ScrollView::vertical(&ds.cs, el, Id::unique((key, "scroll")))
+                    ScrollView::vertical(&ds.cs, Id::unique((key, "scroll")))
                         .extent(Extent::Fixed(list_h))
                         .cross(list_w)
                         .content_hint(total_rows as f32 * row_h)

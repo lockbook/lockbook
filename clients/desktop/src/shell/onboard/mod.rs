@@ -13,10 +13,8 @@ use egui::{Align, Id, Layout, Rect, TextureHandle, Ui, UiBuilder, pos2, vec2};
 use workspace_rs::font::slot::Slot;
 use workspace_rs::theme::palette_v2::Palette;
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::scroll::{Edge, Extent, ScrollView},
-};
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::{Space, Theme};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardLookup, OnboardStep};
@@ -186,7 +184,7 @@ pub(super) fn centered_column_with_height(
             pos2(avail.right(), avail.bottom() - Space::Md.pts()),
         );
         ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
-            ScrollView::vertical(&ds.cs, ds.el(), Id::unique("onboard_scroll"))
+            ScrollView::vertical(&ds.cs, Id::unique("onboard_scroll"))
                 .extent(Extent::Fixed(scroll_rect.height()))
                 .cross(scroll_rect.width())
                 .ground(ds.cs.neutral.canvas)

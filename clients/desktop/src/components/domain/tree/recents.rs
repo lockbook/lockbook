@@ -1,5 +1,5 @@
 //! Recents workspace view (`Model 1`): two-line `kit::file_row::FileRow` rows
-//! grouped by time buckets inside a `kit::scroll::ScrollView`, with
+//! grouped by time buckets inside a `scroll_host::ScrollView`, with
 //! `MenuMotion::Paper` context menus.
 
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
@@ -13,9 +13,9 @@ use lb_ui::tokens::{Space, SurfaceGround, TextRole, Weight};
 use crate::components::ds::{
     self, DesktopDs,
     kit::file_row::{FileRow, FileRowState},
-    kit::scroll::{Edge, Extent, ScrollView},
     kit::sticky::RowGeom,
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{LIST_PAD, phosphor, remaining_height, ui_width};
@@ -71,7 +71,7 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
     let view_h = remaining_height(ui).max(doc_h);
     let scroll_id = ui.make_persistent_id("shell_recents_scroll");
 
-    ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+    ScrollView::vertical(&ds.cs, scroll_id)
         .extent(Extent::Fixed(view_h))
         .cross(full_w)
         .ground(ds.cs.neutral.canvas)

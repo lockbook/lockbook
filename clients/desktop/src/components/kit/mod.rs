@@ -11,6 +11,5 @@ pub mod file_icons;
 pub mod file_row;
 pub mod input;
 pub mod overlays;
-pub mod scroll;
 pub mod sidebar;
 pub mod sticky;

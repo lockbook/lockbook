@@ -614,9 +614,21 @@ impl StickySurface {
     }
 }
 
-/// The cue under pinned sticky folders is the scroll-under cue every scroll
-/// view draws beneath pinned chrome.
-pub use super::scroll::ScrollUnderCue as StickySeparator;
+/// The cue under pinned sticky folders where rows scroll beneath them.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum StickySeparator {
+    /// Crisp 1pt neutral hairline with zero blur.
+    Hairline,
+    /// A contact shadow cast onto the content, no line.
+    ContactShadow,
+    /// Crisp hairline paired with a subtle contact shadow.
+    #[default]
+    ShadowAndRule,
+    /// Soft gradient scrim fading into the content — no hard line.
+    ScrollFade,
+}
 
 /// Horizontal geometry of pinned sticky folder plates inside a scrolling viewport.
 #[derive(

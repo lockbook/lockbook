@@ -17,17 +17,18 @@
 //!           sections: Lg between groups
 //! ```
 
+use lb_ui::containers::overlay::option_list;
 use lb_ui::primitives::button::Props as BtnProps;
 use lb_ui::tokens::{Contrast, Hue, SurfaceGround, Weight};
 
 use crate::components::ds::{
     DesktopDs,
     kit::chrome::SelectionChrome,
-    kit::scroll::{Edge, Extent, ScrollView},
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{
-    activated, keyboard_focus_visible, show_button,
+    activated, keyboard_focus_visible, open_select, show_button, show_select,
 };
 use crate::components::{
     Button, FixedPadContent, NavItem, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
@@ -294,7 +295,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                 ui.set_clip_rect(scroll_slot.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let scroll_h = scroll_slot.height().max(1.0);
-                ScrollView::vertical(&ds.cs, el, Id::unique(("settings_body_scroll", cat.title())))
+                ScrollView::vertical(&ds.cs, Id::unique(("settings_body_scroll", cat.title())))
                     .extent(Extent::Fixed(scroll_h))
                     .cross(content_w)
                     .ground(canvas_fill)
@@ -673,13 +674,12 @@ fn code_font_picker(ui: &mut Ui, t: &Theme, chosen: &Option<String>) -> Option<O
 
 /// A font menu: the `top` families under a rule, the current choice where
 /// it isn't one of them, and a row that swaps in every installed family
-/// (monospaced only for `mono`). Each row names a family in its own font.
+/// (monospaced only for `mono`).
 /// Returns the new choice, where `None` is `platform`.
 fn font_picker(
     ui: &mut Ui, t: &Theme, label: &str, mono: bool, top: &[&'static str], platform: &'static str,
     chosen: &Option<String>,
 ) -> Option<Option<String>> {
-    use crate::components::atoms::picker::OptionFont;
     use workspace_rs::font::system;
     const ALL: &str = "All fonts…";
     let current = chosen.as_deref().unwrap_or(platform);
@@ -689,7 +689,7 @@ fn font_picker(
         .data(|d| d.get_temp::<bool>(all_key))
         .unwrap_or(false);
     // what each row picks; none for the row that opens the full list
-    let mut rows: Vec<(&str, OptionFont, Option<&str>)> = vec![];
+    let mut rows: Vec<(&str, Option<&str>)> = vec![];
     let families: Vec<&str> = if all {
         let list = font_list(mono, top);
         if list.is_none() {
@@ -701,52 +701,50 @@ fn font_picker(
         top.to_vec()
     };
     for family in families {
-        rows.push((system::shown_name(family), OptionFont::Family(family), Some(family)));
+        rows.push((system::shown_name(family), Some(family)));
     }
     // the choice shows while the list loads, and before it's asked for
-    if !rows.iter().any(|(_, _, pick)| *pick == Some(current)) {
-        rows.push((system::shown_name(current), chosen_font(current), Some(current)));
+    if !rows.iter().any(|(_, pick)| *pick == Some(current)) {
+        rows.push((system::shown_name(current), Some(current)));
     }
     if !all {
-        rows.push((ALL, OptionFont::Ui(TypeRole::Body.font_id()), None));
+        rows.push((ALL, None));
     }
-    let names: Vec<&str> = rows.iter().map(|(name, ..)| *name).collect();
-    let fonts: Vec<OptionFont> = rows.iter().map(|(_, font, _)| font.clone()).collect();
     let divider = (!all).then(|| top.len().checked_sub(1)).flatten();
-    let mut at = rows
+    let at = rows
         .iter()
-        .position(|(_, _, pick)| *pick == Some(current))
+        .position(|(_, pick)| *pick == Some(current))
         .unwrap_or(0);
+    let ds = DesktopDs::resolve(ui.ctx());
+    let mut items: Vec<option_list::Item<'_>> = Vec::with_capacity(rows.len() + 1);
+    for (i, (name, _)) in rows.iter().enumerate() {
+        items.push(option_list::Item::Option(
+            option_list::OptionRow::new(i, name).selected(i == at),
+        ));
+        if divider == Some(i) {
+            items.push(option_list::Item::Separator);
+        }
+    }
+    let cur_label = rows.get(at).map_or("—", |(n, _)| *n);
     let mut out = None;
     form_row(ui, t, label, |ui| {
-        let resp =
-            crate::components::atoms::picker::picker_fonts(ui, t, &names, &fonts, divider, &mut at)
-                .response;
-        let popup = egui::Popup::default_response_id(&resp);
-        let pick = rows[at].2;
-        if resp.changed() && pick.is_none() {
-            ui.ctx().data_mut(|d| d.insert_temp(all_key, true));
-            egui::Popup::open_id(ui.ctx(), popup);
-        } else if resp.changed() {
-            let family = pick.unwrap_or(platform);
-            out = Some((family != platform).then(|| family.to_owned()));
-        } else if all && !egui::Popup::is_id_open(ui.ctx(), popup) {
+        let sel_id = ui.make_persistent_id(("font_picker", label));
+        let sel = show_select(ui, sel_id, cur_label, &items, 216.0, 280.0, &ds.cs);
+        if let Some(pick_idx) = sel.selected_id {
+            if let Some(&(_, pick)) = rows.get(pick_idx) {
+                if pick.is_none() {
+                    ui.ctx().data_mut(|d| d.insert_temp(all_key, true));
+                    open_select(ui.ctx(), sel_id);
+                } else {
+                    let family = pick.unwrap_or(platform);
+                    out = Some((family != platform).then(|| family.to_owned()));
+                }
+            }
+        } else if all && !sel.is_open {
             ui.ctx().data_mut(|d| d.remove_temp::<bool>(all_key));
         }
     });
     out
-}
-
-/// What the row for the chosen `family` draws in: the family itself, read
-/// when it was chosen; the interface font while it's read, or where it
-/// isn't installed.
-fn chosen_font(family: &str) -> crate::components::atoms::picker::OptionFont {
-    use crate::components::atoms::picker::OptionFont;
-    use workspace_rs::font::loader::{self, Kind, Load};
-    match loader::get(family, Kind::Text) {
-        Load::Ready(read) => OptionFont::Family(read.name),
-        Load::Loading | Load::Missing => OptionFont::Ui(TypeRole::Body.font_id()),
-    }
 }
 
 /// Note-adjacent prefs — workspace.cfg only.
@@ -893,7 +891,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     crate::components::with_pad_fit(ui, Space::Sm, |ui| {
                         let mid_w = crate::components::ui_width(ui).max(1.0);
-                        ScrollView::horizontal(&ds.cs, el, Id::unique("settings_debug_dump"))
+                        ScrollView::horizontal(&ds.cs, Id::unique("settings_debug_dump"))
                             .extent(Extent::Fixed(mid_w))
                             .ground(fill)
                             .edges(Edge::Open, Edge::Open)

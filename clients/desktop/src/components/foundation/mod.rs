@@ -10,6 +10,7 @@ pub use workspace_rs::style::{overlay, tree_metrics};
 
 pub mod ds;
 pub mod menu;
+pub mod scroll_host;
 pub mod style;
 pub(crate) mod text_paint;
 pub mod ui_host;
@@ -38,6 +39,7 @@ pub use style::{
     set_theme_accent, set_theme_contrast, set_theme_family, set_use_system_accent,
     system_accent_colors, theme_family,
 };
+pub use workspace_rs::style::LIST_PAD;
 pub use workspace_rs::style::ROW_H;
 pub use workspace_rs::style::Space;
 pub use workspace_rs::style::Spacer;

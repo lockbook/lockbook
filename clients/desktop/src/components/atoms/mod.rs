@@ -1,16 +1,13 @@
-//! Low-level controls: button, chip, field, rows, type.
+//! Low-level controls: button, field, rows, type.
 
 pub mod button;
-pub mod chip;
 pub mod chip_layout;
 pub mod field;
 pub use workspace_rs::style::file_name;
 pub mod nav_item;
 pub mod person_row;
-pub mod picker;
 
 pub use button::{Button, icon_button, icon_button_hit};
-pub use chip::{Chip, ChipHue};
 pub use chip_layout::EqualCells;
 pub use field::Field;
 pub use file_name::{measure as measure_file_name, paint_body as paint_file_name};

@@ -656,7 +656,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     }
 
     // Match ScrollView tail room when computing programmatic scroll bounds.
-    let tail_h = ds.scroll.tail.pts(band_h, row_h);
+    let tail_h = crate::components::foundation::scroll_host::tail_room_pts(band_h, row_h);
     let content_total = geom.total + tail_h;
     let max_off = (content_total - band_h).max(0.0);
     let now = ui.input(|i| i.time);

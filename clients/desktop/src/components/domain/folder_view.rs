@@ -52,8 +52,8 @@ use crate::components::ds::{
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
-    kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollPort, ScrollView};
 use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::foundation::ui_host::{
@@ -1459,7 +1459,7 @@ fn show_folder_browse(
 
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
-        ScrollView::vertical(&ds.cs, ds.el(), Id::unique(("folder_browse_scroll", folder_id)))
+        ScrollView::vertical(&ds.cs, Id::unique(("folder_browse_scroll", folder_id)))
             .extent(Extent::Fixed(rect.height()))
             .cross(rect.width())
             .ground(ds.cs.neutral.canvas)
@@ -4275,7 +4275,7 @@ fn show_recents_browse(
 
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
-        ScrollView::vertical(&ds.cs, ds.el(), Id::unique("recents_browse_scroll"))
+        ScrollView::vertical(&ds.cs, Id::unique("recents_browse_scroll"))
             .extent(Extent::Fixed(rect.height()))
             .cross(rect.width())
             .ground(ds.cs.neutral.canvas)
@@ -4623,7 +4623,6 @@ fn show_shared_browse(
         ui.set_width(rect.width());
         ScrollView::vertical(
             &ds.cs,
-            ds.el(),
             Id::unique(("shared_browse_scroll", dir as u8, group as u8)),
         )
         .extent(Extent::Fixed(rect.height()))
@@ -5148,7 +5147,6 @@ fn show_archive_browse(
         ui.set_width(rect.width());
         ScrollView::vertical(
             &ds.cs,
-            ds.el(),
             Id::unique(("archive_browse_scroll", scoped_folder)),
         )
         .extent(Extent::Fixed(rect.height()))
@@ -5774,7 +5772,7 @@ fn show_mixed_search_stage(
     // ── Left (or full-width) Results Column ──
     let _ = place_at(ui, list_rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(list_rect.width());
-        ScrollView::vertical(&ds.cs, ds.el(), Id::unique("mixed_search_results_scroll"))
+        ScrollView::vertical(&ds.cs, Id::unique("mixed_search_results_scroll"))
             .extent(Extent::Fixed(list_rect.height()))
             .cross(list_rect.width())
             .ground(ds.cs.neutral.canvas)

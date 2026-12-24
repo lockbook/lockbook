@@ -14,7 +14,7 @@ use super::elements::DesignElements;
 use super::file_row::{
     FileStyle, StickyBleed, StickyFolders, StickySeparator, StickyStacking, StickySurface,
 };
-use super::scroll::{Edge, Extent, ScrollView};
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 
 // ---------------------------------------------------------------------------
 // 1. Virtualized Sticky Layout Engine (exact boundary-push + scroll-under)
@@ -517,7 +517,7 @@ pub fn paint_sticky_viewport_kb(
 ) -> StickyViewportOutput {
     // The pinned plates draw their own cue at the top edge, so the view adds
     // none there.
-    let area = ScrollView::vertical(cs, el, ui.make_persistent_id(scroll_salt))
+    let area = ScrollView::vertical(cs, ui.make_persistent_id(scroll_salt))
         .extent(Extent::Fixed(opts.height))
         .cross(width)
         .ground(opts.ground_fill)

@@ -1160,9 +1160,6 @@ pub struct DesignElements {
     pub scroll_reveal: ScrollReveal,
     pub list_grouping: ListGrouping,
     pub overlay_border: OverlayBorder,
-    pub scroll: super::scroll::ScrollStyle,
-    /// The cue where content scrolls under pinned chrome, saved per mode.
-    pub scroll_under: super::scroll::ScrollUnderCue,
 }
 
 impl DesignElements {

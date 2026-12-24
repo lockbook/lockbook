@@ -4,10 +4,8 @@ use egui::{CornerRadius, Id, Layout, Rect, Stroke, StrokeKind, Ui, vec2};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::scroll::{Edge, Extent, ScrollView},
-};
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::{ROW_H, Theme};
 use crate::shell::ShellApp;
 
@@ -75,7 +73,7 @@ pub fn show_delete_tree(
         ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_clip_rect(slot.intersect(ui.clip_rect()));
-            ScrollView::vertical(&ds.cs, el, scroll_id)
+            ScrollView::vertical(&ds.cs, scroll_id)
                 .extent(Extent::Fixed(list_h))
                 .cross(w)
                 .ground(fill)

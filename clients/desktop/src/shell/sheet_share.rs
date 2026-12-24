@@ -1,12 +1,17 @@
-use egui::{Area, Id, Order};
+use egui::{Align, Area, CornerRadius, Id, Layout, Order, Sense, Stroke, StrokeKind, Ui, UiBuilder, vec2};
 use lb::Uuid;
+use lb_ui::controls::value::chip as lb_chip;
+use lb_ui::primitives::status::Tone as StatusTone;
 use lb_ui::tokens::{TextRole, Weight};
 use workspace_rs::file_cache::FilesExt;
 
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
+use crate::components::foundation::ui_host::show_chip;
 use crate::components::{
-    Chip, ChipHue, EqualCells, Field, PersonRow, PersonTone, SheetFooterOpts, Space, Spacer, Theme,
-    centered_sheet_origin, fixed_height_list, person_row_height, phosphor, sheet_dim,
-    sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_return,
+    EqualCells, Field, PersonRow, PersonTone, SheetFooterOpts, Space, Spacer, Theme,
+    centered_sheet_origin, person_row_height, phosphor, sheet_dim, sheet_footer, sheet_panel_fit,
+    sheet_title_muted, shortcut_return, ui_width,
 };
 
 use super::ShellApp;
@@ -173,7 +178,7 @@ pub(crate) fn show_share(
                 // ── 1. Who already has access (audit first) ──────────────
                 ui.add(Spacer::new(Space::Sm));
                 let access_list_h = access_visible * person_row_height(ui, true);
-                fixed_height_list(ui, t, Id::unique("shell_share_access"), access_list_h, |ui| {
+                share_access_list(ui, Id::unique("shell_share_access"), access_list_h, |ui| {
                     if access.is_empty() {
                         show_lb_text(
                             ui,
@@ -300,17 +305,26 @@ pub(crate) fn show_share(
 
                 // Staged batch: wrap spacing from EqualCells gap only (one plan).
                 if !staged.is_empty() {
+                    let ds = DesktopDs::resolve(ui.ctx());
                     ui.add(Spacer::new(Space::Xs));
                     let gap = EqualCells::gap_pts();
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
                         for s in &staged {
-                            let hue = match &s.lookup {
-                                ShareLookup::Found | ShareLookup::Idle => ChipHue::Neutral,
-                                ShareLookup::NotFound | ShareLookup::Error(_) => ChipHue::Red,
-                                ShareLookup::Checking => ChipHue::Yellow,
+                            let tone = match &s.lookup {
+                                ShareLookup::Found | ShareLookup::Idle => StatusTone::Neutral,
+                                ShareLookup::NotFound | ShareLookup::Error(_) => StatusTone::Danger,
+                                ShareLookup::Checking => StatusTone::Warning,
                             };
-                            let out = Chip::new(t, &s.username).hue(hue).dismissible().show(ui);
+                            let props = lb_chip::Props::new(&s.username)
+                                .tone(tone)
+                                .dismissible(true);
+                            let out = show_chip(
+                                ui,
+                                ui.make_persistent_id(("share_staged_chip", &s.username)),
+                                &props,
+                                &ds.cs,
+                            );
                             if out.dismissed {
                                 queue.push(A::ShareUnstage(s.username.clone()));
                             }
@@ -576,4 +590,50 @@ fn share_access_rows(app: &ShellApp, id: Uuid) -> Vec<ShareAccessRow> {
             .then_with(|| a.username.to_lowercase().cmp(&b.username.to_lowercase()))
     });
     rows
+}
+
+fn share_access_list<R>(
+    ui: &mut Ui, id: Id, height: f32, add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let ds = DesktopDs::resolve(ui.ctx());
+    let el = ds.el();
+    let h = height.max(1.0);
+    let w = ui_width(ui).max(1.0);
+    let radius = el.corner.control_radius(32.0);
+    let corners = CornerRadius::same(radius.round() as u8);
+    let fill = ds.cs.neutral.canvas;
+
+    ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(w);
+        ui.set_height(h);
+        ui.set_max_height(h);
+        let (slot, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        ui.painter().rect_filled(slot, corners, fill);
+        let inner = ui
+            .scope_builder(UiBuilder::new().max_rect(slot), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.set_clip_rect(slot.intersect(ui.clip_rect()));
+                ScrollView::vertical(&ds.cs, id)
+                    .extent(Extent::Fixed(h))
+                    .cross(w)
+                    .ground(fill)
+                    .edges(Edge::Open, Edge::Open)
+                    .tail(false)
+                    .show(ui, |ui, _| {
+                        ui.set_width(w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        add_contents(ui)
+                    })
+                    .inner
+            })
+            .inner;
+        ui.painter().rect_stroke(
+            slot,
+            corners,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle),
+            StrokeKind::Inside,
+        );
+        inner
+    })
+    .inner
 }

@@ -20,8 +20,8 @@ use lb_ui::tokens::Space;
 use crate::components::ds::{
     self, DesktopDs,
     kit::file_row::{FileRow, FileRowState},
-    kit::scroll::{Edge, Extent, ScrollView},
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::menu::MenuEntry;
 use crate::components::{LIST_PAD, phosphor, ui_width};
 
@@ -137,7 +137,7 @@ pub fn show(
 
     if use_scroll {
         let scroll_id = ui.make_persistent_id("pinned_list_scroll");
-        ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+        ScrollView::vertical(&ds.cs, scroll_id)
             .extent(Extent::Fixed(list_h))
             .cross(full_w)
             .ground(ds.sidebar_fill())

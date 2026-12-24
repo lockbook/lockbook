@@ -14,8 +14,8 @@ use lb_ui::tokens::{Accent, Ink, SurfaceGround, TextRole, Weight, shortcut_token
 use crate::components::ds::{
     DesktopDs,
     kit::input::{InputSize, TextInput},
-    kit::scroll::{Edge, Extent, ScrollView},
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::phosphor;
 use crate::shell::action::Action;
@@ -577,7 +577,7 @@ pub fn show(
                         Stroke::new(1.0, ds.cs.neutral.border_subtle),
                     );
 
-                    // Scrollable ranked action list (`kit::scroll::ScrollView`).
+                    // Scrollable ranked action list (`scroll_host::ScrollView`).
                     let reset_scroll = std::mem::take(&mut state.reset_scroll);
                     egui::Frame::new()
                         .inner_margin(Margin::symmetric(6, 6))
@@ -609,7 +609,7 @@ pub fn show(
                             } else {
                                 let card_fill = el.surface.card_fill(&ds.cs);
                                 let scroll_out =
-                                    ScrollView::vertical(&ds.cs, el, Id::unique("shell_cmdk_scroll"))
+                                    ScrollView::vertical(&ds.cs, Id::unique("shell_cmdk_scroll"))
                                         .extent(Extent::UpTo(max_list_h))
                                         .cross(list_w)
                                         .content_hint(geometry.total_height)

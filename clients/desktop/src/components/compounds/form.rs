@@ -7,13 +7,16 @@ use egui::{
     TextFormat, Ui, pos2, vec2,
 };
 
+use lb_ui::containers::overlay::option_list;
 use lb_ui::controls::value::switch as lb_switch;
 use lb_ui::primitives::checkbox::{CheckState, Props as CheckboxProps};
 use lb_ui::tokens::{Ink, TextRole, Weight};
 
 use crate::components::ds::DesktopDs;
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
-use crate::components::foundation::ui_host::{show_checkbox, show_segmented, show_switch};
+use crate::components::foundation::ui_host::{
+    show_checkbox, show_segmented, show_select, show_switch,
+};
 use crate::components::foundation::chrome::control_height;
 use crate::components::foundation::color::Theme;
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
@@ -302,9 +305,30 @@ pub fn form_segmented_detail(
 pub fn form_picker(
     ui: &mut Ui, t: &Theme, label: &str, options: &[&str], selected: &mut usize,
 ) -> egui::InnerResponse<Option<usize>> {
+    let ds = DesktopDs::resolve(ui.ctx());
     let mut out = None;
     form_row(ui, t, label, |ui| {
-        out = Some(crate::components::atoms::picker::picker(ui, t, options, selected));
+        let n = options.len().max(1);
+        *selected = (*selected).min(n - 1);
+        let cur_label = options.get(*selected).copied().unwrap_or("—");
+        let items: Vec<option_list::Item<'_>> = options
+            .iter()
+            .enumerate()
+            .map(|(i, &opt)| {
+                option_list::Item::Option(
+                    option_list::OptionRow::new(i, opt).selected(i == *selected),
+                )
+            })
+            .collect();
+        let id = ui.make_persistent_id(("form_picker", label));
+        let mut sel = show_select(ui, id, cur_label, &items, 192.0, 280.0, &ds.cs);
+        if let Some(pick) = sel.selected_id {
+            if pick < options.len() && pick != *selected {
+                *selected = pick;
+                sel.response.mark_changed();
+            }
+        }
+        out = Some(egui::InnerResponse::new(sel.highlighted_id, sel.response));
     });
     out.expect("form_row always runs trailing")
 }

@@ -28,8 +28,8 @@ use lb_ui::tokens::{TextRole, Weight};
 use crate::components::ds::{
     self, DesktopDs,
     kit::file_icons::{FileIconVariant, paint_file_icon},
-    kit::scroll::{Edge, Extent, ScrollView},
 };
+use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{
     activated, measure_badge, measure_button, show_badge_at, show_button_at, show_checkbox_at,
@@ -1656,7 +1656,7 @@ fn show_thread_attachments_popover(
                     if attached_rows.len() > 4 {
                         let list_h = 4.0 * ROW_H + 3.0 * row_gap;
                         let scroll_id = ui.make_persistent_id(("thread_att_attached_scroll", doc_id));
-                        ScrollView::vertical(&ds.cs, el, scroll_id)
+                        ScrollView::vertical(&ds.cs, scroll_id)
                             .extent(Extent::Fixed(list_h))
                             .cross(inner_w)
                             .ground(card_fill)
@@ -1724,7 +1724,7 @@ fn show_thread_attachments_popover(
                         let vis = MAX_VISIBLE_ROWS as f32;
                         let list_h = vis * THREAD_REF_ROW_H + (vis - 1.0) * row_gap;
                         let scroll_id = ui.make_persistent_id(("thread_att_ref_scroll", doc_id));
-                        ScrollView::vertical(&ds.cs, el, scroll_id)
+                        ScrollView::vertical(&ds.cs, scroll_id)
                             .extent(Extent::Fixed(list_h))
                             .cross(inner_w)
                             .ground(card_fill)
@@ -2267,7 +2267,7 @@ fn show_attachments_popover(
                         let vis = MAX_VISIBLE_ROWS as f32;
                         let list_h = vis * ROW_H + (vis - 1.0) * row_gap;
                         let scroll_id = ui.make_persistent_id(("attachments_scroll", doc_id));
-                        ScrollView::vertical(&ds.cs, el, scroll_id)
+                        ScrollView::vertical(&ds.cs, scroll_id)
                             .extent(Extent::Fixed(list_h))
                             .cross(inner_w)
                             .ground(card_fill)
