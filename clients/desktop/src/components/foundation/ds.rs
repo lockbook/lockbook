@@ -25,11 +25,6 @@ use super::menu::{
     MenuEntry, MenuSwatch, measure_menu_height, menu_width, normalize_menu_entries, paint_menu_at,
 };
 use kit::dnd::{DndStyle, DragGlowStyle};
-use kit::elements::{
-    CornerStyle, DesignElements, FileIconPalette, FocusRingStyle, GlowLift, KbdStyle,
-    ListGrouping, MotionAttack, PressFeel, SelectionBorder, StackStagger, SurfaceBorder,
-    SurfaceShadow, SurfaceStyle,
-};
 use kit::file_icons::FileIcon;
 use kit::file_row::{
     FileStyle, IndentGuides, PresenceAvatar, StickySeparator, StickySurface, SubtitleGap,
@@ -38,11 +33,9 @@ use kit::file_row::{
     presence_ring_stack_width as kit_presence_ring_stack_width,
 };
 use kit::input::{FocusEntry, InputFocus, InputFrame, InputStyle, MaskGlyph};
-use kit::overlays::{
-    ModalFooter, OverlayStyle, ScrimStyle, TooltipPlacement, TooltipSurface,
-    show_floating_tooltip_placed,
-};
 use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
+
+use super::overlay_host::{TooltipPlacement, show_floating_tooltip_placed};
 
 use super::style::{
     ThemeFamily, resolved_mode, system_accent_colors, theme_accent, theme_contrast, theme_family,
@@ -58,11 +51,9 @@ use super::text_paint::{paint_on_baseline, prepare_custom};
 #[derive(Clone, Copy)]
 pub struct DesktopDs {
     pub cs: ColorSystem,
-    pub el: DesignElements,
     pub input: InputStyle,
     pub file: FileStyle,
     pub sidebar: SidebarStyle,
-    pub overlays: OverlayStyle,
     pub dnd: DndStyle,
 }
 
@@ -134,36 +125,7 @@ impl DesktopDs {
             if is_dark { StickySurface::Elevated } else { StickySurface::MatchGround };
         let sticky_separator = StickySeparator::ShadowAndRule;
 
-        let overlays = OverlayStyle {
-            tooltip_surface: TooltipSurface::Matched,
-            scrim: ScrimStyle::Quiet,
-            modal_footer: ModalFooter::Split,
-            ..OverlayStyle::default()
-        };
-
         let dnd = DndStyle { glow: DragGlowStyle::AmbientShadow, ..DndStyle::default() };
-
-        let high_contrast = cs.contrast == Contrast::High;
-        let surface_border =
-            if high_contrast { SurfaceBorder::Hairline } else { SurfaceBorder::None };
-        let selection_border =
-            if high_contrast { SelectionBorder::Crisp } else { SelectionBorder::None };
-
-        let el = DesignElements {
-            corner: CornerStyle::Soft,
-            kbd: KbdStyle::Inline,
-            focus_ring: FocusRingStyle::Halo,
-            motion_attack: MotionAttack::Smooth,
-            press_feel: PressFeel::ColorOnly,
-            stack_stagger: StackStagger::Relaxed,
-            file_icon_palette: FileIconPalette::Accent,
-            selection_border,
-            glow_lift: GlowLift::Classic,
-            surface: SurfaceStyle { border: surface_border, shadow: SurfaceShadow::Contact },
-            list_grouping: ListGrouping::Tiles,
-            overlay_border: overlays.border,
-            ..DesignElements::default()
-        };
 
         let file = FileStyle {
             subtitle_gap: SubtitleGap::Open,
@@ -185,11 +147,7 @@ impl DesktopDs {
             mask_glyph: MaskGlyph::Asterisk,
             focus_entry: FocusEntry::SelectAll,
         };
-        Self { cs, el, input, file, sidebar, overlays, dnd }
-    }
-
-    pub const fn el(&self) -> DesignElements {
-        self.el
+        Self { cs, input, file, sidebar, dnd }
     }
 
     pub fn sidebar_fill(&self) -> Color32 {
@@ -288,18 +246,7 @@ pub fn paint_presence_ring_stack(
     ui: &Ui, ds: &DesktopDs, right_x: f32, cy: f32, radius: f32, peers: &[PresenceAvatar<'_>],
     ground: Color32, tooltip_id: Option<Id>,
 ) -> f32 {
-    kit_paint_presence_ring_stack(
-        ui,
-        &ds.cs,
-        ds.el(),
-        ds.overlays,
-        right_x,
-        cy,
-        radius,
-        peers,
-        ground,
-        tooltip_id,
-    )
+    kit_paint_presence_ring_stack(ui, &ds.cs, right_x, cy, radius, peers, ground, tooltip_id)
 }
 
 /// Effective color resolved for a file/folder together with the id that sets it.
@@ -473,15 +420,7 @@ pub fn paint_lockbook_mark(ui: &Ui, ds: &DesktopDs, center: Pos2, size: f32, mut
     } else {
         kit::file_icons::FileIconVariant::LayeredSvg
     };
-    kit::file_icons::paint_file_icon(
-        ui,
-        center,
-        s,
-        FileIcon::Lockbook,
-        variant,
-        ds.el().file_icon_palette,
-        &ds.cs,
-    );
+    kit::file_icons::paint_file_icon(ui, center, s, FileIcon::Lockbook, variant, &ds.cs);
 }
 
 /// Paint a quiet tracked uppercase sidebar section kicker (`PINNED`, `FILES`)
@@ -551,8 +490,6 @@ pub fn show_tooltip(
         show_floating_tooltip_placed(
             ctx,
             &ds.cs,
-            ds.el(),
-            ds.overlays,
             resp.rect,
             resp.id.with("ds_tip"),
             text,
@@ -571,8 +508,6 @@ pub fn show_tooltip_right(
         show_floating_tooltip_placed(
             ctx,
             &ds.cs,
-            ds.el(),
-            ds.overlays,
             resp.rect,
             resp.id.with("ds_tip"),
             text,
@@ -591,8 +526,6 @@ pub fn show_tooltip_below(
         show_floating_tooltip_placed(
             ctx,
             &ds.cs,
-            ds.el(),
-            ds.overlays,
             resp.rect,
             resp.id.with("ds_tip"),
             text,
@@ -783,7 +716,6 @@ pub fn show_popup_menu(
 
     let pass = ctx.cumulative_pass_nr();
     let bounds = ctx.content_rect().shrink(6.0);
-    let el = ds.el();
     let norm = normalize_menu_entries(entries);
     if norm.is_empty() {
         close_popup(ctx);
@@ -834,12 +766,8 @@ pub fn show_popup_menu(
     }
 
     let now = ctx.input(|i| i.time);
-    let dur = if matches!(el.motion_attack, MotionAttack::Instant) { 0.0 } else { 0.140_f32 };
-    let u = if dur <= 0.001 {
-        1.0
-    } else {
-        (((now - active.opened_at) as f32) / dur).clamp(0.0, 1.0)
-    };
+    let dur = 0.140_f32;
+    let u = (((now - active.opened_at) as f32) / dur).clamp(0.0, 1.0);
     if u < 1.0 {
         ctx.request_repaint();
     }
@@ -859,7 +787,7 @@ pub fn show_popup_menu(
         .fixed_pos(origin)
         .fade_in(false)
         .show(ctx, |ui| {
-            let actual_w = menu_width(ui, el, &norm, min_width);
+            let actual_w = menu_width(ui, &norm, min_width);
             if (actual_w - active.measured_w).abs() > 0.5 {
                 active.measured_w = actual_w;
                 ctx.request_repaint();
@@ -873,7 +801,7 @@ pub fn show_popup_menu(
             if alpha < 0.999 {
                 ui.multiply_opacity(alpha);
             }
-            let out = paint_menu_at(ui, &ds.cs, el, id, origin, min_width, &norm, active.kb_selected);
+            let out = paint_menu_at(ui, &ds.cs, id, origin, min_width, &norm, active.kb_selected);
             if clicked.is_none() {
                 clicked = out.clicked_id;
             }
@@ -936,12 +864,7 @@ mod tests {
         assert_eq!(light.file.sticky_separator, StickySeparator::ShadowAndRule);
         assert_eq!(dark.cs.contrast, Contrast::Standard);
         assert_eq!(light.cs.contrast, Contrast::Standard);
-        assert_eq!(dark.el().selection_border, SelectionBorder::None);
-        assert_eq!(dark.el().motion_attack, MotionAttack::Smooth);
-        assert_eq!(dark.el().stack_stagger, StackStagger::Relaxed);
         assert_eq!(dark.dnd.glow, DragGlowStyle::AmbientShadow);
-        assert_eq!(dark.el().file_icon_palette, FileIconPalette::Accent);
-        assert_eq!(light.el().file_icon_palette, FileIconPalette::Accent);
     }
 
     #[test]
@@ -1338,17 +1261,25 @@ mod tests {
     fn contrast_high_switches_secondary_buttons_to_bordered_and_poles_to_pure() {
         let ctx = Context::default();
 
+        use crate::components::foundation::overlay_host;
+
         crate::components::foundation::style::set_theme_contrast(&ctx, Contrast::Standard);
         let std_ds = DesktopDs::resolve(&ctx);
         assert_eq!(std_ds.cs.contrast, Contrast::Standard);
-        assert_eq!(std_ds.el().surface.border, SurfaceBorder::None);
-        assert_eq!(std_ds.el().selection_border, SelectionBorder::None);
+        assert_eq!(overlay_host::overlay_stroke(&std_ds.cs), egui::Stroke::NONE);
+        assert_eq!(
+            overlay_host::selection_stroke(&std_ds.cs, std_ds.cs.accent().border_strong),
+            egui::Stroke::NONE
+        );
 
         crate::components::foundation::style::set_theme_contrast(&ctx, Contrast::High);
         let hc_ds = DesktopDs::resolve(&ctx);
         assert_eq!(hc_ds.cs.contrast, Contrast::High);
-        assert_eq!(hc_ds.el().surface.border, SurfaceBorder::Hairline);
-        assert_eq!(hc_ds.el().selection_border, SelectionBorder::Crisp);
+        assert_ne!(overlay_host::overlay_stroke(&hc_ds.cs), egui::Stroke::NONE);
+        assert_ne!(
+            overlay_host::selection_stroke(&hc_ds.cs, hc_ds.cs.accent().border_strong),
+            egui::Stroke::NONE
+        );
 
         let hc_dark = DesktopDs::from_color_system(ColorSystem::derive_with_contrast(
             ThemeSeed::mnemonic(),
@@ -1356,7 +1287,7 @@ mod tests {
             Contrast::High,
         ));
         assert_eq!(hc_dark.cs.neutral.canvas, Color32::BLACK);
-        assert_eq!(hc_dark.el().surface.border, SurfaceBorder::Hairline);
+        assert_ne!(overlay_host::overlay_stroke(&hc_dark.cs), egui::Stroke::NONE);
 
         let hc_light = DesktopDs::from_color_system(ColorSystem::derive_with_contrast(
             ThemeSeed::mnemonic(),
@@ -1364,7 +1295,7 @@ mod tests {
             Contrast::High,
         ));
         assert_eq!(hc_light.cs.neutral.canvas, Color32::WHITE);
-        assert_eq!(hc_light.el().surface.border, SurfaceBorder::Hairline);
+        assert_ne!(overlay_host::overlay_stroke(&hc_light.cs), egui::Stroke::NONE);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Sidebar sync footer (`F1 · QuietAtRest`) & anchored Sync Popover built on
-//! Lockbook's Design System (`lb_ui::primitives::{button, status}`, `kit::overlays`,
+//! Lockbook's Design System (`lb_ui::primitives::{button, status}`, `overlay_host`,
 //! `lb_ui::tokens`).
 //!
 //! Usage bar stays inside the popover while healthy and surfaces above the
@@ -437,11 +437,13 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let hot = status_resp.hovered() || app.sync_footer.popover_open;
-    let hov_t = ui
-        .ctx()
-        .animate_bool_with_time(status_id.with("hov"), hot, ds.el().motion_attack.duration_secs());
+    let hov_t = ui.ctx().animate_bool_with_time(
+        status_id.with("hov"),
+        hot,
+        crate::components::foundation::overlay_host::HOVER_ATTACK_SECS,
+    );
 
-    let radius = ds.el().corner.control_radius(ROW_H);
+    let radius = lb_ui::tokens::Radii::control(ROW_H);
     let bg_fill = match raw {
         SyncIndicator::Offline => StatusTone::Warning.colors(&ds.cs).0,
         SyncIndicator::OutOfSpace | SyncIndicator::UpdateRequired | SyncIndicator::SyncError => {
@@ -581,25 +583,21 @@ fn show_sync_popover(
     usage_info: Option<&(String, String, f32)>, username: &str, tier_free: bool,
     offer_upgrade: bool, queue: &mut Vec<Action>,
 ) {
-    let el = ds.el();
-    let now = ctx.input(|i| i.time);
-    let motion = ds.overlays.motion;
-    let dur = motion.duration_secs(el);
-    let u = if dur <= 0.001 {
-        1.0
-    } else {
-        (((now - app.sync_footer.popover_opened_at) as f32) / dur).clamp(0.0, 1.0)
+    use crate::components::foundation::overlay_host::{
+        PAPER_ENTER_SECS, card_fill, overlay_shadow_shape, overlay_stroke, paper_enter_sample,
     };
+    let now = ctx.input(|i| i.time);
+    let u = (((now - app.sync_footer.popover_opened_at) as f32) / PAPER_ENTER_SECS).clamp(0.0, 1.0);
     if u < 1.0 {
         ctx.request_repaint();
     }
-    let (alpha, dy) = motion.enter_sample(u, 8.0);
+    let (alpha, dy) = paper_enter_sample(u, 8.0);
 
     let pop_w = (anchor_rect.width() - 16.0).clamp(236.0, 320.0);
     let pop_x = (anchor_rect.left() + 8.0)
         .min((ctx.content_rect().right() - pop_w - 8.0).max(8.0));
     let pad = 14.0;
-    let radius = el.corner.surface_radius();
+    let radius = lb_ui::tokens::Radii::SURFACE;
     let pop_id = Id::unique("shell_sync_popover");
 
     let area_resp = Area::new(pop_id)
@@ -841,18 +839,18 @@ fn show_sync_popover(
 
             // Paint unified Design System overlay shadow + surface + border underneath the frame.
             let card_rect = inner.response.rect;
-            let card_fill = el.surface.card_fill(&ds.cs);
-            let card_stroke = el.overlay_stroke(&ds.cs);
+            let fill = card_fill(&ds.cs);
+            let stroke = overlay_stroke(&ds.cs);
             let corners = egui::CornerRadius::same(radius.round() as u8);
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(card_rect, radius, &ds.cs),
-                egui::Shape::rect_filled(card_rect, corners, card_fill),
+                overlay_shadow_shape(card_rect, radius, &ds.cs),
+                egui::Shape::rect_filled(card_rect, corners, fill),
             ];
-            if card_stroke != Stroke::NONE {
+            if stroke != Stroke::NONE {
                 shapes.push(egui::Shape::rect_stroke(
                     card_rect,
                     corners,
-                    card_stroke,
+                    stroke,
                     egui::StrokeKind::Inside,
                 ));
             }

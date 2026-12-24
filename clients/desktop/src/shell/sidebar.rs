@@ -512,7 +512,7 @@ fn paint_smart_row(
     } else {
         FileRowState::Rest
     };
-    let mut row = FileRow::new(&ds.cs, ds.el(), ds.file, FileIcon::Note, label)
+    let mut row = FileRow::new(&ds.cs, ds.file, FileIcon::Note, label)
         .ground(ds.sidebar_ground())
         .glyph(icon)
         .state(state)
@@ -648,11 +648,11 @@ pub fn show_collapsed_rail(
                 ds.cs.accent().tint_fill
             };
             ui.painter()
-                .rect_filled(r_root, ds.el().corner.control_radius(btn_sz), fill);
+                .rect_filled(r_root, lb_ui::tokens::Radii::control(btn_sz), fill);
         } else if root_resp.hovered() {
             ui.painter().rect_filled(
                 r_root,
-                ds.el().corner.control_radius(btn_sz),
+                lb_ui::tokens::Radii::control(btn_sz),
                 ds.cs.neutral.fill_hover,
             );
         }
@@ -766,7 +766,7 @@ pub fn show_collapsed_rail(
             SurfaceGround::Tinted => ds.cs.accent().tint_fill,
         };
         ui.painter()
-            .rect_filled(dot_r, ds.el().corner.control_radius(btn_sz), hov_fill);
+            .rect_filled(dot_r, lb_ui::tokens::Radii::control(btn_sz), hov_fill);
     }
     if footer::is_syncing(app) {
         paint_spinner(
@@ -883,11 +883,6 @@ pub fn show_hover_drawer(
         pos2(screen.left() + drawer_w, screen.bottom()),
     );
 
-    let drawer_surface = ds::kit::elements::SurfaceStyle {
-        shadow: ds::kit::elements::SurfaceShadow::Ambient,
-        ..ds.el().surface
-    };
-
     // Flush full-height drawer (`left = 0`, square corners, 1px top & right hairlines)
     // on `Order::Middle`: above the workspace (`Background`), cleanly below titlebar,
     // popup menus, sync popover, and toasts (`Foreground`).
@@ -900,13 +895,17 @@ pub fn show_hover_drawer(
             ui.set_max_size(drawer_rect.size());
 
             // Soft rightward cast shadow on the drawer's own Middle layer using the DS
-            // surface shadow token so it never paints over Foreground popups or toasts.
+            // overlay shadow token so it never paints over Foreground popups or toasts.
             let shadow_clip = Rect::from_min_max(
                 drawer_rect.min,
                 pos2((drawer_rect.right() + 24.0).min(screen.right()), drawer_rect.bottom()),
             );
             let shadow_painter = ui.painter().with_clip_rect(shadow_clip);
-            drawer_surface.paint_shadow(&shadow_painter, drawer_rect, 0.0, &ds.cs);
+            shadow_painter.add(crate::components::foundation::overlay_host::overlay_shadow_shape(
+                drawer_rect,
+                0.0,
+                &ds.cs,
+            ));
 
             ui.set_clip_rect(drawer_rect);
             ui.painter().rect_filled(drawer_rect, 0.0, side_fill);

@@ -17,19 +17,20 @@ use workspace_rs::theme::palette_v2::Mode;
 use workspace_rs::workspace::ThreadBadge;
 
 use lb_ui::tokens::{
-    ColorSystem, Hue, Space, SurfaceGround, TextRole, Weight, lerp_color,
+    ColorSystem, Contrast, Hue, IconVariant, Radii, Space, SurfaceGround, TextRole, Weight,
+    lerp_color,
 };
 
+use crate::components::foundation::overlay_host::{
+    HOVER_ATTACK_SECS, MOTION_SETTLE_SECS, PRESS_ATTACK_SECS, card_fill, card_hover_fill,
+    card_stroke, paint_contact_shadow, paint_icon_centered, selection_stroke,
+    show_floating_tooltip,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 
 use super::chrome::AnimChannel;
-use super::elements::{
-    DesignElements, FolderIconStyle, PressFeel, SelectionBorder, SelectionSurface,
-    paint_icon_centered,
-};
 use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon, paint_thread_badge_dot};
 use lb_ui::primitives::status::Tone as StatusTone;
-use super::overlays::{OverlayStyle, show_floating_tooltip};
 
 /// Lightweight live collaborator entry painted in Lockbook's unified `O1` Live Ring Stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +102,8 @@ pub fn paint_presence_ring_avatar(
 /// Returns the horizontal width consumed (`0.0` when `peers` is empty).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_presence_ring_stack(
-    ui: &Ui, cs: &ColorSystem, el: DesignElements, overlays: OverlayStyle, right_x: f32, cy: f32,
-    radius: f32, peers: &[PresenceAvatar<'_>], ground: Color32, tooltip_id: Option<Id>,
+    ui: &Ui, cs: &ColorSystem, right_x: f32, cy: f32, radius: f32, peers: &[PresenceAvatar<'_>],
+    ground: Color32, tooltip_id: Option<Id>,
 ) -> f32 {
     if peers.is_empty() {
         return 0.0;
@@ -158,7 +159,7 @@ pub fn paint_presence_ring_stack(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            show_floating_tooltip(ui.ctx(), cs, el, overlays, stack_rect, tip_id, &tip, None);
+            show_floating_tooltip(ui.ctx(), cs, stack_rect, tip_id, &tip, None);
         }
     }
 
@@ -700,7 +701,7 @@ impl SidebarNav {
     }
 }
 
-/// File-representation & tree design tokens composed alongside [`DesignElements`].
+/// File-representation & tree design tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct FileStyle {
@@ -752,11 +753,10 @@ pub enum FileRowState {
 }
 
 /// Paint a vault file icon (`Folder`, `Note`, `Drawing`, `Image`, `Pdf`, `Code`)
-/// obeying both `DesignElements::folder_icon` (`Phosphor` vs `LayeredSvg`) and
-/// `file_icon_palette` (`Accent` vs `PerType`).
+/// using Lockbook's locked layered SVG Accent palette.
 pub fn paint_vault_icon(
-    ui: &mut Ui, center: Pos2, size: f32, icon: FileIcon, el: DesignElements, cs: &ColorSystem,
-    muted: bool, on_solid: Option<Color32>,
+    ui: &mut Ui, center: Pos2, size: f32, icon: FileIcon, cs: &ColorSystem, muted: bool,
+    on_solid: Option<Color32>,
 ) {
     if let Some(ink) = on_solid {
         paint_icon_centered(
@@ -764,37 +764,18 @@ pub fn paint_vault_icon(
             center,
             icon.phosphor_glyph(),
             (size - 1.0).max(12.0),
-            el.icon_style,
+            IconVariant::Regular,
             ink,
         );
         return;
     }
 
-    match el.folder_icon {
-        FolderIconStyle::Phosphor => {
-            let col = if muted {
-                cs.neutral.text_muted
-            } else {
-                icon.phosphor_color(cs, el.file_icon_palette)
-            };
-            paint_icon_centered(
-                ui.painter(),
-                center,
-                icon.phosphor_glyph(),
-                (size - 1.0).max(12.0),
-                el.icon_style,
-                col,
-            );
-        }
-        FolderIconStyle::TwoTone => {
-            let variant = if muted {
-                FileIconVariant::LayeredSvgNeutral
-            } else {
-                FileIconVariant::LayeredSvg
-            };
-            paint_file_icon(ui, center, size, icon, variant, el.file_icon_palette, cs);
-        }
-    }
+    let variant = if muted {
+        FileIconVariant::LayeredSvgNeutral
+    } else {
+        FileIconVariant::LayeredSvg
+    };
+    paint_file_icon(ui, center, size, icon, variant, cs);
 }
 
 /// Result of showing a [`FileRow`].
@@ -810,7 +791,6 @@ pub struct FileRowResponse {
 /// two-line with subtitle (Recents, Search, Link Completions, Static header).
 pub struct FileRow<'a> {
     cs: &'a ColorSystem,
-    el: DesignElements,
     file_style: FileStyle,
     ground: SurfaceGround,
     icon: FileIcon,
@@ -826,7 +806,6 @@ pub struct FileRow<'a> {
     sync_dot: Option<Color32>,
     thread_badge: ThreadBadge,
     presence_peers: &'a [PresenceAvatar<'a>],
-    overlays: OverlayStyle,
     /// `Some(expanded)` draws an interactive disclosure chevron; `None` omits it.
     chevron: Option<bool>,
     /// Reserve horizontal chevron gutter even when `chevron` is `None`, keeping
@@ -862,12 +841,10 @@ pub struct FileRow<'a> {
 
 impl<'a> FileRow<'a> {
     pub fn new(
-        cs: &'a ColorSystem, el: DesignElements, file_style: FileStyle, icon: FileIcon,
-        name: &'a str,
+        cs: &'a ColorSystem, file_style: FileStyle, icon: FileIcon, name: &'a str,
     ) -> Self {
         Self {
             cs,
-            el,
             file_style,
             ground: SurfaceGround::Chrome,
             icon,
@@ -881,7 +858,6 @@ impl<'a> FileRow<'a> {
             sync_dot: None,
             thread_badge: ThreadBadge::None,
             presence_peers: &[],
-            overlays: OverlayStyle::default(),
             chevron: None,
             reserve_chevron: false,
             indent_px: 0.0,
@@ -949,11 +925,6 @@ impl<'a> FileRow<'a> {
 
     pub fn presence_peers(mut self, peers: &'a [PresenceAvatar<'a>]) -> Self {
         self.presence_peers = peers;
-        self
-    }
-
-    pub fn overlays(mut self, overlays: OverlayStyle) -> Self {
-        self.overlays = overlays;
         self
     }
 
@@ -1053,9 +1024,8 @@ impl<'a> FileRow<'a> {
     /// headers paint continuously while never stealing hover or clicks).
     pub fn paint_at(self, ui: &mut Ui, rect: Rect, hit_rect: Rect) -> FileRowResponse {
         let cs = self.cs;
-        let el = self.el;
         let h = rect.height();
-        let radius = el.corner.control_radius(h.min(32.0));
+        let radius = Radii::control(h.min(32.0));
         let interactive = self.interactive && self.state != FileRowState::Disabled;
 
         let id = self
@@ -1151,17 +1121,9 @@ impl<'a> FileRow<'a> {
             .ctx()
             .data(|d| d.get_temp::<AnimChannel>(press_id).unwrap_or_default());
         let h_target = if hovered || pressed { 1.0 } else { 0.0 };
-        let h_dur = if h_target > 0.5 {
-            el.motion_attack.duration_secs()
-        } else {
-            el.motion_settle.duration_secs()
-        };
+        let h_dur = if h_target > 0.5 { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS };
         let p_target = if pressed { 1.0 } else { 0.0 };
-        let p_dur = if pressed {
-            el.motion_attack.press_duration_secs()
-        } else {
-            el.motion_settle.duration_secs()
-        };
+        let p_dur = if pressed { PRESS_ATTACK_SECS } else { MOTION_SETTLE_SECS };
         let (hover_t, mh) = hch.step(h_target, now, h_dur);
         let (press_t, mp) = pch.step(p_target, now, p_dur);
         if mh || mp {
@@ -1172,19 +1134,12 @@ impl<'a> FileRow<'a> {
             d.insert_temp(press_id, pch);
         });
 
-        let (paint_rect, press_dy) = if press_t > 0.005 {
-            match el.press_feel {
-                PressFeel::ColorOnly => (rect, 0.0),
-                PressFeel::Settle => (rect, 0.5 * press_t),
-                PressFeel::MicroScale => (rect.shrink(0.5 * press_t), 0.0),
-            }
-        } else {
-            (rect, 0.0)
-        };
-        let paint_r = (radius - (rect.height() - paint_rect.height()) * 0.5).max(1.0);
+        let paint_rect = rect;
+        let press_dy = 0.0_f32;
+        let paint_r = radius.max(1.0);
         let eng = hover_t.max(press_t);
 
-        // 3. Resolve colors for state × ground × selection tokens
+        // 3. Resolve colors for state × ground × locked selection tokens
         let neu = cs.neutral;
         let acc = cs.accent();
         let (hov_neutral, act_neutral) = match self.ground {
@@ -1196,17 +1151,9 @@ impl<'a> FileRow<'a> {
             SurfaceGround::Tinted => (acc.tint_fill, acc.tint_hover),
         };
 
-        let sel_border = |neutral: bool| match el.selection_border {
-            SelectionBorder::None => Stroke::NONE,
-            SelectionBorder::Subtle => Stroke::new(
-                1.0,
-                if neutral {
-                    lerp_color(neu.border_subtle, neu.border, eng)
-                } else {
-                    acc.border
-                },
-            ),
-            SelectionBorder::Crisp => Stroke::new(
+        let sel_border = |neutral: bool| match cs.contrast {
+            Contrast::Standard => Stroke::NONE,
+            Contrast::High => Stroke::new(
                 1.0,
                 if neutral {
                     lerp_color(neu.border, neu.border_strong, eng)
@@ -1217,7 +1164,6 @@ impl<'a> FileRow<'a> {
         };
 
         let mut left_rail = false;
-        let mut solid_icon_ink: Option<Color32> = None;
 
         let (fill, stroke, title_col, sub_col, meta_col) = match self.state {
             FileRowState::Disabled => (
@@ -1235,32 +1181,11 @@ impl<'a> FileRow<'a> {
                 };
                 (fill, Stroke::NONE, neu.text_primary, neu.text_secondary, neu.text_muted)
             }
-            FileRowState::SelectedFocused => match el.selection_surface {
-                SelectionSurface::AccentTint => {
-                    let base = lerp_color(acc.tint_fill, acc.tint_hover, hover_t);
-                    let fill = lerp_color(base, acc.tint_active, press_t);
-                    (fill, sel_border(false), acc.ink, acc.ink, acc.ink)
-                }
-                SelectionSurface::NeutralStep => {
-                    let rest = match self.ground {
-                        SurfaceGround::Chrome | SurfaceGround::Elevated => neu.fill_hover,
-                        SurfaceGround::Canvas => neu.fill,
-                        SurfaceGround::Tinted => acc.tint_hover,
-                    };
-                    let base = lerp_color(rest, neu.fill_active, hover_t * 0.6);
-                    let fill = lerp_color(base, neu.fill_active, press_t);
-                    (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_secondary)
-                }
-                SelectionSurface::AccentSolid => {
-                    let base = acc.solid;
-                    let hov = acc.solid_hover;
-                    let act = acc.solid_active;
-                    let fill = lerp_color(lerp_color(base, hov, hover_t), act, press_t);
-                    solid_icon_ink = Some(acc.on_solid);
-                    let sub = acc.on_solid.gamma_multiply(0.76);
-                    (fill, Stroke::NONE, acc.on_solid, sub, sub)
-                }
-            },
+            FileRowState::SelectedFocused => {
+                let base = lerp_color(acc.tint_fill, acc.tint_hover, hover_t);
+                let fill = lerp_color(base, acc.tint_active, press_t);
+                (fill, sel_border(false), acc.ink, acc.ink, acc.ink)
+            }
             FileRowState::SelectedUnfocused => match self.file_style.unfocused_selection {
                 UnfocusedSelection::NeutralWash => {
                     let rest = match self.ground {
@@ -1289,18 +1214,11 @@ impl<'a> FileRow<'a> {
                     );
                     (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_muted)
                 }
-                UnfocusedSelection::KeepAccent => match el.selection_surface {
-                    SelectionSurface::AccentTint | SelectionSurface::AccentSolid => {
-                        let base = lerp_color(acc.tint_fill, acc.tint_hover, hover_t);
-                        let fill = lerp_color(base, acc.tint_active, press_t);
-                        (fill, sel_border(false), acc.ink, acc.ink, acc.ink)
-                    }
-                    SelectionSurface::NeutralStep => {
-                        let base = lerp_color(neu.fill, neu.fill_hover, hover_t);
-                        let fill = lerp_color(base, neu.fill_active, press_t);
-                        (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_secondary)
-                    }
-                },
+                UnfocusedSelection::KeepAccent => {
+                    let base = lerp_color(acc.tint_fill, acc.tint_hover, hover_t);
+                    let fill = lerp_color(base, acc.tint_active, press_t);
+                    (fill, sel_border(false), acc.ink, acc.ink, acc.ink)
+                }
             },
             FileRowState::ContextTarget => {
                 let fill = if eng <= 0.001 {
@@ -1369,7 +1287,7 @@ impl<'a> FileRow<'a> {
                 pos2(x + chevron_w * 0.5 - 1.0, cy),
                 glyph,
                 12.0,
-                el.icon_style,
+                IconVariant::Regular,
                 meta_col,
             );
             x += chevron_w + 2.0;
@@ -1392,8 +1310,8 @@ impl<'a> FileRow<'a> {
                 pos2(x + icon_sz * 0.5, cy),
                 glyph,
                 icon_sz - 1.5,
-                el.icon_active.resolve(el.icon_style, selected),
-                solid_icon_ink.unwrap_or(if selected { title_col } else { meta_col }),
+                if selected { IconVariant::Duotone } else { IconVariant::Regular },
+                if selected { title_col } else { meta_col },
             );
         } else {
             let icon_center = pos2(x + icon_sz * 0.5, cy);
@@ -1402,10 +1320,9 @@ impl<'a> FileRow<'a> {
                 icon_center,
                 icon_sz,
                 self.icon.with_open(self.chevron == Some(true)),
-                el,
                 cs,
                 self.state == FileRowState::Disabled || self.dimmed,
-                solid_icon_ink,
+                None,
             );
             if self.thread_badge != ThreadBadge::None {
                 let base_ground = self.ground.fill(cs);
@@ -1437,18 +1354,13 @@ impl<'a> FileRow<'a> {
                 let is_active = self.active_hover_action == Some(*idx);
                 if *a_hov || is_active {
                     let hov_fill = match self.state {
-                        FileRowState::SelectedFocused
-                            if el.selection_surface == SelectionSurface::AccentSolid =>
-                        {
-                            acc.on_solid.gamma_multiply(0.18)
-                        }
                         FileRowState::SelectedFocused | FileRowState::DropTarget => {
                             acc.tint_active
                         }
                         _ => neu.fill_active,
                     };
                     ui.painter()
-                        .rect_filled(*ar, el.corner.control_radius(action_vis), hov_fill);
+                        .rect_filled(*ar, Radii::control(action_vis), hov_fill);
                 }
                 let glyph = self.hover_actions[*idx];
                 let is_tinted = matches!(self.hover_action_tint, Some((ti, _)) if ti == *idx);
@@ -1462,7 +1374,7 @@ impl<'a> FileRow<'a> {
                     ar.center(),
                     glyph,
                     14.0,
-                    el.icon_active.resolve(el.icon_style, is_tinted),
+                    if is_tinted { IconVariant::Duotone } else { IconVariant::Regular },
                     action_ink,
                 );
                 right_edge = right_edge.min(ar.left() - 6.0);
@@ -1498,8 +1410,6 @@ impl<'a> FileRow<'a> {
                 let pw = paint_presence_ring_stack(
                     ui,
                     cs,
-                    el,
-                    self.overlays,
                     right_edge,
                     cy,
                     7.0,
@@ -1562,7 +1472,7 @@ impl<'a> FileRow<'a> {
                     pos2(sh_x, cy),
                     phosphor::USERS,
                     14.0,
-                    el.icon_style,
+                    IconVariant::Regular,
                     meta_col,
                 );
                 right_edge -= 20.0;
@@ -1574,7 +1484,7 @@ impl<'a> FileRow<'a> {
                     pos2(pin_x, cy),
                     phosphor::PUSH_PIN,
                     13.0,
-                    el.icon_active.resolve(el.icon_style, true),
+                    IconVariant::Duotone,
                     meta_col,
                 );
                 right_edge -= 18.0;
@@ -1640,7 +1550,6 @@ impl<'a> FileRow<'a> {
 /// Compact Pinned file chip (2-column sidebar pin strip, matching `pins.rs`).
 pub struct FileChip<'a> {
     cs: &'a ColorSystem,
-    el: DesignElements,
     file_style: FileStyle,
     icon: FileIcon,
     name: &'a str,
@@ -1651,10 +1560,9 @@ pub struct FileChip<'a> {
 
 impl<'a> FileChip<'a> {
     pub fn new(
-        cs: &'a ColorSystem, el: DesignElements, file_style: FileStyle, icon: FileIcon,
-        name: &'a str,
+        cs: &'a ColorSystem, file_style: FileStyle, icon: FileIcon, name: &'a str,
     ) -> Self {
-        Self { cs, el, file_style, icon, name, folder: None, selected: false, id_salt: None }
+        Self { cs, file_style, icon, name, folder: None, selected: false, id_salt: None }
     }
 
     pub fn folder(mut self, folder: &'a str) -> Self {
@@ -1674,9 +1582,8 @@ impl<'a> FileChip<'a> {
 
     pub fn show(self, ui: &mut Ui, width: f32) -> Response {
         let cs = self.cs;
-        let el = self.el;
         let h: f32 = if self.folder.is_some() { 44.0 } else { 34.0 };
-        let radius = el.corner.control_radius(h.min(34.0));
+        let radius = Radii::control(h.min(34.0));
         let id = self
             .id_salt
             .unwrap_or_else(|| ui.make_persistent_id(("ds_file_chip", self.name, self.icon)));
@@ -1699,20 +1606,12 @@ impl<'a> FileChip<'a> {
         let (hover_t, mh) = hch.step(
             if hovered || pressed { 1.0 } else { 0.0 },
             now,
-            if hovered || pressed {
-                el.motion_attack.duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if hovered || pressed { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         let (press_t, mp) = pch.step(
             if pressed { 1.0 } else { 0.0 },
             now,
-            if pressed {
-                el.motion_attack.press_duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if pressed { PRESS_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         ui.ctx().data_mut(|d| {
             d.insert_temp(id.with("h"), hch);
@@ -1722,67 +1621,25 @@ impl<'a> FileChip<'a> {
             ui.ctx().request_repaint();
         }
 
-        let (paint_rect, press_dy) = if press_t > 0.005 {
-            match el.press_feel {
-                PressFeel::ColorOnly => (rect, 0.0),
-                PressFeel::Settle => (rect, 0.5 * press_t),
-                PressFeel::MicroScale => (rect.shrink(0.5 * press_t), 0.0),
-            }
-        } else {
-            (rect, 0.0)
-        };
-        let paint_r = (radius - (rect.height() - paint_rect.height()) * 0.5).max(1.0);
+        let paint_rect = rect;
+        let paint_r = radius.max(1.0);
         let eng = hover_t.max(press_t);
 
-        el.surface
-            .paint_shadow(ui.painter(), paint_rect, paint_r, cs);
+        paint_contact_shadow(ui.painter(), paint_rect, paint_r, cs);
 
         let neu = cs.neutral;
         let acc = cs.accent();
-        let mut solid_icon_ink = None;
         let (fill, stroke, title_col, sub_col) = if self.selected {
-            match el.selection_surface {
-                SelectionSurface::AccentTint => (
-                    lerp_color(
-                        lerp_color(acc.tint_fill, acc.tint_hover, hover_t),
-                        acc.tint_active,
-                        press_t,
-                    ),
-                    match el.selection_border {
-                        SelectionBorder::None => Stroke::NONE,
-                        SelectionBorder::Subtle => Stroke::new(1.0, acc.border),
-                        SelectionBorder::Crisp => Stroke::new(1.0, acc.border_strong),
-                    },
-                    acc.ink,
-                    acc.ink,
+            (
+                lerp_color(
+                    lerp_color(acc.tint_fill, acc.tint_hover, hover_t),
+                    acc.tint_active,
+                    press_t,
                 ),
-                SelectionSurface::NeutralStep => (
-                    lerp_color(
-                        lerp_color(neu.fill_hover, neu.fill_active, hover_t * 0.6),
-                        neu.fill_active,
-                        press_t,
-                    ),
-                    match el.selection_border {
-                        SelectionBorder::None => Stroke::NONE,
-                        SelectionBorder::Subtle => Stroke::new(1.0, neu.border_subtle),
-                        SelectionBorder::Crisp => Stroke::new(1.0, neu.border),
-                    },
-                    neu.text_primary,
-                    neu.text_secondary,
-                ),
-                SelectionSurface::AccentSolid => {
-                    let base = acc.solid;
-                    let hov = acc.solid_hover;
-                    let act = acc.solid_active;
-                    solid_icon_ink = Some(acc.on_solid);
-                    (
-                        lerp_color(lerp_color(base, hov, hover_t), act, press_t),
-                        Stroke::NONE,
-                        acc.on_solid,
-                        acc.on_solid.gamma_multiply(0.76),
-                    )
-                }
-            }
+                selection_stroke(cs, acc.border_strong),
+                acc.ink,
+                acc.ink,
+            )
         } else {
             let rest = match cs.mode {
                 Mode::Light => neu.canvas,
@@ -1798,7 +1655,7 @@ impl<'a> FileChip<'a> {
             };
             let fill = lerp_color(lerp_color(rest, hov, hover_t), act, press_t);
             let bdr = lerp_color(neu.border_subtle, neu.border, eng);
-            (fill, el.surface.stroke(bdr), neu.text_primary, neu.text_muted)
+            (fill, card_stroke(cs, bdr), neu.text_primary, neu.text_muted)
         };
 
         ui.painter().rect_filled(paint_rect, paint_r, fill);
@@ -1808,17 +1665,16 @@ impl<'a> FileChip<'a> {
         }
 
         let mut x = paint_rect.left() + Space::S8.pts();
-        let cy = paint_rect.center().y + press_dy;
+        let cy = paint_rect.center().y;
         let icon_sz = 16.5;
         paint_vault_icon(
             ui,
             pos2(x + icon_sz * 0.5, cy),
             icon_sz,
             self.icon,
-            el,
             cs,
             false,
-            solid_icon_ink,
+            None,
         );
         x += icon_sz + 7.0;
 
@@ -1880,7 +1736,6 @@ impl<'a> FileChip<'a> {
 /// Folder Home / Embedded file card representation on Canvas ground.
 pub struct FileCard<'a> {
     cs: &'a ColorSystem,
-    el: DesignElements,
     file_style: FileStyle,
     icon: FileIcon,
     name: &'a str,
@@ -1893,12 +1748,11 @@ pub struct FileCard<'a> {
 
 impl<'a> FileCard<'a> {
     pub fn new(
-        cs: &'a ColorSystem, el: DesignElements, file_style: FileStyle, icon: FileIcon,
-        name: &'a str, excerpt: &'a str, footer_meta: &'a str,
+        cs: &'a ColorSystem, file_style: FileStyle, icon: FileIcon, name: &'a str,
+        excerpt: &'a str, footer_meta: &'a str,
     ) -> Self {
         Self {
             cs,
-            el,
             file_style,
             icon,
             name,
@@ -1927,8 +1781,7 @@ impl<'a> FileCard<'a> {
 
     pub fn show(self, ui: &mut Ui, width: f32, height: f32) -> Response {
         let cs = self.cs;
-        let el = self.el;
-        let radius = el.corner.surface_radius();
+        let radius = Radii::SURFACE;
         let id = self
             .id_salt
             .unwrap_or_else(|| ui.make_persistent_id(("ds_file_card", self.name, self.icon)));
@@ -1951,20 +1804,12 @@ impl<'a> FileCard<'a> {
         let (hover_t, mh) = hch.step(
             if hovered || pressed { 1.0 } else { 0.0 },
             now,
-            if hovered || pressed {
-                el.motion_attack.duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if hovered || pressed { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         let (press_t, mp) = pch.step(
             if pressed { 1.0 } else { 0.0 },
             now,
-            if pressed {
-                el.motion_attack.press_duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if pressed { PRESS_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         ui.ctx().data_mut(|d| {
             d.insert_temp(id.with("h"), hch);
@@ -1974,55 +1819,34 @@ impl<'a> FileCard<'a> {
             ui.ctx().request_repaint();
         }
 
-        let (paint_rect, press_dy) = if press_t > 0.005 {
-            match el.press_feel {
-                PressFeel::ColorOnly => (rect, 0.0),
-                PressFeel::Settle => (rect, 0.5 * press_t),
-                PressFeel::MicroScale => (rect.shrink(0.6 * press_t), 0.0),
-            }
-        } else {
-            (rect, 0.0)
-        };
-        let paint_r = (radius - (rect.height() - paint_rect.height()) * 0.5).max(1.0);
+        let paint_rect = rect;
+        let paint_r = radius.max(1.0);
         let eng = hover_t.max(press_t);
 
-        el.surface
-            .paint_shadow(ui.painter(), paint_rect, paint_r, cs);
+        paint_contact_shadow(ui.painter(), paint_rect, paint_r, cs);
 
         let neu = cs.neutral;
         let acc = cs.accent();
-        let rest_fill = el.surface.card_fill(cs);
-        let hov_fill = el.surface.card_hover_fill(cs);
+        let rest_fill = card_fill(cs);
+        let hov_fill = card_hover_fill(cs);
         let act_fill = match cs.mode {
             Mode::Light => neu.fill,
             Mode::Dark => neu.fill_hover,
         };
         let fill = if self.selected {
-            match el.selection_surface {
-                SelectionSurface::AccentTint | SelectionSurface::AccentSolid => lerp_color(
-                    lerp_color(acc.tint_bg, acc.tint_fill, hover_t),
-                    acc.tint_hover,
-                    press_t,
-                ),
-                SelectionSurface::NeutralStep => lerp_color(
-                    lerp_color(neu.fill, neu.fill_hover, hover_t),
-                    neu.fill_active,
-                    press_t,
-                ),
-            }
+            lerp_color(
+                lerp_color(acc.tint_bg, acc.tint_fill, hover_t),
+                acc.tint_hover,
+                press_t,
+            )
         } else {
             lerp_color(lerp_color(rest_fill, hov_fill, hover_t), act_fill, press_t)
         };
 
         let stroke = if self.selected {
-            match el.selection_border {
-                SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, acc.border),
-                SelectionBorder::Crisp => Stroke::new(1.0, acc.border_strong),
-            }
+            selection_stroke(cs, acc.border_strong)
         } else {
-            el.surface
-                .stroke(lerp_color(neu.border_subtle, neu.border, eng))
+            card_stroke(cs, lerp_color(neu.border_subtle, neu.border, eng))
         };
 
         ui.painter().rect_filled(paint_rect, paint_r, fill);
@@ -2034,7 +1858,7 @@ impl<'a> FileCard<'a> {
         let pad = Space::S12.pts();
         let inner_w = (paint_rect.width() - pad * 2.0).max(40.0);
         let x0 = paint_rect.left() + pad;
-        let top_cy = paint_rect.top() + pad + 9.0 + press_dy;
+        let top_cy = paint_rect.top() + pad + 9.0;
 
         // Top header: icon + formatted name
         let icon_sz = 18.0;
@@ -2043,7 +1867,6 @@ impl<'a> FileCard<'a> {
             pos2(x0 + icon_sz * 0.5, top_cy),
             icon_sz,
             self.icon,
-            el,
             cs,
             false,
             None,
@@ -2101,7 +1924,7 @@ impl<'a> FileCard<'a> {
         );
 
         // Footer metadata + optional share mark
-        let foot_y = paint_rect.bottom() - pad + press_dy;
+        let foot_y = paint_rect.bottom() - pad;
         let f_sh = prepare_custom(
             ui.ctx(),
             self.footer_meta,
@@ -2119,7 +1942,7 @@ impl<'a> FileCard<'a> {
                 pos2(paint_rect.right() - pad - 6.0, foot_y - 4.0),
                 phosphor::USERS,
                 13.5,
-                el.icon_style,
+                IconVariant::Regular,
                 neu.text_muted,
             );
         }

@@ -11,10 +11,8 @@ use crate::components::domain::{folder_view, object_bar};
 use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize};
 use lb_ui::tokens::Weight;
 
-use crate::components::ds::{
-    self, DesktopDs,
-    kit::elements::paint_icon_centered,
-};
+use crate::components::ds::{self, DesktopDs};
+use crate::components::foundation::overlay_host::paint_icon_centered;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{activated, measure_button, show_button_at};
 use crate::components::{STROKE_HAIRLINE, Theme, ThemeExt, claim, phosphor, place_at};
@@ -596,7 +594,7 @@ fn maybe_paint_archived_banner(
         pos2(icon_x, cy),
         icon_glyph,
         14.0,
-        ds.el().icon_style,
+        lb_ui::tokens::IconVariant::Regular,
         icon_ink,
     );
     let text_x = rect.left() + pad_x + 22.0;

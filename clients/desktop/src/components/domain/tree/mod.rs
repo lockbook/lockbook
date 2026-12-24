@@ -460,7 +460,7 @@ fn finish_tree_drop(
             drop_action = Some(DropAction::MoveInto(name));
             commit_parent = Some(parent);
 
-            let radius = ds.el().corner.control_radius(ds.file.density.single_height());
+            let radius = lb_ui::tokens::Radii::control(ds.file.density.single_height());
             if let Some(group) = drop_group_outline(
                 flat,
                 geom,
@@ -471,7 +471,7 @@ fn finish_tree_drop(
                 content_pad,
             ) {
                 let p = ui.painter().with_clip_rect(clip);
-                paint_drop_container(&p, group, radius, &ds.cs, ds.el(), ds.dnd, true, true, true);
+                paint_drop_container(&p, group, radius, &ds.cs, ds.dnd, true, true, true);
             }
         }
         Some(ResolvedDrop::Forbidden(msg)) => {
@@ -508,7 +508,6 @@ fn finish_tree_drop(
                 paint_drag_preview_card(
                     ui,
                     &drag_ds.cs,
-                    ds.el(),
                     ds.dnd,
                     &drag_payload,
                     drop_action.as_ref(),
@@ -754,7 +753,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     let guide_alpha = indent_guide_hover_alpha(
         ui.ctx(),
         ui.make_persistent_id("shell_tree_indent_guides"),
-        ds.el(),
         ds.file,
         tree_hovered,
     );
@@ -762,7 +760,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     let vout = paint_sticky_viewport_kb(
         ui,
         &ds.cs,
-        ds.el(),
         ds.file,
         "shell_tree_scroll",
         band_w,
@@ -1070,7 +1067,7 @@ fn paint_row(
         .iter()
         .map(|(u, editing)| ds::kit::file_row::PresenceAvatar { username: u.as_str(), editing: *editing })
         .collect();
-    let mut fr = FileRow::new(&row_ds.cs, ds.el(), ds.file, icon, &name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.file, icon, &name)
         .ground(ds.sidebar_ground())
         .indent(indent_px)
         .content_inset(rctx.content_inset)
@@ -1079,7 +1076,6 @@ fn paint_row(
         .sync_dot(sync_dot)
         .thread_badge(thread_badge)
         .presence_peers(&avatars)
-        .overlays(ds.overlays)
         .state(row_state)
         .draggable(!is_root)
         .dimmed(is_dragged)

@@ -10,9 +10,10 @@ use egui::{
 use lb_ui::containers::overlay::option_list;
 use lb_ui::controls::value::switch as lb_switch;
 use lb_ui::primitives::checkbox::{CheckState, Props as CheckboxProps};
-use lb_ui::tokens::{Ink, TextRole, Weight};
+use lb_ui::tokens::{Ink, Radii, TextRole, Weight};
 
 use crate::components::ds::DesktopDs;
+use crate::components::foundation::overlay_host::{card_fill, card_stroke, contact_shadow_shape};
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::foundation::ui_host::{
     show_checkbox, show_segmented, show_select, show_switch,
@@ -68,11 +69,10 @@ pub fn toggle(ui: &mut Ui, _t: &Theme, on: &mut bool) -> Response {
 
 // ── Group / section ─────────────────────────────────────────────────────────
 
-/// Design System settings group card (`el.surface.card_fill` + subtle hairline).
+/// Design System settings group card (`card_fill` + Contact shadow + High Contrast hairline).
 pub fn form_group(ui: &mut Ui, _t: &Theme, add: impl FnOnce(&mut Ui)) -> Response {
     let ds = DesktopDs::resolve(ui.ctx());
-    let el = ds.el();
-    let radius = el.corner.surface_radius();
+    let radius = Radii::SURFACE;
     let corners = CornerRadius::same(radius.round() as u8);
     let bg_idx = ui.painter().add(Shape::Noop);
     let resp = egui::Frame::new()
@@ -89,11 +89,11 @@ pub fn form_group(ui: &mut Ui, _t: &Theme, add: impl FnOnce(&mut Ui)) -> Respons
         })
         .response;
     let rect = resp.rect;
-    let card_fill = el.surface.card_fill(&ds.cs);
-    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle);
+    let fill = card_fill(&ds.cs);
+    let stroke = card_stroke(&ds.cs, ds.cs.neutral.border_subtle);
     let mut shapes = vec![
-        el.surface.shadow_shape(rect, radius, &ds.cs),
-        Shape::rect_filled(rect, corners, card_fill),
+        contact_shadow_shape(rect, radius, &ds.cs),
+        Shape::rect_filled(rect, corners, fill),
     ];
     if stroke != Stroke::NONE {
         shapes.push(Shape::rect_stroke(rect, corners, stroke, StrokeKind::Inside));

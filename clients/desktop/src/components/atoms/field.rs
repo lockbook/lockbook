@@ -147,7 +147,7 @@ impl<'a> Field<'a> {
             })
         });
 
-        let mut inp = TextInput::new(&ds.cs, ds.el(), ds.input, self.text)
+        let mut inp = TextInput::new(&ds.cs, ds.input, self.text)
             .id(host)
             .size(InputSize::Default)
             .ground(SurfaceGround::Canvas)

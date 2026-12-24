@@ -28,6 +28,10 @@ use crate::components::ds::{
     self, DesktopDs,
     kit::file_icons::{FileIconVariant, paint_file_icon},
 };
+use crate::components::foundation::overlay_host::{
+    card_fill, overlay_shadow_shape, overlay_stroke, paint_icon_centered,
+};
+use lb_ui::tokens::{IconVariant, Radii};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{activated, measure_button, show_button_at};
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor};
@@ -449,7 +453,6 @@ pub fn show_local_file(
 
     let mut x = rect.left() + h_pad;
     let max_right = (right_x - 4.0).max(x + 40.0);
-    let el = ds.el();
 
     let leaf_sh = prepare_custom(
         ui.ctx(),
@@ -488,12 +491,12 @@ pub fn show_local_file(
             );
             x += par_w;
 
-            ds::kit::elements::paint_icon_centered(
+            paint_icon_centered(
                 ui.painter(),
                 pos2(x + sep_w * 0.5, cy),
                 phosphor::CARET_RIGHT,
                 11.0,
-                el.icon_style,
+                IconVariant::Regular,
                 ds.cs.neutral.text_muted,
             );
             x += sep_w;
@@ -591,7 +594,6 @@ fn paint_breadcrumbs(
     let mut x = bounds.left();
     let cy = bounds.center().y;
     let sep_w = 15.0;
-    let el = ds.el();
     let compact_root = crumbs.len() > 1;
 
     // Middle-elide intermediate ancestor segments when the trail would otherwise
@@ -656,12 +658,12 @@ fn paint_breadcrumbs(
             if x + sep_w > bounds.right() {
                 break;
             }
-            ds::kit::elements::paint_icon_centered(
+            paint_icon_centered(
                 ui.painter(),
                 pos2(x + sep_w * 0.5, cy),
                 phosphor::CARET_RIGHT,
                 11.0,
-                el.icon_style,
+                IconVariant::Regular,
                 ds.cs.neutral.text_muted,
             );
             x += sep_w;
@@ -689,7 +691,7 @@ fn paint_breadcrumbs(
             );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                let r = el.corner.control_radius(BAR_BTN_H).round() as u8;
+                let r = Radii::control(BAR_BTN_H).round() as u8;
                 ui.painter()
                     .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.fill_hover);
             }
@@ -751,7 +753,6 @@ fn paint_breadcrumbs(
                         |ui| {
                             crate::components::ds::kit::input::TextInput::new(
                                 &ds.cs,
-                                el,
                                 ds.input,
                                 &mut ren.stem,
                             )
@@ -803,7 +804,7 @@ fn paint_breadcrumbs(
         };
         if clickable && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let r = el.corner.control_radius(BAR_BTN_H).round() as u8;
+            let r = Radii::control(BAR_BTN_H).round() as u8;
             ui.painter()
                 .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.fill_hover);
         }
@@ -813,12 +814,12 @@ fn paint_breadcrumbs(
             ds::paint_lockbook_mark(ui, global_ds, pos2(tx + 8.0, cy - 0.5), 17.0, false);
             tx += icon_reserve;
         } else if let Some(glyph) = seg.leading_icon {
-            ds::kit::elements::paint_icon_centered(
+            paint_icon_centered(
                 ui.painter(),
                 pos2(tx + 7.0, cy),
                 glyph,
                 14.0,
-                el.icon_style,
+                IconVariant::Regular,
                 ds.cs.neutral.text_secondary,
             );
             tx += icon_reserve;
@@ -1335,9 +1336,8 @@ fn show_info_popover(
     let left = (anchor.x - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
     let top = anchor.y.clamp(screen.top() + 8.0, (screen.bottom() - 260.0).max(8.0));
 
-    let el = ds.el();
-    let card_fill = el.surface.card_fill(&ds.cs);
-    let pop_radius = el.corner.surface_radius();
+    let fill = card_fill(&ds.cs);
+    let pop_radius = Radii::SURFACE;
 
     let area_resp = Area::new(Id::unique("shell_object_info_popover_area"))
         .order(Order::Foreground)
@@ -1367,7 +1367,7 @@ fn show_info_popover(
                 // 3) Aligned 28pt Key-Value Property Rows (`74pt` fixed muted left key `12pt`,
                 //    crisp aligned value `12.5pt`).
                 paint_popover_location_row(ui, ds, meta, id, inner_w, queue);
-                paint_popover_sharing_row(ui, ds, meta, id, inner_w, card_fill, queue);
+                paint_popover_sharing_row(ui, ds, meta, id, inner_w, fill, queue);
                 if !meta.is_root {
                     paint_popover_color_row(ui, ds, id, meta, inner_w, queue);
                 }
@@ -1381,10 +1381,10 @@ fn show_info_popover(
 
             let pop_rect = inner.response.rect;
             let corners = CornerRadius::same(pop_radius.round() as u8);
-            let card_stroke = el.overlay_stroke(&ds.cs);
+            let card_stroke = overlay_stroke(&ds.cs);
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
-                egui::Shape::rect_filled(pop_rect, corners, card_fill),
+                overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
+                egui::Shape::rect_filled(pop_rect, corners, fill),
             ];
             if card_stroke != Stroke::NONE {
                 shapes.push(egui::Shape::rect_stroke(
@@ -1458,7 +1458,6 @@ fn paint_popover_identity(
 
     let total_h = (title_h + 2.0 + 16.0).max(38.0);
     let (rect, _) = ui.allocate_exact_size(vec2(inner_w, total_h), Sense::hover());
-    let el = ds.el();
 
     // Leading 22pt layered file icon (or Lockbook mark for Root), optically centered on header.
     let icon_center = pos2(rect.left() + 11.0, rect.top() + 19.0);
@@ -1472,7 +1471,6 @@ fn paint_popover_identity(
             22.0,
             icon,
             FileIconVariant::LayeredSvg,
-            el.file_icon_palette,
             &ds.cs,
         );
     }
@@ -1503,16 +1501,16 @@ fn paint_popover_identity(
         ui.interact(copy_r, ui.scope_id().with(("info_copy_link", id)), Sense::click());
     if copy_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let rad = el.corner.control_radius(copy_btn_sz).round() as u8;
+        let rad = Radii::control(copy_btn_sz).round() as u8;
         ui.painter()
             .rect_filled(copy_r, CornerRadius::same(rad), ds.cs.neutral.fill_hover);
     }
-    ds::kit::elements::paint_icon_centered(
+    paint_icon_centered(
         ui.painter(),
         copy_r.center(),
         phosphor::LINK_SIMPLE,
         15.0,
-        el.icon_style,
+        IconVariant::Regular,
         if copy_resp.hovered() {
             ds.cs.neutral.text_primary
         } else {
@@ -1668,8 +1666,8 @@ fn build_stat_cells(meta: &ObjectMeta, stats: Option<&InfoStats>) -> (Vec<StatCe
 /// cleanly off the popover's `card_fill` in both Light (`subtle_bg` on `app_bg`)
 /// and Dark (`ui_bg` on `subtle_bg`) modes.
 fn popover_stat_bar_fill(ds: &DesktopDs) -> Color32 {
-    let card_fill = ds.el().surface.card_fill(&ds.cs);
-    if card_fill == ds.cs.neutral.subtle {
+    let fill = card_fill(&ds.cs);
+    if fill == ds.cs.neutral.subtle {
         ds.cs.neutral.fill
     } else {
         ds.cs.neutral.subtle
@@ -1785,7 +1783,6 @@ fn paint_kv_trailing_action(
     ui: &mut Ui, ds: &DesktopDs, val_rect: Rect, id: Id, label: &str,
 ) -> (Rect, egui::Response) {
     let cy = val_rect.center().y;
-    let el = ds.el();
     let sh = prepare_custom(
         ui.ctx(),
         label,
@@ -1817,12 +1814,12 @@ fn paint_kv_trailing_action(
         cy + sh.metrics.ascender_h * 0.5,
         ink,
     );
-    ds::kit::elements::paint_icon_centered(
+    paint_icon_centered(
         ui.painter(),
         pos2(btn_rect.right() - pad_x - 4.0, cy + 0.5),
         phosphor::CARET_RIGHT,
         11.0,
-        el.icon_style,
+        IconVariant::Regular,
         ink,
     );
     (btn_rect, resp)
@@ -3286,7 +3283,7 @@ mod tests {
             for contrast in [Contrast::Standard, Contrast::High] {
                 let cs = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), mode, contrast);
                 let ds = DesktopDs::from_color_system(cs);
-                let card = ds.el().surface.card_fill(&ds.cs);
+                let card = card_fill(&ds.cs);
                 let stat = popover_stat_bar_fill(&ds);
                 assert_ne!(
                     stat, card,

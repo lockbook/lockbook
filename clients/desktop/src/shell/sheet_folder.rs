@@ -178,10 +178,13 @@ fn show_fuzzy_destination_palette(
 ) {
     use crate::components::ds::{
         self, DesktopDs,
-        kit::elements::paint_icon_centered,
         kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
         kit::input::{InputSize, TextInput},
     };
+    use crate::components::foundation::overlay_host::{
+        card_fill, overlay_shadow_shape, overlay_stroke, paint_icon_centered,
+    };
+    use lb_ui::tokens::{IconVariant, Radii};
     use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
     use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
     use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
@@ -189,7 +192,6 @@ fn show_fuzzy_destination_palette(
     use egui::{Color32, CornerRadius, Key, Modifiers, Sense, Stroke, StrokeKind, pos2, vec2};
 
     let ds = DesktopDs::resolve(ctx);
-    let el = ds.el();
 
     let layer = egui::LayerId::new(Order::Foreground, Id::unique(key));
     if sheet_dim(ctx, Id::unique((key, "dim")), layer) {
@@ -368,10 +370,10 @@ fn show_fuzzy_destination_palette(
     let pal_w = (screen.width() - 32.0).clamp(300.0, 440.0);
     let pal_x = (screen.center().x - pal_w * 0.5).round();
     let pal_y = (screen.top() + 84.0).round();
-    let radius = el.corner.surface_radius().min(12.0);
+    let radius = Radii::SURFACE;
     let corners = CornerRadius::same(radius.round() as u8);
-    let bg = el.surface.card_fill(&ds.cs);
-    let stroke = el.overlay_stroke(&ds.cs);
+    let bg = card_fill(&ds.cs);
+    let stroke = overlay_stroke(&ds.cs);
 
     Area::new(Id::unique(key))
         .order(Order::Foreground)
@@ -388,7 +390,7 @@ fn show_fuzzy_destination_palette(
 
                     let input_id = Id::unique((key, "input"));
                     let prev_q = query.clone();
-                    let inp_resp = TextInput::new(&ds.cs, el, ds.input, &mut query)
+                    let inp_resp = TextInput::new(&ds.cs, ds.input, &mut query)
                         .id(input_id)
                         .size(InputSize::Compact)
                         .ground(SurfaceGround::Chrome)
@@ -491,7 +493,6 @@ fn show_fuzzy_destination_palette(
                                         15.0,
                                         FileIcon::Folder,
                                         variant,
-                                        el.file_icon_palette,
                                         &cand_ds.cs,
                                     );
                                 }
@@ -610,7 +611,7 @@ fn show_fuzzy_destination_palette(
                                     pos2(r.left() + 16.0, r.center().y),
                                     phosphor::FOLDER_PLUS,
                                     14.5,
-                                    el.icon_style,
+                                    IconVariant::Regular,
                                     ds.cs.accent().solid,
                                 );
                                 let label = format!("New folder \"{new_name}\"");
@@ -683,7 +684,7 @@ fn show_fuzzy_destination_palette(
 
             let r = inner.rect;
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(r, radius, &ds.cs),
+                overlay_shadow_shape(r, radius, &ds.cs),
                 egui::Shape::rect_filled(r, corners, bg),
             ];
             if stroke != Stroke::NONE {

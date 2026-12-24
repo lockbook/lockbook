@@ -8,9 +8,7 @@ use egui::{
 };
 use workspace_rs::theme::palette_v2::Mode;
 
-use lb_ui::tokens::{ColorSystem, SurfaceGround};
-
-use super::elements::DesignElements;
+use lb_ui::tokens::{ColorSystem, Radii, SurfaceGround};
 use super::file_row::{
     FileStyle, StickyBleed, StickyFolders, StickySeparator, StickyStacking, StickySurface,
 };
@@ -501,16 +499,16 @@ pub(crate) fn paint_sticky_edge_cue(
 /// sticky tokens.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_sticky_viewport(
-    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, file_style: FileStyle,
+    ui: &mut Ui, cs: &ColorSystem, file_style: FileStyle,
     scroll_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, flat: &[StickyFlatRow],
     geom: &RowGeom, opts: StickyViewportOpts, paint_row: impl FnMut(&mut Ui, StickyRowCtx),
 ) -> StickyViewportOutput {
-    paint_sticky_viewport_kb(ui, cs, el, file_style, scroll_salt, width, flat, geom, opts, true, paint_row)
+    paint_sticky_viewport_kb(ui, cs, file_style, scroll_salt, width, flat, geom, opts, true, paint_row)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn paint_sticky_viewport_kb(
-    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, file_style: FileStyle,
+    ui: &mut Ui, cs: &ColorSystem, file_style: FileStyle,
     scroll_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, flat: &[StickyFlatRow],
     geom: &RowGeom, opts: StickyViewportOpts, keyboard_nav: bool,
     mut paint_row: impl FnMut(&mut Ui, StickyRowCtx),
@@ -613,9 +611,7 @@ pub fn paint_sticky_viewport_kb(
         // 2. Paint sticky ancestor headers bottom-to-top (deepest first, root topmost)
         //    so shallower layers cast layered shadows cleanly onto deeper layers.
         let last_elevated = sticky.iter().rposition(|s| s.elevated());
-        let inset_r = el
-            .corner
-            .control_radius(file_style.density.single_height().min(32.0))
+        let inset_r = Radii::control(file_style.density.single_height().min(32.0))
             .round()
             .clamp(0.0, 255.0) as u8;
 
@@ -924,7 +920,6 @@ mod tests {
         let h = 28.0;
         let geom = RowGeom::uniform_with_gap(flat.len(), h, 0.0);
         let cs = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);
-        let el = DesignElements::default();
         let ground_fill = cs.neutral.subtle;
 
         let run_pass = |surface: StickySurface| -> (Vec<(usize, f32)>, f32) {
@@ -949,7 +944,6 @@ mod tests {
                             let out = paint_sticky_viewport_kb(
                                 ui,
                                 &cs,
-                                el,
                                 file_style,
                                 ("sticky_clip_scroll", surface as u8),
                                 240.0,

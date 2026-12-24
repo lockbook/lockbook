@@ -19,9 +19,7 @@ use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 use workspace_rs::workspace::ThreadBadge;
 
-use lb_ui::tokens::{Accent, ColorSystem, Hue, HuePalette};
-
-use super::elements::FileIconPalette;
+use lb_ui::tokens::{ColorSystem, HuePalette};
 
 /// Lockbook's major vault object / file types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,7 +98,7 @@ impl FileIcon {
         }
     }
 
-    /// Matching Phosphor 2.1 glyph used when `FolderIconStyle::Phosphor` is selected.
+    /// Matching Phosphor 2.1 glyph.
     pub const fn phosphor_glyph(self) -> &'static str {
         match self {
             Self::Lockbook => phosphor::LOCK_SIMPLE,
@@ -112,25 +110,6 @@ impl FileIcon {
             Self::Pdf => phosphor::FILE_PDF,
             Self::Code => phosphor::CODE,
             Self::Thread => phosphor::CHATS,
-        }
-    }
-
-    /// Resting tint when rendered as a Phosphor glyph under `palette`.
-    pub fn phosphor_color(self, cs: &ColorSystem, palette: FileIconPalette) -> Color32 {
-        match palette {
-            FileIconPalette::Accent => match self {
-                Self::Lockbook | Self::Folder | Self::FolderOpen => cs.accent().solid,
-                _ => cs.accent().ink,
-            },
-            FileIconPalette::PerType => match self {
-                Self::Lockbook | Self::Folder | Self::FolderOpen => cs.accent().solid,
-                Self::Note => cs.neutral.text_secondary,
-                Self::Drawing => cs.hue(Hue::Magenta).ink,
-                Self::Image => cs.hue(Hue::Green).ink,
-                Self::Pdf => cs.hue(Hue::Red).ink,
-                Self::Code => cs.hue(Hue::Blue).ink,
-                Self::Thread => cs.hue(Hue::Cyan).ink,
-            },
         }
     }
 }
@@ -154,9 +133,9 @@ struct FileIconCache {
 /// Paint a crisp `resvg`-rasterized vault object icon centered at `center`.
 pub fn paint_file_icon(
     ui: &Ui, center: Pos2, logical_size: f32, icon: FileIcon, variant: FileIconVariant,
-    palette: FileIconPalette, cs: &ColorSystem,
+    cs: &ColorSystem,
 ) {
-    paint_file_icon_alpha(ui, center, logical_size, icon, variant, palette, cs, 1.0);
+    paint_file_icon_alpha(ui, center, logical_size, icon, variant, cs, 1.0);
 }
 
 /// Paint a crisp `resvg`-rasterized vault object icon centered at `center` with
@@ -165,9 +144,9 @@ pub fn paint_file_icon(
 #[allow(clippy::too_many_arguments)]
 pub fn paint_file_icon_alpha(
     ui: &Ui, center: Pos2, logical_size: f32, icon: FileIcon, variant: FileIconVariant,
-    palette: FileIconPalette, cs: &ColorSystem, alpha: f32,
+    cs: &ColorSystem, alpha: f32,
 ) {
-    let tex = get_or_rasterize(ui.ctx(), icon, variant, palette, logical_size, cs);
+    let tex = get_or_rasterize(ui.ctx(), icon, variant, logical_size, cs);
     let rect = Rect::from_center_size(center, vec2(logical_size, logical_size));
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     let tint = Color32::from_rgba_unmultiplied(255, 255, 255, a);
@@ -217,11 +196,10 @@ pub fn paint_thread_badge_dot(
 }
 
 fn get_or_rasterize(
-    ctx: &Context, icon: FileIcon, variant: FileIconVariant, palette: FileIconPalette,
-    logical_size: f32, cs: &ColorSystem,
+    ctx: &Context, icon: FileIcon, variant: FileIconVariant, logical_size: f32, cs: &ColorSystem,
 ) -> SizedTexture {
     let physical = (logical_size * ctx.pixels_per_point()).ceil().max(1.0) as u32;
-    let svg = build_svg(icon, variant, palette, cs);
+    let svg = build_svg(icon, variant, cs);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     svg.hash(&mut hasher);
     let theme_hash = hasher.finish();
@@ -322,30 +300,12 @@ fn two_tone_hue(pal: HuePalette) -> (String, String) {
     (hex(back), hex(front))
 }
 
-/// Resolve the active semantic palette for `icon` under `palette`.
-fn scale_for(icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem) -> (HuePalette, bool) {
-    let mono_acc = cs.seed.accent == Accent::Ink;
-    match palette {
-        FileIconPalette::Accent => (cs.accent(), mono_acc),
-        FileIconPalette::PerType => match icon {
-            FileIcon::Lockbook | FileIcon::Folder | FileIcon::FolderOpen => (cs.accent(), mono_acc),
-            FileIcon::Note => (cs.ink_accent, true),
-            FileIcon::Drawing => (cs.hue(Hue::Magenta), false),
-            FileIcon::Image => (cs.hue(Hue::Green), false),
-            FileIcon::Pdf => (cs.hue(Hue::Red), false),
-            FileIcon::Code => (cs.hue(Hue::Blue), false),
-            FileIcon::Thread => (cs.hue(Hue::Cyan), false),
-        },
-    }
-}
-
-/// Build the theme-resolved `24×24` SVG markup for `(icon, variant, palette)`.
-pub fn build_svg(
-    icon: FileIcon, variant: FileIconVariant, palette: FileIconPalette, cs: &ColorSystem,
-) -> String {
+/// Build the theme-resolved `24×24` SVG markup for `(icon, variant)` using
+/// Lockbook's locked Accent file-icon palette.
+pub fn build_svg(icon: FileIcon, variant: FileIconVariant, cs: &ColorSystem) -> String {
     match variant {
-        FileIconVariant::LayeredSvg => build_layered_svg(icon, palette, cs, false),
-        FileIconVariant::LayeredSvgNeutral => build_layered_svg(icon, palette, cs, true),
+        FileIconVariant::LayeredSvg => build_layered_svg(icon, cs, false),
+        FileIconVariant::LayeredSvgNeutral => build_layered_svg(icon, cs, true),
     }
 }
 
@@ -366,11 +326,9 @@ fn neutral_two_tone(cs: &ColorSystem) -> (Color32, Color32) {
 
 /// Multi-layer `24×24` SVG markup with crisp borders and semantic accents (or calm
 /// neutral monochrome when `neutral_only` is true).
-fn build_layered_svg(
-    icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem, neutral_only: bool,
-) -> String {
+fn build_layered_svg(icon: FileIcon, cs: &ColorSystem, neutral_only: bool) -> String {
     let p = paper_tokens(cs);
-    let (scale, _) = scale_for(icon, palette, cs);
+    let scale = cs.accent();
     let n = cs.neutral;
     let neutral_ink = match cs.mode {
         Mode::Dark => mix(n.border_strong, n.text_secondary, 0.62),
@@ -494,16 +452,13 @@ fn build_layered_svg(
             let (fold, heading) = if neutral_only {
                 (p.fold.clone(), hex(neutral_ink))
             } else {
-                match palette {
-                    FileIconPalette::Accent => (
-                        hex(match cs.mode {
-                            Mode::Light => mix(scale.tint_active, scale.border, 0.55),
-                            Mode::Dark => mix(scale.border, scale.solid, 0.35),
-                        }),
-                        hex(scale.solid),
-                    ),
-                    FileIconPalette::PerType => (p.fold.clone(), p.heading.clone()),
-                }
+                (
+                    hex(match cs.mode {
+                        Mode::Light => mix(scale.tint_active, scale.border, 0.55),
+                        Mode::Dark => mix(scale.border, scale.solid, 0.35),
+                    }),
+                    hex(scale.solid),
+                )
             };
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -561,35 +516,16 @@ fn build_layered_svg(
                     }),
                 )
             } else {
-                match palette {
-                    FileIconPalette::Accent => (
-                        hex(match cs.mode {
-                            Mode::Light => mix(scale.tint_bg, Color32::WHITE, 0.25),
-                            Mode::Dark => mix(cs.neutral.fill, scale.tint_fill, 0.45),
-                        }),
-                        hex(match cs.mode {
-                            Mode::Light => mix(scale.solid, Color32::WHITE, 0.22),
-                            Mode::Dark => mix(scale.solid, Color32::WHITE, 0.35),
-                        }),
-                    ),
-                    FileIconPalette::PerType => {
-                        let yellow = cs.hue(Hue::Yellow);
-                        (
-                            hex(match cs.mode {
-                                Mode::Light => {
-                                    mix(cs.hue(Hue::Blue).tint_bg, Color32::WHITE, 0.25)
-                                }
-                                Mode::Dark => {
-                                    mix(cs.neutral.fill, cs.hue(Hue::Blue).tint_fill, 0.40)
-                                }
-                            }),
-                            hex(match cs.mode {
-                                Mode::Light => mix(yellow.solid, Color32::WHITE, 0.08),
-                                Mode::Dark => mix(yellow.solid, Color32::WHITE, 0.18),
-                            }),
-                        )
-                    }
-                }
+                (
+                    hex(match cs.mode {
+                        Mode::Light => mix(scale.tint_bg, Color32::WHITE, 0.25),
+                        Mode::Dark => mix(cs.neutral.fill, scale.tint_fill, 0.45),
+                    }),
+                    hex(match cs.mode {
+                        Mode::Light => mix(scale.solid, Color32::WHITE, 0.22),
+                        Mode::Dark => mix(scale.solid, Color32::WHITE, 0.35),
+                    }),
+                )
             };
             let border = &p.border;
             format!(
@@ -710,22 +646,19 @@ mod tests {
         for (mode, mode_name) in [(Mode::Dark, "Dark"), (Mode::Light, "Light")] {
             let cs = ColorSystem::derive(ThemeSeed::mnemonic(), mode);
             for variant in [FileIconVariant::LayeredSvg, FileIconVariant::LayeredSvgNeutral] {
-                for palette in [FileIconPalette::Accent, FileIconPalette::PerType] {
-                    for icon in FileIcon::ALL
-                        .into_iter()
-                        .chain([FileIcon::FolderOpen, FileIcon::Lockbook])
-                    {
-                        let svg = build_svg(icon, variant, palette, &cs);
-                        let img = rasterize_svg(&svg, 48);
-                        let covered = img.pixels.iter().filter(|p| p.a() > 16).count();
-                        assert!(
-                            covered > 120,
-                            "file icon {:?} ({:?}, {:?}) in {mode_name} mode rasterized too few pixels ({covered})",
-                            icon,
-                            variant,
-                            palette,
-                        );
-                    }
+                for icon in FileIcon::ALL
+                    .into_iter()
+                    .chain([FileIcon::FolderOpen, FileIcon::Lockbook])
+                {
+                    let svg = build_svg(icon, variant, &cs);
+                    let img = rasterize_svg(&svg, 48);
+                    let covered = img.pixels.iter().filter(|p| p.a() > 16).count();
+                    assert!(
+                        covered > 120,
+                        "file icon {:?} ({:?}) in {mode_name} mode rasterized too few pixels ({covered})",
+                        icon,
+                        variant,
+                    );
                 }
             }
         }

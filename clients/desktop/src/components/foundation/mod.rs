@@ -10,6 +10,7 @@ pub use workspace_rs::style::{overlay, tree_metrics};
 
 pub mod ds;
 pub mod menu;
+pub mod overlay_host;
 pub mod scroll_host;
 pub mod style;
 pub(crate) mod text_paint;

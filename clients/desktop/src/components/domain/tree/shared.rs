@@ -191,7 +191,7 @@ fn paint_shared_row(
         workspace_rs::workspace::ThreadBadge::None,
         |r| r.workspace.thread_badge(row.id),
     );
-    let mut fr = FileRow::new(&row_ds.cs, ds.el(), ds.file, icon, &row.name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.file, icon, &row.name)
         .ground(SurfaceGround::Canvas)
         .indent(indent_px)
         .thread_badge(badge)

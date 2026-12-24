@@ -932,7 +932,6 @@ fn tab_button(
                     icon_center,
                     16.0,
                     icon,
-                    ds.el(),
                     &tab_ds.cs,
                     !active,
                     None,
@@ -963,7 +962,6 @@ fn tab_button(
                     pos2(cx + icon_w * 0.5, cy),
                     16.0,
                     ds::kit::file_icons::FileIcon::Folder,
-                    ds.el(),
                     &tab_ds.cs,
                     !active,
                     None,
@@ -979,14 +977,18 @@ fn tab_button(
                     },
                     _ => tab_icon(other, name),
                 };
-                let icon_style = tab_ds.el().icon_active.resolve(tab_ds.el().icon_style, tab.active);
+                let icon_variant = if tab.active {
+                    lb_ui::tokens::IconVariant::Duotone
+                } else {
+                    lb_ui::tokens::IconVariant::Regular
+                };
                 let glyph_ink = if tab.active { tab_ds.cs.accent().ink } else { ink };
-                ds::kit::elements::paint_icon_centered(
+                crate::components::foundation::overlay_host::paint_icon_centered(
                     ui.painter(),
                     pos2(cx + icon_w * 0.5, cy),
                     icon,
                     15.0,
-                    icon_style,
+                    icon_variant,
                     glyph_ink,
                 );
             }
@@ -1032,12 +1034,12 @@ fn tab_button(
                 .rect_filled(close_vis, Radius::Sm.corner(), fill);
         }
         let x_color = ds.cs.neutral.text_muted.lerp_to_gamma(ds.cs.neutral.text_primary, close_h);
-        ds::kit::elements::paint_icon_centered(
+        crate::components::foundation::overlay_host::paint_icon_centered(
             ui.painter(),
             close_vis.center(),
             phosphor::X,
             12.5,
-            ds.el().icon_style,
+            lb_ui::tokens::IconVariant::Regular,
             x_color,
         );
         if close_resp.clicked() {

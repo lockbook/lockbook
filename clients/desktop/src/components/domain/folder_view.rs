@@ -48,11 +48,15 @@ use workspace_rs::widgets::image_cache::{ImageKey, ImageState};
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::elements::{SelectionBorder, SurfaceShadow, SurfaceStyle, paint_icon_centered},
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
 };
+use crate::components::foundation::overlay_host::{
+    card_fill, card_hover_fill, card_stroke, overlay_shadow_shape, overlay_stroke,
+    paint_contact_shadow, paint_icon_centered, selection_stroke,
+};
+use lb_ui::tokens::{IconVariant, Radii};
 use crate::components::foundation::scroll_host::{Edge, Extent, ScrollPort, ScrollView};
 use crate::components::foundation::menu::MenuEntry;
 use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
@@ -564,7 +568,7 @@ fn paint_split_new_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let rad = ds.el().corner.control_radius(h).round() as u8;
+    let rad = Radii::control(h).round() as u8;
     let corners = CornerRadius::same(rad);
     ui.painter().rect_filled(full_r, corners, ds.cs.neutral.fill);
     if main_resp.hovered() {
@@ -600,7 +604,7 @@ fn paint_split_new_button(
         pos2(main_r.left() + 16.0, cy),
         phosphor::NOTE_PENCIL,
         15.0,
-        ds.el().icon_style,
+        IconVariant::Regular,
         ds.cs.neutral.text_primary,
     );
     let lsh = prepare_custom(
@@ -626,7 +630,7 @@ fn paint_split_new_button(
         drop_r.center(),
         phosphor::CARET_DOWN,
         12.0,
-        ds.el().icon_style,
+        IconVariant::Regular,
         if drop_resp.hovered() || menu_open {
             ds.cs.neutral.text_primary
         } else {
@@ -733,7 +737,6 @@ fn paint_single_horizon_header(
                 pos2(tx + 11.0, cy),
                 22.0,
                 FileIcon::Folder,
-                ds.el(),
                 &ds.cs,
                 false,
                 None,
@@ -1035,7 +1038,7 @@ fn paint_single_horizon_header(
     };
     let req_focus = std::mem::take(&mut app.folder_view.focus_search);
     let _ = place_at(ui, search_r, Layout::left_to_right(Align::Center), |ui| {
-        let mut inp = TextInput::new(&ds.cs, ds.el(), ds.input, &mut state.query)
+        let mut inp = TextInput::new(&ds.cs, ds.input, &mut state.query)
             .id(host_id)
             .size(InputSize::Compact)
             .ground(SurfaceGround::Canvas)
@@ -1080,7 +1083,7 @@ fn paint_search_bar_row(
     let mut submitted = false;
 
     let _ = place_at(ui, rect, Layout::left_to_right(Align::Center), |ui| {
-        let mut inp = TextInput::new(&ds.cs, ds.el(), ds.input, &mut state.query)
+        let mut inp = TextInput::new(&ds.cs, ds.input, &mut state.query)
             .id(host_id)
             .size(InputSize::Default)
             .ground(SurfaceGround::Canvas)
@@ -1856,7 +1859,6 @@ fn paint_media_gallery(
     let (gallery_r, _) = ui.allocate_exact_size(vec2(max_w, total_h), Sense::hover());
     let clip = ui.clip_rect().expand(160.0);
     let any_popup = ds::is_any_popup_open(ui.ctx());
-    let el = ds.el();
     let tile_radius = 7.0f32;
     let tile_corners = CornerRadius::same(tile_radius as u8);
     let need_border = ds.cs.mode == workspace_rs::theme::palette_v2::Mode::Light
@@ -1915,7 +1917,7 @@ fn paint_media_gallery(
                         tile_r.center(),
                         phosphor::IMAGE_BROKEN,
                         22.0,
-                        el.icon_style,
+                        IconVariant::Regular,
                         ds.cs.neutral.text_muted,
                     );
                 }
@@ -1927,7 +1929,7 @@ fn paint_media_gallery(
                         tile_r.center(),
                         phosphor::IMAGE,
                         22.0,
-                        el.icon_style,
+                        IconVariant::Regular,
                         ds.cs.neutral.text_muted,
                     );
                 }
@@ -2000,7 +2002,7 @@ fn paint_media_gallery(
                         ql_r.center(),
                         phosphor::EYE,
                         13.0,
-                        el.icon_style,
+                        IconVariant::Regular,
                         Color32::WHITE,
                     );
                     if ql_resp.hovered() {
@@ -2037,7 +2039,7 @@ fn paint_media_gallery(
                         pin_r.center(),
                         phosphor::PUSH_PIN,
                         12.5,
-                        el.icon_active.resolve(el.icon_style, item.pinned),
+                        if item.pinned { IconVariant::Duotone } else { IconVariant::Regular },
                         pink,
                     );
                     if pin_resp.hovered() {
@@ -2070,7 +2072,7 @@ fn paint_media_gallery(
                     more_r.center(),
                     phosphor::DOTS_THREE,
                     13.5,
-                    el.icon_style,
+                    IconVariant::Regular,
                     Color32::WHITE,
                 );
                 if more_resp.clicked() {
@@ -2262,7 +2264,6 @@ fn paint_media_lightbox(
     } else {
         Color32::from_black_alpha(236)
     };
-    let el = ds.el();
     let (img_state, img_dims) = app
         .session
         .ready()
@@ -2322,7 +2323,7 @@ fn paint_media_lightbox(
                         img_rect.center(),
                         phosphor::IMAGE_BROKEN,
                         32.0,
-                        el.icon_style,
+                        IconVariant::Regular,
                         Color32::from_white_alpha(180),
                     );
                 }
@@ -2337,7 +2338,7 @@ fn paint_media_lightbox(
                         img_rect.center(),
                         phosphor::IMAGE,
                         32.0,
-                        el.icon_style,
+                        IconVariant::Regular,
                         Color32::from_white_alpha(180),
                     );
                 }
@@ -2358,7 +2359,7 @@ fn paint_media_lightbox(
                 close_r.center(),
                 phosphor::X,
                 16.0,
-                el.icon_style,
+                IconVariant::Regular,
                 Color32::WHITE,
             );
             if close_resp.clicked() {
@@ -2394,7 +2395,7 @@ fn paint_media_lightbox(
                 pos2(open_r.left() + 14.0, top_cy),
                 phosphor::ARROW_SQUARE_OUT,
                 14.0,
-                el.icon_style,
+                IconVariant::Regular,
                 Color32::WHITE,
             );
             paint_on_baseline(
@@ -2480,7 +2481,7 @@ fn paint_media_lightbox(
                     prev_r.center(),
                     phosphor::CARET_LEFT,
                     18.0,
-                    el.icon_style,
+                    IconVariant::Regular,
                     Color32::WHITE,
                 );
                 if prev_resp.clicked() {
@@ -2506,7 +2507,7 @@ fn paint_media_lightbox(
                     next_r.center(),
                     phosphor::CARET_RIGHT,
                     18.0,
-                    el.icon_style,
+                    IconVariant::Regular,
                     Color32::WHITE,
                 );
                 if next_resp.clicked() {
@@ -2718,8 +2719,7 @@ fn paint_folder_chips(
         }
 
         let item_ds = global_ds.with_file_color(f.effective_color);
-        let el = ds.el();
-        let chip_r = CornerRadius::same(el.corner.control_radius(tile_h).round() as u8);
+        let chip_r = CornerRadius::same(Radii::control(tile_h).round() as u8);
         let fill = if kb_selected {
             item_ds.cs.accent().tint_fill
         } else if hovered {
@@ -2729,11 +2729,7 @@ fn paint_folder_chips(
         };
         ui.painter().rect_filled(r, chip_r, fill);
         if kb_selected {
-            let sel_stroke = match el.selection_border {
-                SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border),
-                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border_strong),
-            };
+            let sel_stroke = selection_stroke(&ds.cs, item_ds.cs.accent().border_strong);
             if sel_stroke != Stroke::NONE {
                 ui.painter()
                     .rect_stroke(r, chip_r, sel_stroke, egui::StrokeKind::Inside);
@@ -2746,7 +2742,6 @@ fn paint_folder_chips(
             pos2(r.left() + 24.0, cy),
             20.0,
             FileIcon::Folder,
-            el,
             &item_ds.cs,
             false,
             None,
@@ -2781,7 +2776,7 @@ fn paint_folder_chips(
                 pos2(right_edge - 6.0, cy),
                 phosphor::PUSH_PIN,
                 12.5,
-                el.icon_active.resolve(el.icon_style, true),
+                IconVariant::Duotone,
                 item_ds.cs.accent().ink,
             );
             right_edge -= 18.0;
@@ -3094,24 +3089,23 @@ fn paint_card_grid(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let el = ds.el();
         let item_ds = global_ds.with_file_color(item.effective_color);
         let selected = is_selected || kb_selected;
-        let card_radius = el.corner.surface_radius();
+        let card_radius = Radii::SURFACE;
         let card_rad_u8 = card_radius.round() as u8;
         let card_corners = CornerRadius::same(card_rad_u8);
-        let card_surface = if hovered || selected {
-            SurfaceStyle { shadow: SurfaceShadow::Ambient, ..el.surface }
+        if hovered || selected {
+            ui.painter()
+                .add(overlay_shadow_shape(card_r, card_radius, &ds.cs));
         } else {
-            el.surface
-        };
-        card_surface.paint_shadow(ui.painter(), card_r, card_radius, &ds.cs);
+            paint_contact_shadow(ui.painter(), card_r, card_radius, &ds.cs);
+        }
 
-        let vp_bg = el.surface.card_fill(&ds.cs);
+        let vp_bg = card_fill(&ds.cs);
         let footer_bg = if selected {
             item_ds.cs.accent().tint_fill
         } else if hovered {
-            el.surface.card_hover_fill(&ds.cs)
+            card_hover_fill(&ds.cs)
         } else {
             ds.cs.neutral.subtle
         };
@@ -3170,7 +3164,6 @@ fn paint_card_grid(
                 pos2(vp_r.center().x, vp_r.center().y - if item.is_folder { 8.0 } else { 0.0 }),
                 if item.is_folder { 32.0 } else { 26.0 },
                 icon,
-                ds.el(),
                 &item_ds.cs,
                 false,
                 None,
@@ -3203,7 +3196,7 @@ fn paint_card_grid(
         let resp = ui.interact(card_r, ui.scope_id().with(("fcard", item.id)), Sense::click());
 
         // Hover quick-actions pill (`Restore` + `•••` in Archive, else `Pin` + `•••`)
-        let chip_rad = CornerRadius::same(el.corner.control_radius(act_sz).round() as u8);
+        let chip_rad = CornerRadius::same(Radii::control(act_sz).round() as u8);
         let mut quick_action_clicked = false;
         if is_archived {
             if hovered {
@@ -3229,7 +3222,7 @@ fn paint_card_grid(
                     pin_r.center(),
                     phosphor::ARROW_COUNTER_CLOCKWISE,
                     12.5,
-                    el.icon_style,
+                    IconVariant::Regular,
                     res_ink,
                 );
                 if res_resp.hovered() {
@@ -3276,7 +3269,7 @@ fn paint_card_grid(
                 pin_r.center(),
                 phosphor::PUSH_PIN,
                 13.0,
-                el.icon_active.resolve(el.icon_style, item.pinned),
+                if item.pinned { IconVariant::Duotone } else { IconVariant::Regular },
                 pin_ink,
             );
             if pin_resp.hovered() {
@@ -3308,7 +3301,7 @@ fn paint_card_grid(
                 more_r.center(),
                 phosphor::DOTS_THREE,
                 13.5,
-                el.icon_style,
+                IconVariant::Regular,
                 if more_hot {
                     ds.cs.neutral.text_primary
                 } else {
@@ -3348,7 +3341,6 @@ fn paint_card_grid(
             footer_icon_center,
             16.5,
             icon,
-            el,
             &item_ds.cs,
             false,
             None,
@@ -3408,7 +3400,7 @@ fn paint_card_grid(
                 pos2(right_edge - 6.0, cy),
                 phosphor::PUSH_PIN,
                 12.5,
-                el.icon_active.resolve(el.icon_style, true),
+                IconVariant::Duotone,
                 item_ds.cs.accent().ink,
             );
             right_edge -= 18.0;
@@ -3475,17 +3467,16 @@ fn paint_card_grid(
         paint_on_baseline(ui.painter(), &nsh, name_x, cy + nsh.metrics.ascender_h * 0.5, name_ink);
 
         let card_stroke = if selected {
-            match el.selection_border {
-                SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border),
-                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border_strong),
-            }
+            selection_stroke(&ds.cs, item_ds.cs.accent().border_strong)
         } else {
-            el.surface.stroke(if hovered {
-                ds.cs.neutral.border_strong
-            } else {
-                ds.cs.neutral.border_subtle
-            })
+            card_stroke(
+                &ds.cs,
+                if hovered {
+                    ds.cs.neutral.border_strong
+                } else {
+                    ds.cs.neutral.border_subtle
+                },
+            )
         };
         if card_stroke != Stroke::NONE {
             ui.painter().rect_stroke(
@@ -3622,13 +3613,12 @@ fn paint_file_list(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let el = ds.el();
         let item_ds = global_ds.with_file_color(item.effective_color);
         let selected = is_selected || kb_selected;
-        let row_corners = CornerRadius::same(el.corner.control_radius(row_h.min(34.0)).round() as u8);
+        let row_corners = CornerRadius::same(Radii::control(row_h.min(34.0)).round() as u8);
 
-        // SelectionSurface::AccentTint (Step 3 wash scoped to the item's effective color),
-        // SelectionBorder::None (zero resting stroke); completely clean at rest.
+        // AccentTint wash scoped to the item's effective color (borderless in Standard,
+        // 1pt border_strong in High Contrast).
         let row_fill = if selected {
             if hovered {
                 item_ds.cs.accent().tint_hover
@@ -3644,11 +3634,7 @@ fn paint_file_list(
             ui.painter().rect_filled(r, row_corners, row_fill);
         }
         if selected {
-            let sel_stroke = match el.selection_border {
-                SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border),
-                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border_strong),
-            };
+            let sel_stroke = selection_stroke(&ds.cs, item_ds.cs.accent().border_strong);
             if sel_stroke != Stroke::NONE {
                 ui.painter()
                     .rect_stroke(r, row_corners, sel_stroke, egui::StrokeKind::Inside);
@@ -3663,7 +3649,7 @@ fn paint_file_list(
         // Left: vertically centered accented file/folder icon + ThreadBadge::Unseen dot.
         let icon = ds::file_icon_for(&item.name, item.is_folder, false);
         let icon_center = pos2(r.left() + pad_x + icon_sz * 0.5, r.center().y);
-        paint_vault_icon(ui, icon_center, icon_sz, icon, el, &item_ds.cs, false, None);
+        paint_vault_icon(ui, icon_center, icon_sz, icon, &item_ds.cs, false, None);
 
         let (thread_badge, row_presence): (ThreadBadge, Vec<(String, bool)>) = if is_archived {
             (ThreadBadge::None, Vec::new())
@@ -3688,7 +3674,7 @@ fn paint_file_list(
         let cy = r.center().y;
 
         if hovered {
-            let act_corners = CornerRadius::same(el.corner.control_radius(act_sz).round() as u8);
+            let act_corners = CornerRadius::same(Radii::control(act_sz).round() as u8);
             let more_r = Rect::from_center_size(
                 pos2(right_edge - act_sz * 0.5, cy),
                 vec2(act_sz, act_sz),
@@ -3710,7 +3696,7 @@ fn paint_file_list(
                 more_r.center(),
                 phosphor::DOTS_THREE,
                 14.0,
-                el.icon_style,
+                IconVariant::Regular,
                 if more_hot { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary },
             );
             if more_resp.hovered() {
@@ -3750,7 +3736,7 @@ fn paint_file_list(
                     res_r.center(),
                     phosphor::ARROW_COUNTER_CLOCKWISE,
                     14.0,
-                    el.icon_style,
+                    IconVariant::Regular,
                     if res_hot { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary },
                 );
                 if res_resp.hovered() {
@@ -5239,7 +5225,7 @@ fn paint_empty_archive(
             ir.center(),
             phosphor::ARCHIVE,
             26.0,
-            ds.el().icon_style,
+            IconVariant::Regular,
             ds.cs.neutral.text_muted,
         );
         ui.add_space(10.0);
@@ -5318,14 +5304,13 @@ fn paint_archive_triage_pill(
         pos2(pill_left + pill_w * 0.5, bounds.bottom() - 20.0 - pill_h * 0.5),
         vec2(pill_w, pill_h),
     );
-    let el = ds.el();
-    let rad = 12.0;
+    let rad = Radii::SURFACE;
     let corners = CornerRadius::same(rad as u8);
     ui.painter()
-        .add(el.surface.overlay_shadow_shape(pill_r, rad, &ds.cs));
+        .add(overlay_shadow_shape(pill_r, rad, &ds.cs));
     ui.painter()
-        .rect_filled(pill_r, corners, el.surface.card_fill(&ds.cs));
-    let stroke = el.overlay_stroke(&ds.cs);
+        .rect_filled(pill_r, corners, card_fill(&ds.cs));
+    let stroke = overlay_stroke(&ds.cs);
     if stroke != Stroke::NONE {
         ui.painter()
             .rect_stroke(pill_r, corners, stroke, egui::StrokeKind::Inside);
@@ -6100,7 +6085,6 @@ fn paint_folder_mini_preview(
                     icon_center,
                     14.5,
                     icon,
-                    ds.el(),
                     &kid_ds.cs,
                     false,
                     None,
@@ -6265,7 +6249,6 @@ fn paint_search_result_group(
                 pos2(r.left() + 17.0, r.center().y),
                 15.0,
                 FileIcon::Folder,
-                ds.el(),
                 &fh_ds.cs,
                 false,
                 None,
@@ -6361,7 +6344,6 @@ fn paint_search_result_group(
                 icon_center,
                 icon_sz,
                 icon,
-                ds.el(),
                 &f_ds.cs,
                 false,
                 None,
@@ -6633,7 +6615,7 @@ fn paint_search_archived_escape_hatch(
         pos2(r.left() + 18.0, cy),
         phosphor::ARCHIVE,
         14.0,
-        ds.el().icon_style,
+        IconVariant::Regular,
         ds.cs.neutral.text_muted,
     );
 
@@ -7766,7 +7748,6 @@ mod tests {
         use workspace_rs::theme::palette_v2::Mode;
         use workspace_rs::widgets::glyphon_cache::GlyphonCache;
 
-        use crate::components::kit::elements;
         use crate::shell::session::{Ready, Session};
 
         struct ThreadWaker(Thread);
@@ -7976,7 +7957,7 @@ mod tests {
         let ctx = Context::default();
         let mut fonts = FontDefinitions::default();
         workspace_rs::register_fonts(&mut fonts);
-        elements::register_phosphor_weights(&mut fonts);
+        lb_ui::tokens::register_icon_fonts(&mut fonts);
         ctx.set_fonts(fonts);
         ctx.data_mut(|d| d.insert_temp(Id::unique("design_fonts_installed"), ()));
         egui_extras::install_image_loaders(&ctx);
@@ -8262,7 +8243,6 @@ mod tests {
                                     15.0,
                                     *icon,
                                     variant,
-                                    ds_m.el().file_icon_palette,
                                     &ds_m.cs,
                                 );
                                 let tsh = prepare_custom(
@@ -8305,7 +8285,6 @@ mod tests {
                                     28.0,
                                     *icon,
                                     crate::components::kit::file_icons::FileIconVariant::LayeredSvg,
-                                    ds_m.el().file_icon_palette,
                                     &ds_m.cs,
                                 );
                                 crate::components::kit::file_icons::paint_file_icon(
@@ -8314,7 +8293,6 @@ mod tests {
                                     15.0,
                                     *icon,
                                     crate::components::kit::file_icons::FileIconVariant::LayeredSvg,
-                                    ds_m.el().file_icon_palette,
                                     &ds_m.cs,
                                 );
 
@@ -8327,7 +8305,6 @@ mod tests {
                                     28.0,
                                     *icon,
                                     crate::components::kit::file_icons::FileIconVariant::LayeredSvgNeutral,
-                                    ds_m.el().file_icon_palette,
                                     &ds_m.cs,
                                 );
                                 crate::components::kit::file_icons::paint_file_icon(
@@ -8336,7 +8313,6 @@ mod tests {
                                     15.0,
                                     *icon,
                                     crate::components::kit::file_icons::FileIconVariant::LayeredSvgNeutral,
-                                    ds_m.el().file_icon_palette,
                                     &ds_m.cs,
                                 );
 

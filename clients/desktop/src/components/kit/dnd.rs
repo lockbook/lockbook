@@ -18,11 +18,14 @@ use egui::{
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
-use lb_ui::tokens::{ColorSystem, Weight, lerp_color};
+use lb_ui::tokens::{ColorSystem, IconVariant, Radii, Weight, lerp_color};
 
+use crate::components::foundation::overlay_host::{
+    PAPER_EXIT_SECS, card_fill, card_stroke, overlay_shadow_shape, paint_icon_centered,
+    paper_exit_sample,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 
-use super::elements::{DesignElements, MotionAttack, RevealStyle, paint_icon_centered};
 use super::file_icons::FileIcon;
 use super::file_row::paint_vault_icon;
 
@@ -537,10 +540,9 @@ impl DragController {
 
     /// Paint the floating drag preview (or in-flight cancel animation) above all UI.
     pub fn paint_overlay(
-        &mut self, ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, style: DndStyle,
+        &mut self, ctx: &egui::Context, cs: &ColorSystem, style: DndStyle,
     ) {
         let now = ctx.input(|i| i.time);
-        let instant = matches!(el.motion_attack, MotionAttack::Instant);
 
         if let Some(active) = &self.active {
             // Update cursor icon to reflect drop validity
@@ -550,11 +552,7 @@ impl DragController {
             };
             ctx.set_cursor_icon(cursor);
 
-            let lift_u = if instant {
-                1.0
-            } else {
-                ((now - active.started_at) as f32 / LIFT_SECS).clamp(0.0, 1.0)
-            };
+            let lift_u = ((now - active.started_at) as f32 / LIFT_SECS).clamp(0.0, 1.0);
             if lift_u < 1.0 {
                 ctx.request_repaint();
             }
@@ -563,7 +561,6 @@ impl DragController {
             paint_drag_preview_area(
                 ctx,
                 cs,
-                el,
                 style,
                 &active.payload,
                 active.hovered_action.as_ref(),
@@ -575,19 +572,11 @@ impl DragController {
         }
 
         if let Some(flight) = &self.cancel_flight {
-            let dur = if instant {
-                0.0
-            } else {
-                match flight.style {
-                    CancelMotion::ReturnFlight => RETURN_FLIGHT_SECS,
-                    CancelMotion::PaperDrop => RevealStyle::Paper.exit_secs(el).max(0.12),
-                }
+            let dur = match flight.style {
+                CancelMotion::ReturnFlight => RETURN_FLIGHT_SECS,
+                CancelMotion::PaperDrop => PAPER_EXIT_SECS.max(0.12),
             };
-            let u = if dur <= 0.001 {
-                1.0
-            } else {
-                ((now - flight.started_at) as f32 / dur).clamp(0.0, 1.0)
-            };
+            let u = ((now - flight.started_at) as f32 / dur).clamp(0.0, 1.0);
             if u >= 1.0 {
                 self.cancel_flight = None;
                 return;
@@ -606,14 +595,13 @@ impl DragController {
                     (p, 1.0 - e, 1.0 - 0.55 * e)
                 }
                 CancelMotion::PaperDrop => {
-                    let (a, dy) = RevealStyle::Paper.exit_sample(u, 14.0);
+                    let (a, dy) = paper_exit_sample(u, 14.0);
                     (pos2(start_anchor.x, start_anchor.y + dy), a, a)
                 }
             };
             paint_drag_preview_area(
                 ctx,
                 cs,
-                el,
                 style,
                 &flight.payload,
                 None,
@@ -647,8 +635,8 @@ fn preview_anchor(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_drag_preview_area(
-    ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, style: DndStyle,
-    payload: &DragPayload, action: Option<&DropAction>, anchor: Pos2, z_frac: f32, alpha: f32,
+    ctx: &egui::Context, cs: &ColorSystem, style: DndStyle, payload: &DragPayload,
+    action: Option<&DropAction>, anchor: Pos2, z_frac: f32, alpha: f32,
 ) {
     let id = Id::unique("design_lab_dnd_floating_preview");
     Area::new(id)
@@ -660,14 +648,14 @@ fn paint_drag_preview_area(
             if alpha < 0.999 {
                 ui.multiply_opacity(alpha);
             }
-            paint_drag_preview_card(ui, cs, el, style, payload, action, z_frac, alpha);
+            paint_drag_preview_card(ui, cs, style, payload, action, z_frac, alpha);
         });
 }
 
 /// Paint the floating drag preview pill/card (also usable inline inside option cards).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_drag_preview_card(
-    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, style: DndStyle, payload: &DragPayload,
+    ui: &mut Ui, cs: &ColorSystem, style: DndStyle, payload: &DragPayload,
     action: Option<&DropAction>, z_frac: f32, alpha: f32,
 ) -> Rect {
     let count = payload.count();
@@ -677,9 +665,9 @@ pub fn paint_drag_preview_card(
         DragPreviewStyle::MinimalChip => (26.0, 8.0, 96.0, false),
     };
     let radius = match style.preview {
-        DragPreviewStyle::MinimalChip => h * 0.5,
-        DragPreviewStyle::CompactPill => el.corner.control_radius(h).clamp(6.0, 15.0),
-        DragPreviewStyle::LiftedCard => el.corner.surface_radius().min(10.0),
+        DragPreviewStyle::MinimalChip => Radii::pill(h),
+        DragPreviewStyle::CompactPill => Radii::control(h).clamp(6.0, 15.0),
+        DragPreviewStyle::LiftedCard => Radii::SURFACE.min(10.0),
     };
 
     let title_sh = prepare_custom(
@@ -737,15 +725,15 @@ pub fn paint_drag_preview_card(
             _ => cs.accent().solid,
         },
     };
-    let (_, z_hover) = el.glow_lift.z_heights();
+    let z_hover = 5.0_f32;
     let z_drag = (z_hover + if action.is_some() { 0.85 } else { 0.25 }).min(5.0) * z_frac;
 
     // 1. Stacked deck back-card when dragging multiple items
     if count > 1 {
         let back = rect.translate(vec2(4.0, 4.0));
         ui.painter()
-            .rect_filled(back, radius, el.surface.card_fill(cs).gamma_multiply(0.75 * alpha));
-        let stroke = el.overlay_stroke_with(cs.neutral.border.gamma_multiply(0.7 * alpha));
+            .rect_filled(back, radius, card_fill(cs).gamma_multiply(0.75 * alpha));
+        let stroke = card_stroke(cs, cs.neutral.border.gamma_multiply(0.7 * alpha));
         if stroke != Stroke::NONE {
             ui.painter().rect_stroke(back, radius, stroke, StrokeKind::Inside);
         }
@@ -756,12 +744,12 @@ pub fn paint_drag_preview_card(
         paint_glow_shadow(ui.painter(), rect, radius, z_drag, glow_hue, cs.mode);
     } else {
         ui.painter()
-            .add(el.surface.overlay_shadow_shape(rect, radius, cs));
+            .add(overlay_shadow_shape(rect, radius, cs));
     }
 
     // 3. Surface fill + semantic rim
     ui.painter()
-        .rect_filled(rect, radius, el.surface.card_fill(cs).gamma_multiply(alpha));
+        .rect_filled(rect, radius, card_fill(cs).gamma_multiply(alpha));
     let rim_col = match action {
         Some(DropAction::Forbidden(_)) => Some(cs.danger().border),
         Some(DropAction::Pin) => Some(cs.warning().border),
@@ -771,7 +759,7 @@ pub fn paint_drag_preview_card(
     };
     let stroke = match rim_col {
         Some(c) => Stroke::new(1.0, c.gamma_multiply(alpha)),
-        None => el.overlay_stroke_with(cs.neutral.border.gamma_multiply(alpha)),
+        None => card_stroke(cs, cs.neutral.border.gamma_multiply(alpha)),
     };
     if stroke != Stroke::NONE {
         ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
@@ -784,7 +772,7 @@ pub fn paint_drag_preview_card(
         DragPayload::Files { primary_icon, .. }
         | DragPayload::Tab { icon: primary_icon, .. }
         | DragPayload::Pin { icon: primary_icon, .. } => {
-            paint_vault_icon(ui, pos2(icon_cx, cy), 15.0, *primary_icon, el, cs, false, None);
+            paint_vault_icon(ui, pos2(icon_cx, cy), 15.0, *primary_icon, cs, false, None);
         }
         DragPayload::StyleChip { kind } => {
             paint_icon_centered(
@@ -792,7 +780,7 @@ pub fn paint_drag_preview_card(
                 pos2(icon_cx, cy),
                 kind.icon(),
                 14.0,
-                el.icon_style,
+                IconVariant::Regular,
                 kind.glow_hue(cs).gamma_multiply(alpha),
             );
         }
@@ -853,8 +841,8 @@ pub fn paint_insertion_rail(painter: &Painter, x_start: f32, x_end: f32, y: f32,
 /// cast a hover glow — only the lifted drag preview floats in `z`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_drop_container(
-    painter: &Painter, rect: Rect, radius: f32, cs: &ColorSystem, _el: DesignElements,
-    style: DndStyle, dragging_eligible: bool, hovered: bool, valid: bool,
+    painter: &Painter, rect: Rect, radius: f32, cs: &ColorSystem, style: DndStyle,
+    dragging_eligible: bool, hovered: bool, valid: bool,
 ) {
     if hovered {
         let (soft, wash, border, strong) = if valid {

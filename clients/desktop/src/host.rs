@@ -975,7 +975,7 @@ fn init_with_renderer(mut renderer: RendererState<'static>) -> WgpuLockbook<'sta
     );
     let mut fonts = egui::FontDefinitions::default();
     workspace_rs::register_fonts(&mut fonts);
-    crate::components::kit::elements::register_phosphor_weights(&mut fonts);
+    lb_ui::tokens::register_icon_fonts(&mut fonts);
     renderer.context.set_fonts(fonts);
     egui_extras::install_image_loaders(&renderer.context);
 

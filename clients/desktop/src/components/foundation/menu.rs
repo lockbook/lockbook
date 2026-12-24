@@ -1,14 +1,15 @@
 //! Locked desktop popup menu engine (`MenuEntry`, `MenuSwatch`, `paint_menu_at`)
-//! backed by `lb_ui::tokens::*` and `DesignElements`.
+//! backed by `lb_ui::tokens::*` and `overlay_host`.
 
 use egui::{Color32, CursorIcon, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use lb_ui::tokens::{ColorSystem, SurfaceGround, Weight, shortcut_tokens};
+use lb_ui::tokens::{ColorSystem, IconVariant, Radii, SurfaceGround, Weight, shortcut_tokens};
 
+use crate::components::foundation::overlay_host::{
+    paint_icon_centered, paint_overlay_plate, show_floating_tooltip,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::kit::chrome::SelectionChrome;
-use crate::components::kit::elements::{DesignElements, IconTone, paint_icon_centered};
-use crate::components::kit::input::{KbdCaps, measure_kbd, paint_kbd_right_on};
-use crate::components::kit::overlays::{OverlayStyle, TooltipSurface, show_floating_tooltip};
+use crate::components::kit::input::{measure_kbd, paint_kbd_right};
 
 const OVERLAY_PAD: f32 = 4.0;
 const ROW_H: f32 = 30.0;
@@ -153,7 +154,7 @@ fn measure_label(ui: &Ui, text: &str) -> f32 {
 }
 
 /// Natural width of a menu panel (at least `min_w`).
-pub fn menu_width(ui: &Ui, el: DesignElements, entries: &[MenuEntry], min_w: f32) -> f32 {
+pub fn menu_width(ui: &Ui, entries: &[MenuEntry], min_w: f32) -> f32 {
     let lead_col = has_leading_icons(entries);
     let fixed = OVERLAY_PAD * 2.0 + ROW_PAD_X * 2.0 + if lead_col { ROW_LEAD_W } else { 0.0 };
     entries
@@ -161,7 +162,7 @@ pub fn menu_width(ui: &Ui, el: DesignElements, entries: &[MenuEntry], min_w: f32
         .map(|e| match e {
             MenuEntry::Item { label, shortcut, .. } => {
                 let trail = shortcut.as_deref().map_or(0.0, |chord| {
-                    measure_kbd(ui, el.kbd, &shortcut_tokens(chord), ROW_H) + ROW_TRAIL_GAP
+                    measure_kbd(ui, &shortcut_tokens(chord)) + ROW_TRAIL_GAP
                 });
                 fixed + measure_label(ui, label) + trail
             }
@@ -182,16 +183,16 @@ pub fn menu_width(ui: &Ui, el: DesignElements, entries: &[MenuEntry], min_w: f32
 /// Paint a popup menu panel at `origin` and return any clicked item id + panel rect.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_menu_at(
-    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, menu_id: Id, origin: Pos2, min_width: f32,
+    ui: &mut Ui, cs: &ColorSystem, menu_id: Id, origin: Pos2, min_width: f32,
     entries: &[MenuEntry], kb_selected: Option<usize>,
 ) -> MenuOut {
     let norm = normalize_menu_entries(entries);
-    let width = menu_width(ui, el, &norm, min_width);
+    let width = menu_width(ui, &norm, min_width);
     let root_rect = Rect::from_min_size(origin, vec2(width, measure_menu_height(&norm)));
-    let radius = el.corner.surface_radius();
+    let radius = Radii::SURFACE;
     let row_radius = (radius - OVERLAY_PAD).max(3.0);
 
-    el.paint_overlay(ui.painter(), root_rect, radius, cs);
+    paint_overlay_plate(ui.painter(), root_rect, radius, cs);
 
     let lead_col = has_leading_icons(&norm);
     let mut clicked_id = None;
@@ -218,7 +219,6 @@ pub fn paint_menu_at(
                 paint_menu_item(
                     ui,
                     cs,
-                    el,
                     rr,
                     row_radius,
                     *icon,
@@ -234,7 +234,6 @@ pub fn paint_menu_at(
                 if let Some(hit) = paint_menu_swatch_row(
                     ui,
                     cs,
-                    el,
                     menu_id.with(("swatches", idx)),
                     rr,
                     swatches,
@@ -260,45 +259,26 @@ fn paint_separator(painter: &Painter, cs: &ColorSystem, rect: Rect) {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_menu_item(
-    ui: &Ui, cs: &ColorSystem, el: DesignElements, rect: Rect, radius: f32,
-    icon: Option<&'static str>, label: &str, shortcut: Option<&str>, checked: bool, danger: bool,
-    lead_col: bool, hot: bool,
+    ui: &Ui, cs: &ColorSystem, rect: Rect, radius: f32, icon: Option<&'static str>, label: &str,
+    shortcut: Option<&str>, checked: bool, danger: bool, lead_col: bool, hot: bool,
 ) {
     let neu = cs.neutral;
-    let rest_caps = KbdCaps { fill: neu.fill, border: Some(neu.border_subtle) };
-    let rest_icon = match el.icon_tone {
-        IconTone::Muted => neu.text_secondary,
-        IconTone::Matched => neu.text_primary,
-    };
+    let rest_icon = neu.text_secondary;
 
-    let (fill, stroke, text_ink, icon_ink, meta_ink, caps) = if danger {
+    let (fill, stroke, text_ink, icon_ink, meta_ink) = if danger {
         let red = cs.danger();
         if hot {
-            (red.tint_fill, Stroke::NONE, red.ink, red.ink, red.ink, rest_caps)
+            (red.tint_fill, Stroke::NONE, red.ink, red.ink, red.ink)
         } else {
-            (Color32::TRANSPARENT, Stroke::NONE, red.ink, red.ink, neu.text_muted, rest_caps)
+            (Color32::TRANSPARENT, Stroke::NONE, red.ink, red.ink, neu.text_muted)
         }
     } else if checked {
-        let sc = SelectionChrome::resolve_static(cs, el, SurfaceGround::Chrome, cs.accent());
-        (
-            sc.fill,
-            sc.stroke,
-            sc.text,
-            sc.icon,
-            sc.meta,
-            KbdCaps { fill: sc.kbd_bg, border: sc.kbd_border },
-        )
+        let sc = SelectionChrome::resolve_static(cs, SurfaceGround::Chrome, cs.accent());
+        (sc.fill, sc.stroke, sc.text, sc.icon, sc.meta)
     } else if hot {
-        (
-            neu.fill_hover,
-            Stroke::NONE,
-            neu.text_primary,
-            neu.text_primary,
-            neu.text_muted,
-            KbdCaps { fill: neu.fill_active, border: Some(neu.border_subtle) },
-        )
+        (neu.fill_hover, Stroke::NONE, neu.text_primary, neu.text_primary, neu.text_muted)
     } else {
-        (Color32::TRANSPARENT, Stroke::NONE, neu.text_primary, rest_icon, neu.text_muted, rest_caps)
+        (Color32::TRANSPARENT, Stroke::NONE, neu.text_primary, rest_icon, neu.text_muted)
     };
 
     if fill != Color32::TRANSPARENT {
@@ -320,7 +300,7 @@ fn paint_menu_item(
                 pos2(left + 8.0, cy),
                 glyph,
                 15.5,
-                el.icon_style,
+                IconVariant::Regular,
                 icon_ink,
             );
         }
@@ -329,7 +309,7 @@ fn paint_menu_item(
 
     if let Some(chord) = shortcut {
         let tokens = shortcut_tokens(chord);
-        paint_kbd_right_on(ui, el.kbd, &tokens, right, cy, rect.height(), meta_ink, caps);
+        paint_kbd_right(ui, &tokens, right, cy, meta_ink);
     }
 
     let sh = prepare_custom(ui.ctx(), label, LABEL_SIZE, LABEL_LH, Weight::Regular, 480.0, 1, false);
@@ -343,8 +323,8 @@ fn paint_menu_item(
 }
 
 fn paint_menu_swatch_row(
-    ui: &mut Ui, cs: &ColorSystem, el: DesignElements, row_id: Id, rect: Rect,
-    swatches: &[MenuSwatch], reset: &Option<(&'static str, String, bool)>,
+    ui: &mut Ui, cs: &ColorSystem, row_id: Id, rect: Rect, swatches: &[MenuSwatch],
+    reset: &Option<(&'static str, String, bool)>,
 ) -> Option<&'static str> {
     let n = swatches.len();
     let sw_w = n as f32 * SWATCH_CELL + n.saturating_sub(1) as f32 * SWATCH_GAP;
@@ -352,8 +332,7 @@ fn paint_menu_swatch_row(
     let total_w = sw_w + reset_w;
     let mut x = (rect.center().x - total_w * 0.5).max(rect.left() + ROW_PAD_X);
     let cy = rect.center().y;
-    let cell_r = el.corner.control_radius(SWATCH_CELL).min(5.0);
-    let ov = OverlayStyle { tooltip_surface: TooltipSurface::Matched, ..OverlayStyle::default() };
+    let cell_r = Radii::control(SWATCH_CELL).min(5.0);
     let mut clicked = None;
 
     for (si, sw) in swatches.iter().enumerate() {
@@ -366,7 +345,7 @@ fn paint_menu_swatch_row(
         let hovered = resp.hovered();
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            show_floating_tooltip(ui.ctx(), cs, el, ov, cell, cell_id.with("tip"), &sw.label, None);
+            show_floating_tooltip(ui.ctx(), cs, cell, cell_id.with("tip"), &sw.label, None);
         }
         if hovered {
             ui.painter().rect_filled(cell, cell_r, cs.neutral.fill_hover);
@@ -410,7 +389,7 @@ fn paint_menu_swatch_row(
             if *enabled {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            show_floating_tooltip(ui.ctx(), cs, el, ov, cell, btn_id.with("tip"), tip, None);
+            show_floating_tooltip(ui.ctx(), cs, cell, btn_id.with("tip"), tip, None);
         }
         if *enabled && hovered {
             ui.painter().rect_filled(cell, cell_r, cs.neutral.fill_hover);

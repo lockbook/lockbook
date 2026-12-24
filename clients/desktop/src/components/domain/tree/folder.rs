@@ -57,8 +57,7 @@ pub fn show_delete_tree(
     let w = crate::components::ui_width(ui).max(1.0);
 
     let ds = DesktopDs::resolve(ui.ctx());
-    let el = ds.el();
-    let rad = el.corner.control_radius(32.0);
+    let rad = lb_ui::tokens::Radii::control(32.0);
     let pin_top_r = rad.round() as u8;
     let corners = CornerRadius::same(pin_top_r);
     let fill = ds.cs.neutral.canvas;

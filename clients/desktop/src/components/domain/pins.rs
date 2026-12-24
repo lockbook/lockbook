@@ -180,11 +180,10 @@ fn paint_pin_row(
         .iter()
         .map(|(u, editing)| ds::kit::file_row::PresenceAvatar { username: u.as_str(), editing: *editing })
         .collect();
-    let mut fr = FileRow::new(&row_ds.cs, ds.el(), ds.file, icon, &row.name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.file, icon, &row.name)
         .ground(ds.sidebar_ground())
         .thread_badge(row.thread_badge)
         .presence_peers(&avatars)
-        .overlays(ds.overlays)
         .state(state)
         .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
         .hover_action_tint(0, ds.cs.warning().ink)

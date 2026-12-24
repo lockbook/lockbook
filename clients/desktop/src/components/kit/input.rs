@@ -18,13 +18,15 @@ use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
 use lb_ui::tokens::{
-    ColorSystem, Space, SurfaceGround, TextRole, Weight, lerp_color,
+    ColorSystem, IconVariant, Radii, Space, SurfaceGround, TextRole, Weight, lerp_color,
 };
 
+use crate::components::foundation::overlay_host::{
+    HOVER_ATTACK_SECS, MOTION_SETTLE_SECS, card_fill, paint_focus_halo_color, paint_icon_centered,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 
 use super::chrome::AnimChannel;
-use super::elements::{DesignElements, KbdStyle, paint_focus_halo, paint_icon_centered};
 
 type InputRewrite<'a> = dyn FnOnce(&str, usize, usize) -> (String, usize, usize) + 'a;
 
@@ -634,7 +636,6 @@ pub struct TextInputResponse {
 /// `[ leading icon ] [ leading chip ] [ lb_ui::controls::text_input + ghost completion ] [ static suffix ] [ meta / kbd ] [ clear × / reveal 👁 / copy ]`
 pub struct TextInput<'a> {
     cs: &'a ColorSystem,
-    el: DesignElements,
     style: InputStyle,
     text: &'a mut String,
     hint: &'a str,
@@ -666,12 +667,9 @@ pub struct TextInput<'a> {
 }
 
 impl<'a> TextInput<'a> {
-    pub fn new(
-        cs: &'a ColorSystem, el: DesignElements, style: InputStyle, text: &'a mut String,
-    ) -> Self {
+    pub fn new(cs: &'a ColorSystem, style: InputStyle, text: &'a mut String) -> Self {
         Self {
             cs,
-            el,
             style,
             text,
             hint: "",
@@ -850,9 +848,8 @@ impl<'a> TextInput<'a> {
 
     pub fn show(mut self, ui: &mut Ui, width: f32) -> TextInputResponse {
         let cs = self.cs;
-        let el = self.el;
         let h = self.size.height();
-        let rad = el.corner.control_radius(h);
+        let rad = Radii::control(h);
         let pad_x = self.size.pad_x();
         let host = self
             .id_salt
@@ -949,11 +946,7 @@ impl<'a> TextInput<'a> {
         let (hover_t, mh) = hch.step(
             if hovered { 1.0 } else { 0.0 },
             now,
-            if hovered {
-                el.motion_attack.duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if hovered { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         let (focus_t, mf) = if self.force_focus_preview {
             (fch.snap(1.0, now), false)
@@ -961,11 +954,7 @@ impl<'a> TextInput<'a> {
             fch.step(
                 if visual_focused { 1.0 } else { 0.0 },
                 now,
-                if visual_focused {
-                    el.motion_attack.duration_secs()
-                } else {
-                    el.motion_settle.duration_secs()
-                },
+                if visual_focused { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS },
             )
         };
         if mh || mf {
@@ -986,7 +975,6 @@ impl<'a> TextInput<'a> {
             paint_input_frame(
                 ui.painter(),
                 cs,
-                el,
                 self.style,
                 self.ground,
                 rect,
@@ -1017,7 +1005,7 @@ impl<'a> TextInput<'a> {
                 pos2(x_left + self.size.icon_size() * 0.5, cy),
                 icon,
                 self.size.icon_size(),
-                el.icon_style,
+                IconVariant::Regular,
                 ic_col,
             );
             x_left += self.size.icon_size() + 7.0;
@@ -1044,7 +1032,7 @@ impl<'a> TextInput<'a> {
                 .min((x_right - x_left - 56.0).max(40.0));
             let chip_r = Rect::from_center_size(pos2(x_left + chip_w * 0.5, cy), vec2(chip_w, chip_h));
             let chip_hit = Rect::from_center_size(chip_r.center(), vec2(chip_w.max(24.0), chip_h.max(24.0)));
-            let chip_rad = el.corner.control_radius(chip_h).min(6.0);
+            let chip_rad = Radii::control(chip_h).min(6.0);
             let close_r = Rect::from_min_max(
                 pos2(chip_r.right() - close_slot - 2.0, chip_r.top()),
                 chip_r.max,
@@ -1082,7 +1070,7 @@ impl<'a> TextInput<'a> {
                 close_r.center(),
                 phosphor::X,
                 10.5,
-                el.icon_style,
+                IconVariant::Regular,
                 acc.ink,
             );
             if chip_resp.clicked() && !passive {
@@ -1115,14 +1103,14 @@ impl<'a> TextInput<'a> {
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.fill_hover);
+                    .rect_filled(vis, Radii::control(btn_vis), neu.fill_hover);
             }
             paint_icon_centered(
                 ui.painter(),
                 r.center(),
                 if show_check { phosphor::CHECK } else { phosphor::COPY },
                 14.5,
-                el.icon_style,
+                IconVariant::Regular,
                 if show_check {
                     ok.ink
                 } else if a_resp.hovered() {
@@ -1148,7 +1136,7 @@ impl<'a> TextInput<'a> {
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.fill_hover);
+                    .rect_filled(vis, Radii::control(btn_vis), neu.fill_hover);
             }
             let glyph = if **revealed { phosphor::EYE_SLASH } else { phosphor::EYE };
             paint_icon_centered(
@@ -1156,7 +1144,7 @@ impl<'a> TextInput<'a> {
                 r.center(),
                 glyph,
                 15.0,
-                el.icon_style,
+                IconVariant::Regular,
                 if a_resp.hovered() || **revealed { neu.text_primary } else { neu.text_muted },
             );
             if a_resp.clicked() {
@@ -1175,14 +1163,14 @@ impl<'a> TextInput<'a> {
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.fill_hover);
+                    .rect_filled(vis, Radii::control(btn_vis), neu.fill_hover);
             }
             paint_icon_centered(
                 ui.painter(),
                 r.center(),
                 phosphor::X,
                 13.0,
-                el.icon_style,
+                IconVariant::Regular,
                 if a_resp.hovered() { neu.text_primary } else { neu.text_muted },
             );
             if a_resp.clicked() {
@@ -1205,7 +1193,7 @@ impl<'a> TextInput<'a> {
         }
         if let Some(chord) = self.trailing_kbd {
             if self.text.is_empty() && (!real_focused || self.borderless) {
-                let kbd_w = paint_kbd_right(ui, cs, el.kbd, chord, x_right, cy, h, neu.text_muted);
+                let kbd_w = paint_kbd_right(ui, chord, x_right, cy, neu.text_muted);
                 x_right -= kbd_w + 6.0;
             }
         }
@@ -1413,8 +1401,8 @@ pub(crate) struct InputFrameState {
 /// [`TextInput`] itself and field-style select triggers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_input_frame(
-    painter: &egui::Painter, cs: &ColorSystem, el: DesignElements, style: InputStyle,
-    ground: SurfaceGround, rect: Rect, rad: f32, st: InputFrameState,
+    painter: &egui::Painter, cs: &ColorSystem, style: InputStyle, ground: SurfaceGround,
+    rect: Rect, rad: f32, st: InputFrameState,
 ) {
     let neu = cs.neutral;
     let acc = cs.accent();
@@ -1430,9 +1418,7 @@ pub(crate) fn paint_input_frame(
             if hover_t > 0.01 { hov_fill.gamma_multiply(hover_t) } else { Color32::TRANSPARENT };
         let ffill = match ground {
             SurfaceGround::Canvas => neu.canvas,
-            SurfaceGround::Chrome | SurfaceGround::Elevated | SurfaceGround::Tinted => {
-                el.surface.card_fill(cs)
-            }
+            SurfaceGround::Chrome | SurfaceGround::Elevated | SurfaceGround::Tinted => card_fill(cs),
         };
         let rb = if hover_t > 0.01 {
             neu.border_subtle.gamma_multiply(hover_t)
@@ -1533,7 +1519,7 @@ pub(crate) fn paint_input_frame(
     } else {
         // Optional soft outer focus halo (never shifts layout)
         if let Some(hc) = halo_col {
-            paint_focus_halo(painter, rect, rad, hc);
+            paint_focus_halo_color(painter, rect, rad, hc);
         }
         if fill != Color32::TRANSPARENT {
             painter.rect_filled(rect, rad, fill);
@@ -1560,39 +1546,12 @@ pub(crate) fn paint_input_frame(
     }
 }
 
-/// Paint a tokenized shortcut chord right-aligned at `right_x`, obeying `KbdStyle`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_kbd_right(
-    ui: &Ui, cs: &ColorSystem, kbd: KbdStyle, tokens: &[&str], right_x: f32, cy: f32, field_h: f32,
-    ink: Color32,
-) -> f32 {
-    let caps = KbdCaps { fill: cs.neutral.fill, border: Some(cs.neutral.border_subtle) };
-    paint_kbd_right_on(ui, kbd, tokens, right_x, cy, field_h, ink, caps)
-}
-
-/// Width a chord occupies given each token's glyph width, per `KbdStyle`.
-fn kbd_chord_width(kbd: KbdStyle, token_widths: &[f32], cap_h: f32) -> f32 {
-    let gaps = token_widths.len().saturating_sub(1) as f32;
-    let tracked_w = token_widths.iter().sum::<f32>() + 2.0 * gaps;
-    match kbd {
-        KbdStyle::Inline => tracked_w,
-        KbdStyle::SingleCap => (tracked_w + 10.0).max(cap_h),
-        KbdStyle::PerKey => {
-            token_widths
-                .iter()
-                .map(|w| (w + 8.0).max(cap_h))
-                .sum::<f32>()
-                + 3.0 * gaps
-        }
-    }
-}
-
-/// Width [`paint_kbd_right`] will occupy for `tokens` in a control `field_h` tall.
-pub(crate) fn measure_kbd(ui: &Ui, kbd: KbdStyle, tokens: &[&str], field_h: f32) -> f32 {
+/// Width [`paint_kbd_right`] will occupy for inline-tracked `tokens`.
+pub(crate) fn measure_kbd(ui: &Ui, tokens: &[&str]) -> f32 {
     if tokens.is_empty() {
         return 0.0;
     }
-    let widths: Vec<f32> = tokens
+    let widths: f32 = tokens
         .iter()
         .map(|tok| {
             prepare_custom(
@@ -1607,30 +1566,18 @@ pub(crate) fn measure_kbd(ui: &Ui, kbd: KbdStyle, tokens: &[&str], field_h: f32)
             )
             .width()
         })
-        .collect();
-    kbd_chord_width(kbd, &widths, (field_h - 12.0).clamp(16.0, 20.0))
+        .sum();
+    widths + 2.0 * (tokens.len().saturating_sub(1) as f32)
 }
 
-/// Keycap plate colors for `KbdStyle::SingleCap` / `PerKey`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct KbdCaps {
-    pub(crate) fill: Color32,
-    pub(crate) border: Option<Color32>,
-}
-
-/// [`paint_kbd_right`] with explicit keycap colors, for chords that sit on a
-/// highlighted or tinted surface rather than the neutral ground.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_kbd_right_on(
-    ui: &Ui, kbd: KbdStyle, tokens: &[&str], right_x: f32, cy: f32, field_h: f32, ink: Color32,
-    caps: KbdCaps,
+/// Paint a tokenized inline shortcut chord right-aligned at `right_x`.
+pub(crate) fn paint_kbd_right(
+    ui: &Ui, tokens: &[&str], right_x: f32, cy: f32, ink: Color32,
 ) -> f32 {
     if tokens.is_empty() {
         return 0.0;
     }
-    let cap_h = (field_h - 12.0).clamp(16.0, 20.0);
     let inline_gap = 2.0;
-    let cap_gap = 3.0;
     let shaped: Vec<_> = tokens
         .iter()
         .map(|tok| {
@@ -1646,62 +1593,16 @@ pub(crate) fn paint_kbd_right_on(
             )
         })
         .collect();
-    let widths: Vec<f32> = shaped.iter().map(|s| s.width()).collect();
-    let tracked_w: f32 =
-        widths.iter().sum::<f32>() + inline_gap * (shaped.len().saturating_sub(1) as f32);
-    let total_w = kbd_chord_width(kbd, &widths, cap_h);
+    let total_w: f32 = shaped.iter().map(|s| s.width()).sum::<f32>()
+        + inline_gap * (shaped.len().saturating_sub(1) as f32);
     let mut x = right_x - total_w;
-    match kbd {
-        KbdStyle::Inline => {
-            for (i, sh) in shaped.iter().enumerate() {
-                if i > 0 {
-                    x += inline_gap;
-                }
-                let w = sh.width();
-                paint_on_baseline(ui.painter(), sh, x, cy + sh.metrics.ascender_h * 0.5, ink);
-                x += w;
-            }
+    for (i, sh) in shaped.iter().enumerate() {
+        if i > 0 {
+            x += inline_gap;
         }
-        KbdStyle::SingleCap => {
-            let r = Rect::from_center_size(pos2(x + total_w * 0.5, cy), vec2(total_w, cap_h));
-            ui.painter().rect_filled(r, 4.0, caps.fill);
-            if let Some(bdr) = caps.border {
-                ui.painter()
-                    .rect_stroke(r, 4.0, Stroke::new(1.0, bdr), StrokeKind::Inside);
-            }
-            let mut gx = r.center().x - tracked_w * 0.5;
-            for (i, sh) in shaped.iter().enumerate() {
-                if i > 0 {
-                    gx += inline_gap;
-                }
-                let w = sh.width();
-                paint_on_baseline(ui.painter(), sh, gx, cy + sh.metrics.ascender_h * 0.5, ink);
-                gx += w;
-            }
-        }
-        KbdStyle::PerKey => {
-            for (i, sh) in shaped.iter().enumerate() {
-                if i > 0 {
-                    x += cap_gap;
-                }
-                let w = sh.width();
-                let cw = (w + 8.0).max(cap_h);
-                let r = Rect::from_center_size(pos2(x + cw * 0.5, cy), vec2(cw, cap_h));
-                ui.painter().rect_filled(r, 4.0, caps.fill);
-                if let Some(bdr) = caps.border {
-                    ui.painter()
-                        .rect_stroke(r, 4.0, Stroke::new(1.0, bdr), StrokeKind::Inside);
-                }
-                paint_on_baseline(
-                    ui.painter(),
-                    sh,
-                    r.center().x - w * 0.5,
-                    cy + sh.metrics.ascender_h * 0.5,
-                    ink,
-                );
-                x += cw;
-            }
-        }
+        let w = sh.width();
+        paint_on_baseline(ui.painter(), sh, x, cy + sh.metrics.ascender_h * 0.5, ink);
+        x += w;
     }
     total_w
 }

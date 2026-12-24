@@ -29,6 +29,10 @@ use crate::components::ds::{
     self, DesktopDs,
     kit::file_icons::{FileIconVariant, paint_file_icon},
 };
+use crate::components::foundation::overlay_host::{
+    card_fill, overlay_shadow_shape, overlay_stroke, paint_icon_centered,
+};
+use lb_ui::tokens::{IconVariant, Radii};
 use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{
@@ -559,11 +563,10 @@ fn os_drop_pill_center(container: Rect, pill_h: f32, pill_at_bottom: bool) -> Po
 pub fn paint_os_drop_overlay(
     ctx: &egui::Context, ds: &DesktopDs, target: &OsDropTarget, visual: OsDropVisual,
 ) {
-    let el = ds.el();
     let accent = ds.cs.accent().solid;
     let wash = accent.gamma_multiply(0.10);
     let border = accent.gamma_multiply(0.70);
-    let card_fill = el.surface.card_fill(&ds.cs);
+    let fill = card_fill(&ds.cs);
     let label = target.pill_label();
     let icon = match target {
         OsDropTarget::AttachToDoc { .. } => phosphor::PAPERCLIP,
@@ -629,10 +632,10 @@ pub fn paint_os_drop_overlay(
             let corners = CornerRadius::same(pill_radius as u8);
 
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(pill_rect, pill_radius, &ds.cs),
-                egui::Shape::rect_filled(pill_rect, corners, card_fill),
+                overlay_shadow_shape(pill_rect, pill_radius, &ds.cs),
+                egui::Shape::rect_filled(pill_rect, corners, fill),
             ];
-            let card_stroke = el.overlay_stroke(&ds.cs);
+            let card_stroke = overlay_stroke(&ds.cs);
             if card_stroke != Stroke::NONE {
                 shapes.push(egui::Shape::rect_stroke(
                     pill_rect,
@@ -645,12 +648,12 @@ pub fn paint_os_drop_overlay(
 
             let cy = pill_rect.center().y;
             let ix = pill_rect.left() + pad_x + icon_w * 0.5;
-            ds::kit::elements::paint_icon_centered(
+            paint_icon_centered(
                 ui.painter(),
                 pos2(ix, cy),
                 icon,
                 16.0,
-                el.icon_style,
+                IconVariant::Regular,
                 accent,
             );
             let tx = pill_rect.left() + pad_x + icon_w + gap;
@@ -1608,9 +1611,8 @@ fn show_thread_attachments_popover(
         .y
         .clamp(screen.top() + 8.0, (screen.bottom() - 280.0).max(8.0));
 
-    let el = ds.el();
-    let card_fill = el.surface.card_fill(&ds.cs);
-    let pop_radius = el.corner.surface_radius();
+    let fill = card_fill(&ds.cs);
+    let pop_radius = Radii::SURFACE;
 
     let area_resp = Area::new(Id::unique("shell_attachments_popover_area"))
         .order(Order::Foreground)
@@ -1659,7 +1661,7 @@ fn show_thread_attachments_popover(
                         ScrollView::vertical(&ds.cs, scroll_id)
                             .extent(Extent::Fixed(list_h))
                             .cross(inner_w)
-                            .ground(card_fill)
+                            .ground(fill)
                             .edges(Edge::Bare, Edge::Open)
                             .tail(false)
                             .row(ROW_H)
@@ -1727,7 +1729,7 @@ fn show_thread_attachments_popover(
                         ScrollView::vertical(&ds.cs, scroll_id)
                             .extent(Extent::Fixed(list_h))
                             .cross(inner_w)
-                            .ground(card_fill)
+                            .ground(fill)
                             .edges(Edge::Bare, Edge::Open)
                             .tail(false)
                             .row(THREAD_REF_ROW_H)
@@ -1850,10 +1852,10 @@ fn show_thread_attachments_popover(
 
             let pop_rect = inner.response.rect;
             let corners = CornerRadius::same(pop_radius.round() as u8);
-            let card_stroke = el.overlay_stroke(&ds.cs);
+            let card_stroke = overlay_stroke(&ds.cs);
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
-                egui::Shape::rect_filled(pop_rect, corners, card_fill),
+                overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
+                egui::Shape::rect_filled(pop_rect, corners, fill),
             ];
             if card_stroke != Stroke::NONE {
                 shapes.push(egui::Shape::rect_stroke(
@@ -2122,9 +2124,8 @@ fn show_attachments_popover(
         .y
         .clamp(screen.top() + 8.0, (screen.bottom() - 220.0).max(8.0));
 
-    let el = ds.el();
-    let card_fill = el.surface.card_fill(&ds.cs);
-    let pop_radius = el.corner.surface_radius();
+    let fill = card_fill(&ds.cs);
+    let pop_radius = Radii::SURFACE;
 
     let area_resp = Area::new(Id::unique("shell_attachments_popover_area"))
         .order(Order::Foreground)
@@ -2270,7 +2271,7 @@ fn show_attachments_popover(
                         ScrollView::vertical(&ds.cs, scroll_id)
                             .extent(Extent::Fixed(list_h))
                             .cross(inner_w)
-                            .ground(card_fill)
+                            .ground(fill)
                             .edges(Edge::Bare, Edge::Open)
                             .tail(false)
                             .row(ROW_H)
@@ -2344,7 +2345,7 @@ fn show_attachments_popover(
                     } else {
                         ds.cs.warning().tint_fill
                     };
-                    let rm_r = el.corner.control_radius(footer_h).round() as u8;
+                    let rm_r = Radii::control(footer_h).round() as u8;
                     ui.painter()
                         .rect_filled(rm_slot, CornerRadius::same(rm_r), rm_bg);
                     let rm_ink = ds.cs.warning().ink;
@@ -2363,10 +2364,10 @@ fn show_attachments_popover(
 
             let pop_rect = inner.response.rect;
             let corners = CornerRadius::same(pop_radius.round() as u8);
-            let card_stroke = el.overlay_stroke(&ds.cs);
+            let card_stroke = overlay_stroke(&ds.cs);
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
-                egui::Shape::rect_filled(pop_rect, corners, card_fill),
+                overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
+                egui::Shape::rect_filled(pop_rect, corners, fill),
             ];
             if card_stroke != Stroke::NONE {
                 shapes.push(egui::Shape::rect_stroke(
@@ -2398,7 +2399,6 @@ fn paint_attachment_row(
     app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, is_markdown: bool,
     row: &AttachmentRowMeta, inner_w: f32, queue: &mut Vec<Action>,
 ) {
-    let el = ds.el();
     let (rect, _) = ui.allocate_exact_size(vec2(inner_w, ROW_H), Sense::hover());
     let row_hovered = ui
         .ctx()
@@ -2439,7 +2439,6 @@ fn paint_attachment_row(
             18.0,
             icon,
             FileIconVariant::LayeredSvg,
-            el.file_icon_palette,
             &ds.cs,
         );
     }
@@ -2656,12 +2655,12 @@ fn paint_row_icon_action(
     } else {
         ds.cs.neutral.text_secondary
     };
-    ds::kit::elements::paint_icon_centered(
+    paint_icon_centered(
         ui.painter(),
         slot.center(),
         icon,
         14.0,
-        ds.el().icon_style,
+        IconVariant::Regular,
         ink,
     );
     ds::show_tooltip(ui.ctx(), ds, &resp, tip, None);

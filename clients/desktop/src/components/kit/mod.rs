@@ -5,11 +5,9 @@
 
 pub mod chrome;
 pub mod dnd;
-pub mod elements;
 pub mod emoji_gray;
 pub mod file_icons;
 pub mod file_row;
 pub mod input;
-pub mod overlays;
 pub mod sidebar;
 pub mod sticky;

@@ -1,5 +1,5 @@
-//! Transient bottom-of-window toasts backed by Lockbook's Design System
-//! (`DesktopDs` + `kit::overlays` + `lb_ui::primitives::status::Tone`).
+//! Transient bottom-of-window toasts backed directly by
+//! `lb_ui::controls::callout::toast` (`Props`, `State`, `handle_input`, `layout`, `paint`).
 //!
 //! - **Non-focusable** (no sticky-field fights).
 //! - **Auto-dismiss** after a short lifetime with a quiet bottom countdown hairline.
@@ -9,17 +9,17 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
+use egui::{Area, CursorIcon, Id, Order, Rect, Sense, pos2};
 
 use crate::components::Theme;
 use lb_ui::controls::callout::callout::default_icon as tone_default_icon;
-use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize};
+use lb_ui::controls::callout::toast as lb_toast;
+use lb_ui::core::{MeasureCtx, PaintCtx, earliest_time};
 use lb_ui::primitives::status::Tone as StatusTone;
-use lb_ui::tokens::{Ink, Space as DsSpace, TextRole};
+use lb_ui::tokens::Space as DsSpace;
 
-use crate::components::ds::{DesktopDs, kit::elements::paint_icon_centered};
-use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
-use crate::components::foundation::ui_host::{activated, show_button};
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::ui_host::{frame_input, schedule_valid_until};
 use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
@@ -68,6 +68,8 @@ struct ToastItem {
     last_tick: Instant,
     hovered: bool,
     lifetime: Duration,
+    toast_state: lb_toast::State,
+    entered: bool,
 }
 
 /// Thread-safe queue for background workers (import, etc.).
@@ -194,6 +196,8 @@ impl ToastHost {
             last_tick: now,
             hovered: false,
             lifetime,
+            toast_state: lb_toast::State::closed(),
+            entered: false,
         });
     }
 
@@ -236,18 +240,14 @@ impl ToastHost {
         ctx.request_repaint_after(Duration::from_millis(60));
 
         let ds = DesktopDs::resolve(ctx);
-        let el = ds.el();
+        let egui_now = ctx.input(|i| i.time);
+        let base_input = frame_input(ctx);
         let screen = ctx.content_rect();
         let left_inset = left_inset.max(0.0);
         let canvas_w = (screen.width() - left_inset).max(220.0);
+        let canvas_cx = screen.left() + left_inset + canvas_w * 0.5;
         let max_w = (canvas_w - DsSpace::S24.pts() * 2.0).clamp(220.0, 440.0);
-        let anchor_x_off = left_inset * 0.5;
-        let pad_x = 12.0;
-        let pad_y = 10.0;
-        let gap = 8.0;
-        let radius = el.corner.surface_radius().min(10.0);
-        let corners = CornerRadius::same(radius.round() as u8);
-        let travel = ds.overlays.motion.toast_offset_pts();
+        let gap = DsSpace::S8.pts();
         let base_bottom_pad = DsSpace::S24
             .pts()
             .max(if bottom_clearance > 0.0 { bottom_clearance + DsSpace::S12.pts() } else { 0.0 });
@@ -257,147 +257,90 @@ impl ToastHost {
         let pointer_pos = ctx.pointer_latest_pos();
 
         for it in self.items.iter_mut().rev() {
-            let age = it.elapsed;
-            let age_s = age.as_secs_f32();
+            let age_s = it.elapsed.as_secs_f32();
             let life_s = it.lifetime.as_secs_f32();
             let rem_frac = (1.0 - age_s / life_s).clamp(0.0, 1.0);
-
-            let enter_dur = ds.overlays.motion.duration_secs(el).max(0.001);
-            let exit_dur = ds.overlays.motion.exit_secs(el).max(0.001);
             let left_s = (life_s - age_s).max(0.0);
-            let (alpha, dy) = if age_s < enter_dur {
-                ds.overlays.motion.enter_sample(age_s / enter_dur, travel)
-            } else if left_s < exit_dur {
-                ds.overlays.motion.exit_sample(1.0 - left_s / exit_dur, travel)
-            } else {
-                (1.0, 0.0)
-            };
+
+            if !it.entered {
+                it.entered = true;
+                it.toast_state.show(egui_now - 0.016);
+            } else if !it.hovered && left_s < 0.12 && it.toast_state.is_open() {
+                it.toast_state.hide(egui_now);
+            }
 
             let tone = match it.kind {
                 ToastKind::Error => StatusTone::Danger,
                 ToastKind::Info => StatusTone::Info,
             };
-            let text_ink = match it.kind {
-                ToastKind::Error => Ink::Danger,
-                ToastKind::Info => Ink::Primary,
-            };
-            let (_, tone_border, tone_ink, tone_solid) = tone.colors(&ds.cs);
-            let card_fill = el.surface.card_fill(&ds.cs);
-            let card_stroke = match it.kind {
-                ToastKind::Error => Stroke::new(1.0, tone_border),
-                ToastKind::Info => el.overlay_stroke(&ds.cs),
-            };
             let has_action = it.action.is_some();
 
+            let mut props = lb_toast::Props::new(tone, &it.message)
+                .icon(tone_default_icon(tone))
+                .dismissible(false)
+                .remaining(rem_frac);
+            if let Some(act) = &it.action {
+                props = props.action_label(&act.label);
+            }
+
+            let m = MeasureCtx::new(ctx, egui_now);
+            let measured = lb_toast::measure_max_width(&props, max_w, &m);
+            let size = measured.size();
+            let origin = pos2(
+                (canvas_cx - size.w * 0.5)
+                    .clamp(screen.left() + DsSpace::S8.pts(), (screen.right() - size.w - DsSpace::S8.pts()).max(screen.left() + DsSpace::S8.pts()))
+                    .round(),
+                (bottom_y - size.h).max(screen.top() + DsSpace::S8.pts()).round(),
+            );
+            let layout = measured.at(origin);
+            let toast_out = lb_toast::handle_input(&mut it.toast_state, &props, Some(&layout), &base_input);
+            toast_out.effects.apply_to_egui(ctx);
+            if toast_out.effects.needs_repaint {
+                ctx.request_repaint();
+            }
+
+            let mut action_triggered = toast_out.action_clicked;
+            let mut valid_until = m.valid_until();
+
             let id = Id::unique(("shell_toast", it.id));
-            let resp = Area::new(id)
+            Area::new(id)
                 .order(Order::Foreground)
-                .anchor(
-                    Align2::CENTER_BOTTOM,
-                    vec2(anchor_x_off, -(screen.bottom() - bottom_y) + dy),
-                )
+                .fixed_pos(layout.rect.min)
                 .fade_in(false)
                 .interactable(has_action)
                 .sense(Sense::hover())
                 .show(ctx, |ui| {
-                    ui.set_opacity(alpha);
-                    let bg_idx = ui.painter().add(Shape::Noop);
-                    let inner = egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
-                        .show(ui, |ui| {
-                            let content_w = (max_w - pad_x * 2.0).max(160.0);
-                            let act_reserve = if has_action { 78.0 } else { 0.0 };
-                            let msg_max_w = (content_w - 24.0 - act_reserve).max(80.0);
-                            let msg_sh = prepare_custom(
-                                ui.ctx(),
-                                &it.message,
-                                TextRole::Body.size(),
-                                TextRole::Body.line_height(),
-                                TextRole::Body.default_weight(),
-                                msg_max_w,
-                                3,
-                                false,
-                            );
-                            let msg_col = text_ink.resolve(&ds.cs);
-                            let row_h = msg_sh.height().max(if has_action {
-                                ButtonSize::Compact.height()
-                            } else {
-                                TextRole::Body.line_height()
-                            });
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                                let (ic_r, _) =
-                                    ui.allocate_exact_size(vec2(16.0, row_h), Sense::hover());
-                                paint_icon_centered(
-                                    ui.painter(),
-                                    ic_r.center(),
-                                    tone_default_icon(tone),
-                                    14.5,
-                                    el.icon_style,
-                                    tone_ink,
-                                );
-                                let (msg_r, _) = ui.allocate_exact_size(
-                                    vec2(msg_sh.width(), row_h),
-                                    Sense::hover(),
-                                );
-                                if msg_sh.metrics.lines <= 1 {
-                                    paint_on_baseline(
-                                        ui.painter(),
-                                        &msg_sh,
-                                        msg_r.left(),
-                                        msg_r.center().y + msg_sh.metrics.ascender_h * 0.5,
-                                        msg_col,
-                                    );
-                                } else {
-                                    let top = msg_r.center().y - msg_sh.height() * 0.5;
-                                    let mut p = lb_ui::core::PaintCtx::new(ui.painter().clone(), 0.0);
-                                    msg_sh.paint_at(&mut p, pos2(msg_r.left(), top), msg_col);
-                                }
-                                if let Some(act) = &it.action {
-                                    let props = BtnProps::secondary(&act.label).compact();
-                                    let btn = show_button(
-                                        ui,
-                                        ui.make_persistent_id(("toast_act", it.id)),
-                                        &props,
-                                        &ds.cs,
-                                    );
-                                    if activated(&btn) {
-                                        queue.push(act.action.clone());
-                                        dismiss_ids.push(it.id);
-                                    }
-                                }
-                            });
-                        })
-                        .response;
-
-                    let r = inner.rect;
-                    let mut shapes = vec![
-                        el.surface.overlay_shadow_shape(r, radius, &ds.cs),
-                        Shape::rect_filled(r, corners, card_fill),
-                    ];
-                    if card_stroke != Stroke::NONE {
-                        shapes.push(Shape::rect_stroke(r, corners, card_stroke, StrokeKind::Inside));
-                    }
-                    // Quiet 2pt countdown hairline clipped along the bottom edge.
-                    let bar_w = (r.width() - radius * 2.0).max(0.0) * rem_frac;
-                    if bar_w > 1.0 {
-                        let bar_r = Rect::from_min_size(
-                            pos2(r.left() + radius, r.bottom() - 2.0),
-                            vec2(bar_w, 2.0),
+                    ui.allocate_exact_size(layout.rect.size(), Sense::hover());
+                    if let Some(act_lay) = &layout.action_btn {
+                        let btn_resp = ui.interact(
+                            act_lay.rect,
+                            ui.make_persistent_id(("toast_act", it.id)),
+                            Sense::click(),
                         );
-                        shapes.push(Shape::rect_filled(
-                            bar_r,
-                            CornerRadius::same(1),
-                            tone_solid.gamma_multiply(0.55),
-                        ));
+                        if btn_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if btn_resp.clicked() {
+                            action_triggered = true;
+                        }
                     }
-                    ui.painter().set(bg_idx, Shape::Vec(shapes));
+                    let mut pctx = PaintCtx::new(ui.painter().clone(), egui_now);
+                    lb_toast::paint(&it.toast_state, &props, &layout, &ds.cs, &mut pctx);
+                    valid_until = earliest_time(valid_until, pctx.valid_until);
                 });
 
-            it.hovered = pointer_pos.is_some_and(|p| resp.response.rect.contains(p));
-            rendered_rects.push(resp.response.rect);
-            bottom_y -= resp.response.rect.height().max(38.0) + gap;
+            schedule_valid_until(ctx, egui_now, valid_until);
+
+            if action_triggered {
+                if let Some(act) = &it.action {
+                    queue.push(act.action.clone());
+                }
+                dismiss_ids.push(it.id);
+            }
+
+            it.hovered = pointer_pos.is_some_and(|p| layout.rect.contains(p));
+            rendered_rects.push(layout.rect);
+            bottom_y = layout.rect.top() - gap;
         }
         if !dismiss_ids.is_empty() {
             self.items.retain(|it| !dismiss_ids.contains(&it.id));

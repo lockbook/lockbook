@@ -13,9 +13,12 @@ use workspace_rs::style::layout::PadContent;
 
 use lb_ui::primitives::button::{Props as BtnProps, Size as ButtonSize, Variant as BtnVariant};
 use lb_ui::primitives::status::Tone as StatusTone;
-use lb_ui::tokens::{TextRole, Weight};
+use lb_ui::tokens::{IconVariant, Radii, TextRole, Weight};
 
-use crate::components::ds::{self, DesktopDs, kit::elements::paint_icon_centered};
+use crate::components::ds::{self, DesktopDs};
+use crate::components::foundation::overlay_host::{
+    card_fill, overlay_shadow_shape, overlay_stroke, paint_contact_shadow, paint_icon_centered,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::{
     activated, paint_progress_bar, show_button, show_button_at, show_icon_button,
@@ -156,14 +159,13 @@ impl PadContent for ImportCard<'_> {
 
     fn place(&mut self, ui: &mut Ui, rect: Rect) {
         let ds = DesktopDs::resolve(ui.ctx());
-        let el = ds.el();
         let m = self.measure_parts(ui, &ds, rect.width());
         let (p, g) = (PAD.pts(), GAP.pts());
-        let radius = el.corner.surface_radius().min(10.0);
+        let radius = Radii::SURFACE.min(10.0);
         let corners = CornerRadius::same(radius.round() as u8);
-        let card_fill = el.surface.card_fill(&ds.cs);
-        el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
-        ui.painter().rect_filled(rect, corners, card_fill);
+        let fill = card_fill(&ds.cs);
+        paint_contact_shadow(ui.painter(), rect, radius, &ds.cs);
+        ui.painter().rect_filled(rect, corners, fill);
         ui.painter().rect_stroke(
             rect,
             corners,
@@ -180,7 +182,7 @@ impl PadContent for ImportCard<'_> {
             pos2(left + m.mark * 0.5, top + m.mark * 0.5),
             self.icon(),
             15.0,
-            el.icon_style,
+            IconVariant::Regular,
             tone_ink,
         );
 
@@ -313,11 +315,10 @@ pub fn show_import_tray(
     }
 
     let ds = DesktopDs::resolve(ctx);
-    let el = ds.el();
-    let radius = el.corner.surface_radius().min(10.0);
+    let radius = Radii::SURFACE.min(10.0);
     let corners = CornerRadius::same(radius.round() as u8);
-    let card_fill = el.surface.card_fill(&ds.cs);
-    let card_stroke = el.overlay_stroke(&ds.cs);
+    let fill = card_fill(&ds.cs);
+    let stroke = overlay_stroke(&ds.cs);
     let tray_w = 344.0_f32.min((ctx.content_rect().width() - 32.0).max(240.0));
 
     Area::new(Id::unique("shell_import_tray"))
@@ -583,11 +584,11 @@ pub fn show_import_tray(
                     .response;
                 let r = inner.rect;
                 let mut shapes = vec![
-                    el.surface.overlay_shadow_shape(r, radius, &ds.cs),
-                    Shape::rect_filled(r, corners, card_fill),
+                    overlay_shadow_shape(r, radius, &ds.cs),
+                    Shape::rect_filled(r, corners, fill),
                 ];
-                if card_stroke != Stroke::NONE {
-                    shapes.push(Shape::rect_stroke(r, corners, card_stroke, StrokeKind::Inside));
+                if stroke != Stroke::NONE {
+                    shapes.push(Shape::rect_stroke(r, corners, stroke, StrokeKind::Inside));
                 }
                 ui.painter().set(bg_idx, Shape::Vec(shapes));
             }

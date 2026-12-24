@@ -2764,7 +2764,6 @@ pub(crate) mod test_harness {
     use lb::model::wire::WireFormat;
     use workspace_rs::file_cache::FileCache;
 
-    use crate::components::kit::elements;
     use crate::shell::ShellApp;
     use crate::shell::session::{Ready, Session};
 
@@ -2847,7 +2846,7 @@ pub(crate) mod test_harness {
             let ctx = Context::default();
             let mut fonts = FontDefinitions::default();
             workspace_rs::register_fonts(&mut fonts);
-            elements::register_phosphor_weights(&mut fonts);
+            lb_ui::tokens::register_icon_fonts(&mut fonts);
             ctx.set_fonts(fonts);
             ctx.data_mut(|d| d.insert_temp(Id::unique("design_fonts_installed"), ()));
             let _font_system = workspace_rs::register_font_system(&ctx);

@@ -19,11 +19,14 @@
 
 use lb_ui::containers::overlay::option_list;
 use lb_ui::primitives::button::Props as BtnProps;
-use lb_ui::tokens::{Contrast, Hue, SurfaceGround, Weight};
+use lb_ui::tokens::{Contrast, Hue, Radii, SurfaceGround, Weight};
 
 use crate::components::ds::{
     DesktopDs,
     kit::chrome::SelectionChrome,
+};
+use crate::components::foundation::overlay_host::{
+    HOVER_ATTACK_SECS, MOTION_SETTLE_SECS, overlay_shadow_shape, overlay_stroke, paint_focus_halo,
 };
 use crate::components::foundation::scroll_host::{Edge, Extent, ScrollView};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
@@ -138,8 +141,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
     };
 
     let ds = DesktopDs::resolve(ctx);
-    let el = ds.el();
-    let plate_radius = el.corner.surface_radius();
+    let plate_radius = Radii::SURFACE;
     let plate_corners = CornerRadius::same(plate_radius.round() as u8);
     let rail_fill = ds.sidebar_fill();
     let canvas_fill = ds.cs.neutral.canvas;
@@ -155,7 +157,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             readout.plate = plate_rect;
 
             ui.painter()
-                .add(el.surface.overlay_shadow_shape(plate_rect, plate_radius, &ds.cs));
+                .add(overlay_shadow_shape(plate_rect, plate_radius, &ds.cs));
             ui.painter()
                 .rect_filled(plate_rect, plate_corners, rail_fill);
 
@@ -348,7 +350,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             let left_x = content_rect.left() + STROKE_HAIRLINE * 0.5;
             ui.painter().hline(content_rect.x_range(), top_y, edge);
             ui.painter().vline(left_x, content_rect.y_range(), edge);
-            let outer_stroke = el.overlay_stroke(&ds.cs);
+            let outer_stroke = overlay_stroke(&ds.cs);
             if outer_stroke != Stroke::NONE {
                 ui.painter().rect_stroke(
                     plate_rect,
@@ -608,7 +610,6 @@ fn accent_swatch_group(
     ui: &mut Ui, ds: &DesktopDs, id: Id, swatches: &[egui::Color32], selected: &mut usize,
 ) -> bool {
     const CELL: f32 = 24.0;
-    let el = ds.el();
     let cs = &ds.cs;
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     let mut changed = false;
@@ -629,18 +630,14 @@ fn accent_swatch_group(
                 changed = true;
             }
             let active = *selected == idx;
-            let dur = if hovered {
-                el.motion_attack.duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            };
+            let dur = if hovered { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS };
             let hover_t = ui
                 .ctx()
                 .animate_bool_with_time(id.with(("swatch_hover", idx)), hovered, dur);
-            let cell_r = el.corner.control_radius(CELL);
+            let cell_r = Radii::control(CELL);
 
             if active {
-                SelectionChrome::resolve_static(cs, el, SurfaceGround::Elevated, cs.accent())
+                SelectionChrome::resolve_static(cs, SurfaceGround::Elevated, cs.accent())
                     .paint(ui.painter(), cell, cell_r);
             } else if hover_t > 0.01 {
                 ui.painter()
@@ -651,7 +648,7 @@ fn accent_swatch_group(
             ui.painter().circle_filled(cell.center(), r, solid);
 
             if resp.has_focus() && keyboard_focus_visible(ui.ctx()) {
-                el.focus_ring.paint(ui.painter(), cell, cell_r, cs);
+                paint_focus_halo(ui.painter(), cell, cell_r, cs);
             }
         }
     });
@@ -878,8 +875,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
         if let Some(dump) = dump {
             ui.add(Spacer::new(Space::Sm));
             let ds = DesktopDs::resolve(ui.ctx());
-            let el = ds.el();
-            let radius = el.corner.surface_radius();
+            let radius = Radii::SURFACE;
             let corners = CornerRadius::same(radius.round() as u8);
             let fill = ds.cs.neutral.subtle;
             let bg_idx = ui.painter().add(Shape::Noop);

@@ -3,10 +3,13 @@
 
 use egui::{Color32, CornerRadius, CursorIcon, Id, Rect, Stroke, StrokeKind, Ui, pos2};
 use lb_ui::primitives::status::Tone as StatusTone;
-use lb_ui::tokens::{TextRole, Weight};
+use lb_ui::tokens::{IconVariant, Radii, TextRole, Weight};
 use workspace_rs::style::layout::PadContent;
 
-use crate::components::ds::{DesktopDs, kit::elements::paint_icon_centered};
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::overlay_host::{
+    card_fill, card_stroke, paint_contact_shadow, paint_icon_centered,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::ui_host::paint_progress_bar;
 use crate::components::{Theme, phosphor, sense_click};
@@ -40,17 +43,16 @@ impl PadContent for NudgeCard<'_> {
 
     fn place(&mut self, ui: &mut Ui, rect: Rect) {
         let ds = DesktopDs::resolve(ui.ctx());
-        let el = ds.el();
-        let radius = el.corner.surface_radius().min(10.0);
+        let radius = Radii::SURFACE.min(10.0);
         let corners = CornerRadius::same(radius.round() as u8);
-        let card_fill = el.surface.card_fill(&ds.cs);
+        let fill = card_fill(&ds.cs);
 
-        el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
-        ui.painter().rect_filled(rect, corners, card_fill);
-        let card_stroke = el.surface.stroke(ds.cs.neutral.border_subtle);
-        if card_stroke != Stroke::NONE {
+        paint_contact_shadow(ui.painter(), rect, radius, &ds.cs);
+        ui.painter().rect_filled(rect, corners, fill);
+        let stroke = card_stroke(&ds.cs, ds.cs.neutral.border_subtle);
+        if stroke != Stroke::NONE {
             ui.painter()
-                .rect_stroke(rect, corners, card_stroke, StrokeKind::Inside);
+                .rect_stroke(rect, corners, stroke, StrokeKind::Inside);
         }
 
         let x0 = rect.left() + PAD;
@@ -108,7 +110,7 @@ impl PadContent for NudgeCard<'_> {
             &ds.cs,
         );
 
-        let row_r = CornerRadius::same(el.corner.control_radius(ROW_H).round() as u8);
+        let row_r = CornerRadius::same(Radii::control(ROW_H).round() as u8);
 
         // Step 1: Create account (always completed)
         let r1_y = bar_y + BAR_H + BAR_TO_ROWS;
@@ -153,7 +155,7 @@ impl PadContent for NudgeCard<'_> {
                 pos2(x1 - 4.0, r2_cy),
                 phosphor::CARET_RIGHT,
                 11.5,
-                el.icon_style,
+                IconVariant::Regular,
                 ds.cs.neutral.text_muted,
             );
             if resp.clicked() {
@@ -196,7 +198,7 @@ impl PadContent for NudgeCard<'_> {
                 pos2(x1 - 4.0, r3_cy),
                 phosphor::CARET_RIGHT,
                 11.5,
-                el.icon_style,
+                IconVariant::Regular,
                 acc.ink,
             );
         } else {
@@ -242,7 +244,7 @@ fn paint_done_row(ui: &Ui, ds: &DesktopDs, x0: f32, x1: f32, y: f32, label: &str
         pos2(x0 + 8.0, cy),
         phosphor::CHECK,
         9.0,
-        ds.el().icon_style,
+        IconVariant::Regular,
         ok.ink,
     );
     paint_row_label(ui, x0, x1, cy, label, Weight::Regular, ds.cs.neutral.text_muted);

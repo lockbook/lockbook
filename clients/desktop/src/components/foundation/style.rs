@@ -154,7 +154,7 @@ fn ensure_fonts(ctx: &Context) {
     }
     let mut fonts = FontDefinitions::default();
     workspace_rs::register_fonts(&mut fonts);
-    crate::components::kit::elements::register_phosphor_weights(&mut fonts);
+    lb_ui::tokens::register_icon_fonts(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.data_mut(|d| d.insert_temp(id, ()));
 }

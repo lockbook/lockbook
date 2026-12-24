@@ -16,9 +16,11 @@
 //!   with smooth hover easing across every tree widget.
 
 use egui::{Color32, Context, Id, Painter, Rect, Stroke, StrokeKind};
-use lb_ui::tokens::{ColorSystem, HuePalette, SurfaceGround, lerp_color};
+use lb_ui::tokens::{ColorSystem, Contrast, HuePalette, SurfaceGround, lerp_color};
 
-use super::elements::{DesignElements, IconTone, PressFeel, SelectionBorder, SelectionSurface};
+use crate::components::foundation::overlay_host::{
+    HOVER_ATTACK_SECS, MOTION_SETTLE_SECS, PRESS_ATTACK_SECS,
+};
 use super::file_row::{FileStyle, IndentGuides, chevron_center_x};
 use super::sidebar::SidebarGround;
 
@@ -79,109 +81,39 @@ pub struct SelectionChrome {
 }
 
 impl SelectionChrome {
-    /// Resolve selection chrome for an interactive control with live `hover_t`
-    /// and `press_t` channels in `0.0..=1.0`.
+    /// Resolve selection chrome (`AccentTint`, borderless Standard / 1pt crisp High Contrast)
+    /// for an interactive control with live `hover_t` and `press_t` channels in `0.0..=1.0`.
     pub fn resolve(
-        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: HuePalette,
-        hover_t: f32, press_t: f32,
+        cs: &ColorSystem, _ground: SurfaceGround, sel_scale: HuePalette, hover_t: f32,
+        press_t: f32,
     ) -> Self {
         let eng = hover_t.max(press_t);
-        match el.selection_surface {
-            SelectionSurface::AccentTint => {
-                let base = lerp_color(sel_scale.tint_fill, sel_scale.tint_hover, hover_t);
-                let fill = lerp_color(base, sel_scale.tint_active, press_t);
-                let stroke = match el.selection_border {
-                    SelectionBorder::None => Stroke::NONE,
-                    SelectionBorder::Subtle => Stroke::new(1.0, sel_scale.border),
-                    SelectionBorder::Crisp => Stroke::new(
-                        1.0,
-                        lerp_color(sel_scale.border, sel_scale.border_strong, eng),
-                    ),
-                };
-                let text = sel_scale.ink;
-                let icon = text;
-                Self {
-                    fill,
-                    stroke,
-                    text,
-                    icon,
-                    meta: sel_scale.ink,
-                    kbd_bg: sel_scale.tint_active,
-                    kbd_border: Some(sel_scale.border),
-                }
-            }
-            SelectionSurface::NeutralStep => {
-                let (rest_bg, act_bg, bdr_sub, bdr, bdr_hi, text, text_lo) = match ground {
-                    SurfaceGround::Tinted => {
-                        let a = cs.accent();
-                        (
-                            a.tint_hover,
-                            a.tint_active,
-                            a.border,
-                            a.border,
-                            a.border_strong,
-                            a.ink,
-                            a.ink,
-                        )
-                    }
-                    SurfaceGround::Canvas | SurfaceGround::Chrome | SurfaceGround::Elevated => {
-                        let n = cs.neutral;
-                        (
-                            n.fill_hover,
-                            n.fill_active,
-                            n.border_subtle,
-                            n.border,
-                            n.border_strong,
-                            n.text_primary,
-                            n.text_secondary,
-                        )
-                    }
-                };
-                let base = lerp_color(rest_bg, act_bg, hover_t * 0.6);
-                let fill = lerp_color(base, act_bg, press_t);
-                let stroke = match el.selection_border {
-                    SelectionBorder::None => Stroke::NONE,
-                    SelectionBorder::Subtle => Stroke::new(1.0, lerp_color(bdr_sub, bdr, eng)),
-                    SelectionBorder::Crisp => Stroke::new(1.0, lerp_color(bdr, bdr_hi, eng)),
-                };
-                let icon = match el.icon_tone {
-                    IconTone::Muted => lerp_color(text_lo, text, eng),
-                    IconTone::Matched => text,
-                };
-                Self {
-                    fill,
-                    stroke,
-                    text,
-                    icon,
-                    meta: text_lo,
-                    kbd_bg: act_bg,
-                    kbd_border: Some(bdr_sub),
-                }
-            }
-            SelectionSurface::AccentSolid => {
-                let base = sel_scale.solid;
-                let hov = sel_scale.solid_hover;
-                let act = sel_scale.solid_active;
-                let fill = lerp_color(lerp_color(base, hov, hover_t), act, press_t);
-                let on_fill = sel_scale.on_solid;
-                Self {
-                    fill,
-                    stroke: Stroke::NONE,
-                    text: on_fill,
-                    icon: on_fill,
-                    meta: on_fill.gamma_multiply(0.72),
-                    kbd_bg: lerp_color(fill, on_fill, 0.16),
-                    kbd_border: None,
-                }
-            }
+        let base = lerp_color(sel_scale.tint_fill, sel_scale.tint_hover, hover_t);
+        let fill = lerp_color(base, sel_scale.tint_active, press_t);
+        let stroke = match cs.contrast {
+            Contrast::Standard => Stroke::NONE,
+            Contrast::High => Stroke::new(
+                1.0,
+                lerp_color(sel_scale.border, sel_scale.border_strong, eng),
+            ),
+        };
+        let text = sel_scale.ink;
+        Self {
+            fill,
+            stroke,
+            text,
+            icon: text,
+            meta: sel_scale.ink,
+            kbd_bg: sel_scale.tint_active,
+            kbd_border: Some(sel_scale.border),
         }
     }
 
     /// Resolve resting (unhovered, unpressed) selection chrome.
     pub fn resolve_static(
-        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: HuePalette,
+        cs: &ColorSystem, ground: SurfaceGround, sel_scale: HuePalette,
     ) -> Self {
-        Self::resolve(cs, el, ground, sel_scale, 0.0, 0.0)
+        Self::resolve(cs, ground, sel_scale, 0.0, 0.0)
     }
 
     /// Paint the fill and optional inside border at `rect` with corner `radius`.
@@ -196,7 +128,7 @@ impl SelectionChrome {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Shared Hover / Press Motion + PressFeel Geometry
+// 3. Shared Hover / Press Motion
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -209,32 +141,23 @@ pub struct HoverPressOut {
     pub press_dy: f32,
 }
 
-/// Step paired hover & press [`AnimChannel`]s and compute the [`PressFeel`]
-/// transform for any interactive rect.
+/// Step paired hover & press [`AnimChannel`]s for any interactive rect
+/// (locked `ColorOnly` press feel — control never shifts on press).
 #[allow(clippy::too_many_arguments)]
 pub fn step_hover_press(
-    ctx: &Context, id: Id, el: DesignElements, rect: Rect, radius: f32, hovered: bool,
-    pressed: bool, now: f64,
+    ctx: &Context, id: Id, rect: Rect, radius: f32, hovered: bool, pressed: bool, now: f64,
 ) -> HoverPressOut {
     let h_id = id.with("hp_hover");
     let mut hch = ctx.data(|d| d.get_temp::<AnimChannel>(h_id).unwrap_or_default());
     let h_target = if hovered || pressed { 1.0 } else { 0.0 };
-    let h_dur = if h_target > 0.5 {
-        el.motion_attack.duration_secs()
-    } else {
-        el.motion_settle.duration_secs()
-    };
+    let h_dur = if h_target > 0.5 { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS };
     let (hover_t, moving_h) = hch.step(h_target, now, h_dur);
     ctx.data_mut(|d| d.insert_temp(h_id, hch));
 
     let p_id = id.with("hp_press");
     let mut pch = ctx.data(|d| d.get_temp::<AnimChannel>(p_id).unwrap_or_default());
     let p_target = if pressed { 1.0 } else { 0.0 };
-    let p_dur = if pressed {
-        el.motion_attack.press_duration_secs()
-    } else {
-        el.motion_settle.duration_secs()
-    };
+    let p_dur = if pressed { PRESS_ATTACK_SECS } else { MOTION_SETTLE_SECS };
     let (press_t, moving_p) = pch.step(p_target, now, p_dur);
     ctx.data_mut(|d| d.insert_temp(p_id, pch));
 
@@ -242,23 +165,13 @@ pub fn step_hover_press(
         ctx.request_repaint();
     }
 
-    let (paint_rect, press_dy) = if press_t > 0.005 {
-        match el.press_feel {
-            PressFeel::ColorOnly => (rect, 0.0),
-            PressFeel::Settle => (rect, 0.5 * press_t),
-            PressFeel::MicroScale => (rect.shrink(0.6 * press_t), 0.0),
-        }
-    } else {
-        (rect, 0.0)
-    };
-    let paint_radius = (radius - (rect.height() - paint_rect.height()) * 0.5).max(1.0);
     HoverPressOut {
         hover_t,
         press_t,
         engaged: hover_t.max(press_t),
-        paint_rect,
-        paint_radius,
-        press_dy,
+        paint_rect: rect,
+        paint_radius: radius.max(1.0),
+        press_dy: 0.0,
     }
 }
 
@@ -271,7 +184,7 @@ pub fn step_hover_press(
 /// Returns `0.0` for `IndentGuides::None`, an eased `0.0..=1.0` scalar for
 /// `IndentGuides::Hover`, and `1.0` for `ActiveBranch` / `Always`.
 pub fn indent_guide_hover_alpha(
-    ctx: &Context, tree_id: Id, el: DesignElements, file_style: FileStyle, tree_hovered: bool,
+    ctx: &Context, tree_id: Id, file_style: FileStyle, tree_hovered: bool,
 ) -> f32 {
     match file_style.indent_guides {
         IndentGuides::None => 0.0,
@@ -280,11 +193,7 @@ pub fn indent_guide_hover_alpha(
             let ch_id = tree_id.with("indent_guide_hover_ch");
             let mut ch = ctx.data(|d| d.get_temp::<AnimChannel>(ch_id).unwrap_or_default());
             let target = if tree_hovered { 1.0 } else { 0.0 };
-            let dur = if target > 0.5 {
-                el.motion_attack.duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            };
+            let dur = if target > 0.5 { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS };
             let (alpha, moving) = ch.step(target, now, dur);
             ctx.data_mut(|d| d.insert_temp(ch_id, ch));
             if moving {
@@ -467,17 +376,12 @@ mod tests {
         assert!(nested.disabled);
 
         for mode in [Mode::Dark, Mode::Light] {
-            let cs = ColorSystem::derive(ThemeSeed::mnemonic(), mode);
-            for surf in [
-                SelectionSurface::AccentTint,
-                SelectionSurface::NeutralStep,
-                SelectionSurface::AccentSolid,
-            ] {
-                let el = DesignElements { selection_surface: surf, ..Default::default() };
-                let sc =
-                    SelectionChrome::resolve(&cs, el, SurfaceGround::Chrome, cs.accent(), 0.5, 0.0);
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let cs = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), mode, contrast);
+                let sc = SelectionChrome::resolve(&cs, SurfaceGround::Chrome, cs.accent(), 0.5, 0.0);
                 assert_ne!(sc.fill, Color32::TRANSPARENT);
                 assert_ne!(sc.text, sc.fill);
+                assert_eq!(sc.stroke != Stroke::NONE, contrast == Contrast::High);
             }
         }
     }

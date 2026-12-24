@@ -10,12 +10,12 @@ use egui::{CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, po
 use lb::Uuid;
 use crate::shell::ws_compat::BrowseMode;
 use lb_ui::primitives::button::Size as ButtonSize;
-use lb_ui::tokens::{Contrast, TextRole, Weight};
+use lb_ui::tokens::{Contrast, IconVariant, Radii, TextRole, Weight};
 use workspace_rs::tab::Destination;
 
-use crate::components::ds::{
-    self, DesktopDs,
-    kit::elements::{SelectionBorder, paint_icon_centered},
+use crate::components::ds::{self, DesktopDs};
+use crate::components::foundation::overlay_host::{
+    paint_focus_halo, paint_icon_centered, selection_stroke,
 };
 use crate::components::foundation::ui_host::keyboard_focus_visible;
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
@@ -107,7 +107,6 @@ pub fn show_in_bar(
     active: FolderViewMode, queue: &mut Vec<Action>,
 ) {
     let ctx = ui.ctx();
-    let el = ds.el();
 
     // Subtle hairline divider between the switcher and the trailing `•••` actions button.
     *right_x -= 4.0;
@@ -149,7 +148,7 @@ pub fn show_in_bar(
     let inner_w: f32 = seg_widths.iter().sum();
     let track_w = inner_w + TRACK_PAD * 2.0;
     let track_r = Rect::from_center_size(pos2(*right_x - track_w * 0.5, cy), vec2(track_w, TRACK_H));
-    let outer_radius = el.corner.control_radius(TRACK_H).clamp(6.0, 9.0);
+    let outer_radius = Radii::control(TRACK_H).clamp(6.0, 9.0);
     let inner_radius = (outer_radius - 2.0).max(4.0);
 
     // Outer segmented track capsule (borderless surface fill in Standard; 1pt hairline in High Contrast).
@@ -191,11 +190,7 @@ pub fn show_in_bar(
     let cap_corners = CornerRadius::same(inner_radius.round() as u8);
     ui.painter()
         .rect_filled(cap_rect, cap_corners, ds.cs.accent().tint_fill);
-    let cap_stroke = match el.selection_border {
-        SelectionBorder::None => Stroke::NONE,
-        SelectionBorder::Subtle => Stroke::new(1.0, ds.cs.accent().border),
-        SelectionBorder::Crisp => Stroke::new(1.0, ds.cs.accent().border_strong),
-    };
+    let cap_stroke = selection_stroke(&ds.cs, ds.cs.accent().border_strong);
     if cap_stroke != Stroke::NONE {
         ui.painter()
             .rect_stroke(cap_rect, cap_corners, cap_stroke, StrokeKind::Inside);
@@ -223,7 +218,7 @@ pub fn show_in_bar(
                 .rect_filled(seg_r, cap_corners, ds.cs.neutral.fill_hover);
         }
         if resp.has_focus() && keyboard_focus_visible(ctx) {
-            el.focus_ring.paint(ui.painter(), seg_r, inner_radius, &ds.cs);
+            paint_focus_halo(ui.painter(), seg_r, inner_radius, &ds.cs);
         }
 
         let icon_ink = if is_active {
@@ -243,7 +238,7 @@ pub fn show_in_bar(
             pos2(icon_cx, seg_r.center().y),
             mode.icon(),
             ICON_SIZE,
-            el.icon_active.resolve(el.icon_style, is_active),
+            if is_active { IconVariant::Duotone } else { IconVariant::Regular },
             icon_ink,
         );
 

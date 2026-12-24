@@ -596,10 +596,9 @@ fn share_access_list<R>(
     ui: &mut Ui, id: Id, height: f32, add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let ds = DesktopDs::resolve(ui.ctx());
-    let el = ds.el();
     let h = height.max(1.0);
     let w = ui_width(ui).max(1.0);
-    let radius = el.corner.control_radius(32.0);
+    let radius = lb_ui::tokens::Radii::control(32.0);
     let corners = CornerRadius::same(radius.round() as u8);
     let fill = ds.cs.neutral.canvas;
 

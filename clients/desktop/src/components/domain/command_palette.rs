@@ -387,19 +387,17 @@ pub fn show(
         None
     };
 
-    let el = ds.el();
+    use crate::components::foundation::overlay_host::{
+        PAPER_ENTER_SECS, card_fill, overlay_shadow_shape, overlay_stroke, paper_enter_sample,
+        scrim_alpha as overlay_scrim_alpha,
+    };
     let pass = ctx.cumulative_pass_nr();
     let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-    let dur = ds.overlays.motion.duration_secs(el);
-    let u = if dur <= 0.001 {
-        1.0
-    } else {
-        (((now - state.opened_at) as f32) / dur).clamp(0.0, 1.0)
-    };
+    let u = (((now - state.opened_at) as f32) / PAPER_ENTER_SECS).clamp(0.0, 1.0);
     if u < 1.0 {
         ctx.request_repaint();
     }
-    let (alpha, dy) = ds.overlays.motion.enter_sample(u, if anchored.is_some() { 5.0 } else { 8.0 });
+    let (alpha, dy) = paper_enter_sample(u, if anchored.is_some() { 5.0 } else { 8.0 });
 
     let screen = ctx.content_rect();
     let mut dismiss = false;
@@ -415,7 +413,7 @@ pub fn show(
     // can never jump above `shell_cmdk_card` (`Order::Foreground`) after a scrim
     // click or across `•••` / `⌘K` open sequences.
     if anchored.is_none() {
-        let scrim_alpha = (f32::from(ds.overlays.scrim.alpha(ds.cs.mode)) * alpha).round() as u8;
+        let scrim_alpha = (f32::from(overlay_scrim_alpha(ds.cs.mode)) * alpha).round() as u8;
         Area::new(Id::unique("shell_cmdk_scrim"))
             .order(Order::Middle)
             .fixed_pos(screen.min)
@@ -448,7 +446,7 @@ pub fn show(
         let y = screen.top() + (screen.height() * 0.14).clamp(52.0, 112.0) + dy;
         (w, x, y)
     };
-    let radius = el.corner.surface_radius();
+    let radius = lb_ui::tokens::Radii::SURFACE;
     let target_label = state
         .snapshot
         .scopes
@@ -504,7 +502,7 @@ pub fn show(
                     let default_cmdk_str = crate::components::ds::cmd_shortcut("K");
 
                     let inp_edit_id = if anchored.is_some() {
-                        let mut inp = TextInput::new(&ds.cs, el, ds.input, &mut state.query)
+                        let mut inp = TextInput::new(&ds.cs, ds.input, &mut state.query)
                             .id(input_id)
                             .size(InputSize::Command)
                             .ground(SurfaceGround::Chrome)
@@ -534,7 +532,7 @@ pub fn show(
                                         let pill_w = paint_scope_pill(ui, ds, &target_label);
                                         let edit_w = (card_w - 10.0 - pill_w - 2.0).max(100.0);
                                         let resp =
-                                            TextInput::new(&ds.cs, el, ds.input, &mut state.query)
+                                            TextInput::new(&ds.cs, ds.input, &mut state.query)
                                                 .id(input_id)
                                                 .size(InputSize::Command)
                                                 .ground(SurfaceGround::Chrome)
@@ -607,7 +605,7 @@ pub fn show(
                                     },
                                 );
                             } else {
-                                let card_fill = el.surface.card_fill(&ds.cs);
+                                let fill = card_fill(&ds.cs);
                                 let scroll_out =
                                     ScrollView::vertical(&ds.cs, Id::unique("shell_cmdk_scroll"))
                                         .extent(Extent::UpTo(max_list_h))
@@ -615,7 +613,7 @@ pub fn show(
                                         .content_hint(geometry.total_height)
                                         .scroll_to(reset_scroll.then_some(0.0))
                                         .reveal(reveal_range)
-                                        .ground(card_fill)
+                                        .ground(fill)
                                         .edges(Edge::ChromeRuled, Edge::Open)
                                         .row(ROW_H)
                                         .tail(false)
@@ -794,17 +792,17 @@ pub fn show(
                 state.last_card_rect = Some(card_rect);
             }
             let corners = CornerRadius::same(radius.round() as u8);
-            let card_fill = el.surface.card_fill(&ds.cs);
-            let card_stroke = el.overlay_stroke(&ds.cs);
+            let fill = card_fill(&ds.cs);
+            let stroke = overlay_stroke(&ds.cs);
             let mut shapes = vec![
-                el.surface.overlay_shadow_shape(card_rect, radius, &ds.cs),
-                egui::Shape::rect_filled(card_rect, corners, card_fill),
+                overlay_shadow_shape(card_rect, radius, &ds.cs),
+                egui::Shape::rect_filled(card_rect, corners, fill),
             ];
-            if card_stroke != Stroke::NONE {
+            if stroke != Stroke::NONE {
                 shapes.push(egui::Shape::rect_stroke(
                     card_rect,
                     corners,
-                    card_stroke,
+                    stroke,
                     StrokeKind::Inside,
                 ));
             }
@@ -912,7 +910,7 @@ fn paint_command_row(
 ) -> RowInteraction {
     let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
     let row_hovered_raw = ui.rect_contains_pointer(rect);
-    let radius = ds.el().corner.control_radius(ROW_H);
+    let radius = lb_ui::tokens::Radii::control(ROW_H);
     let fill = if selected {
         if item.command.destructive {
             ds.cs.danger().tint_fill
@@ -944,12 +942,12 @@ fn paint_command_row(
         } else {
             ds.cs.neutral.text_secondary
         };
-        crate::components::ds::kit::elements::paint_icon_centered(
+        crate::components::foundation::overlay_host::paint_icon_centered(
             ui.painter(),
             pos2(x + 8.0, rect.center().y),
             glyph,
             15.5,
-            ds.el().icon_style,
+            lb_ui::tokens::IconVariant::Regular,
             icon_ink,
         );
         x += 24.0;
@@ -1005,7 +1003,7 @@ fn paint_command_row(
         right_x = pill_r.left() - 8.0;
     } else if let Some(kbd) = keymap.label(item.command.id) {
         let tokens = shortcut_tokens(&kbd);
-        let kbd_w = crate::components::ds::kit::input::measure_kbd(ui, ds.el().kbd, &tokens, ROW_H);
+        let kbd_w = crate::components::ds::kit::input::measure_kbd(ui, &tokens);
         let pad_x = 5.0;
         let badge_w = kbd_w + pad_x * 2.0;
         let badge_h = 22.0;
@@ -1057,12 +1055,9 @@ fn paint_command_row(
         };
         let painted_w = crate::components::ds::kit::input::paint_kbd_right(
             ui,
-            &ds.cs,
-            ds.el().kbd,
             &tokens,
             right_x,
             rect.center().y,
-            ROW_H,
             kbd_ink,
         );
         if painted_w > 0.0 {

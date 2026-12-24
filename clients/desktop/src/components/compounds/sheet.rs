@@ -1,5 +1,5 @@
-//! Task-sheet chrome backed by Lockbook's Design System (`DesktopDs` +
-//! `kit::overlays`, `lb_ui::primitives::button`, and `lb_ui::tokens`).
+//! Task-sheet chrome backed by Lockbook's Design System (`DesktopDs`,
+//! `overlay_host`, `lb_ui::primitives::button`, and `lb_ui::tokens`).
 
 use egui::{Area, Color32, CornerRadius, Id, Layout, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use workspace_rs::style::chrome::{control_height, phosphor, shortcut_esc, shortcut_return};
@@ -7,10 +7,13 @@ use workspace_rs::style::color::Theme;
 use workspace_rs::style::layout::{FixedPadContent, PadContent, with_pad, with_pad_fit};
 use workspace_rs::style::spacer::{Rule, Spacer};
 
-use lb_ui::tokens::{TextRole, Weight};
+use lb_ui::tokens::{Radii, TextRole, Weight};
 
 use crate::components::atoms::button::{Button, icon_button};
 use crate::components::ds::DesktopDs;
+use crate::components::foundation::overlay_host::{
+    card_fill, overlay_shadow_shape, overlay_stroke, scrim_color,
+};
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
 use crate::components::foundation::space::Space;
@@ -41,12 +44,12 @@ pub fn centered_sheet_origin(screen: Rect, outer_w: f32, est_h: f32) -> Pos2 {
     pos2(x, y)
 }
 
-/// Full-window scrim using `DesktopDs::overlays.scrim`. Returns `true` if the
+/// Full-window scrim using Lockbook's locked Quiet scrim. Returns `true` if the
 /// user clicked the dim **outside** `sheet_layer` (dismiss).
 pub fn sheet_dim(ctx: &egui::Context, dim_id: Id, sheet_layer: egui::LayerId) -> bool {
     let ds = DesktopDs::resolve(ctx);
     let screen = ctx.content_rect();
-    let scrim_col = ds.overlays.scrim.color(ds.cs.mode);
+    let scrim_col = scrim_color(ds.cs.mode);
     let mut outside = false;
     Area::new(dim_id)
         .order(egui::Order::Middle)
@@ -72,8 +75,7 @@ pub fn sheet_dim(ctx: &egui::Context, dim_id: Id, sheet_layer: egui::LayerId) ->
 /// Paint a DS overlay sheet surface (`overlay_shadow_shape`, `card_fill`, `overlay_stroke`).
 fn paint_ds_sheet_plate(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Response {
     let ds = DesktopDs::resolve(ui.ctx());
-    let el = ds.el();
-    let radius = el.corner.surface_radius();
+    let radius = Radii::SURFACE;
     let corners = CornerRadius::same(radius.round() as u8);
     let bg_idx = ui.painter().add(Shape::Noop);
     let resp = egui::Frame::new()
@@ -82,14 +84,14 @@ fn paint_ds_sheet_plate(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Response {
         .show(ui, add)
         .response;
     let rect = resp.rect;
-    let card_fill = el.surface.card_fill(&ds.cs);
-    let card_stroke = el.overlay_stroke(&ds.cs);
+    let fill = card_fill(&ds.cs);
+    let stroke = overlay_stroke(&ds.cs);
     let mut shapes = vec![
-        el.surface.overlay_shadow_shape(rect, radius, &ds.cs),
-        Shape::rect_filled(rect, corners, card_fill),
+        overlay_shadow_shape(rect, radius, &ds.cs),
+        Shape::rect_filled(rect, corners, fill),
     ];
-    if card_stroke != Stroke::NONE {
-        shapes.push(Shape::rect_stroke(rect, corners, card_stroke, StrokeKind::Inside));
+    if stroke != Stroke::NONE {
+        shapes.push(Shape::rect_stroke(rect, corners, stroke, StrokeKind::Inside));
     }
     ui.painter().set(bg_idx, Shape::Vec(shapes));
     resp
@@ -188,7 +190,7 @@ fn sheet_title_with_ink(
     let mut closed = false;
     let close_rect = Rect::from_min_size(pos2(close_left, top_left.y), vec2(close_sz, row_h));
     let (_, _) = place_at(ui, close_rect, Layout::top_down(egui::Align::Center), |ui| {
-        if icon_button(ui, t, phosphor::X, false, ds.el().surface.card_fill(&ds.cs)).clicked() {
+        if icon_button(ui, t, phosphor::X, false, card_fill(&ds.cs)).clicked() {
             closed = true;
         }
     });

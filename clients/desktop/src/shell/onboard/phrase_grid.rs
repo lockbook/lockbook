@@ -320,7 +320,7 @@ pub fn show_import_grid(
     let (grid_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
 
     let ds = DesktopDs::resolve(ui.ctx());
-    let cell_cr = egui::CornerRadius::same(ds.el().corner.control_radius(CELL_H).round() as u8);
+    let cell_cr = egui::CornerRadius::same(lb_ui::tokens::Radii::control(CELL_H).round() as u8);
     let mut next_focus: Option<(usize, usize)> = None;
 
     for row in 0..GRID_ROWS {
@@ -573,7 +573,7 @@ pub fn show_import_grid(
 /// When `revealed` is false, all 24 cells render `•••••`.
 pub fn show_display_grid(ui: &mut Ui, _t: &Theme, words: &[&str], revealed: bool) -> Rect {
     let ds = DesktopDs::resolve(ui.ctx());
-    let cell_cr = egui::CornerRadius::same(ds.el().corner.control_radius(CELL_H).round() as u8);
+    let cell_cr = egui::CornerRadius::same(lb_ui::tokens::Radii::control(CELL_H).round() as u8);
     let total_w = ui_width(ui).max(1.0);
     let cell_w = ((total_w - CELL_GAP * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32).max(56.0);
     let total_h = GRID_ROWS as f32 * CELL_H + (GRID_ROWS as f32 - 1.0) * CELL_GAP;

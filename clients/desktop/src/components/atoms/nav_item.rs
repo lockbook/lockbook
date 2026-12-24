@@ -2,12 +2,14 @@
 //! Phosphor icon + label with DS `SelectionChrome` and smooth hover motion.
 
 use egui::{Color32, CornerRadius, CursorIcon, Response, Stroke, StrokeKind, Ui, pos2, vec2};
-use lb_ui::tokens::{SurfaceGround, Weight, lerp_color};
+use lb_ui::tokens::{IconVariant, Radii, SurfaceGround, Weight, lerp_color};
 
 use crate::components::ds::{
     DesktopDs,
     kit::chrome::{AnimChannel, SelectionChrome},
-    kit::elements::paint_icon_centered,
+};
+use crate::components::foundation::overlay_host::{
+    HOVER_ATTACK_SECS, MOTION_SETTLE_SECS, PRESS_ATTACK_SECS, paint_icon_centered,
 };
 use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::chrome::control_height;
@@ -34,7 +36,6 @@ impl<'a> NavItem<'a> {
 
     pub fn show(self, ui: &mut Ui) -> Response {
         let ds = DesktopDs::resolve(ui.ctx());
-        let el = ds.el();
         let pad_x = control_space::PAD_X.pts();
         let height = control_height();
         let width = crate::components::ui_width(ui).max(1.0);
@@ -58,20 +59,12 @@ impl<'a> NavItem<'a> {
         let (hover_t, mh) = hch.step(
             f32::from(pointer_over || pressed),
             now,
-            if pointer_over || pressed {
-                el.motion_attack.duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if pointer_over || pressed { HOVER_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         let (press_t, mp) = pch.step(
             f32::from(pressed),
             now,
-            if pressed {
-                el.motion_attack.press_duration_secs()
-            } else {
-                el.motion_settle.duration_secs()
-            },
+            if pressed { PRESS_ATTACK_SECS } else { MOTION_SETTLE_SECS },
         );
         ui.ctx().data_mut(|d| {
             d.insert_temp(response.id.with("h"), hch);
@@ -82,13 +75,12 @@ impl<'a> NavItem<'a> {
         }
 
         let wash = rect.shrink(crate::components::foundation::chrome::row_wash_inset());
-        let radius = el.corner.control_radius(wash.height());
+        let radius = Radii::control(wash.height());
         let corners = CornerRadius::same(radius.round() as u8);
 
         let (fill, stroke, ink, icon_ink) = if self.selected {
             let sc = SelectionChrome::resolve(
                 &ds.cs,
-                el,
                 SurfaceGround::Chrome,
                 ds.cs.accent(),
                 hover_t,
@@ -124,7 +116,7 @@ impl<'a> NavItem<'a> {
             pos2(icon_x, cy),
             self.icon,
             icon_sz,
-            el.icon_active.resolve(el.icon_style, self.selected),
+            if self.selected { IconVariant::Duotone } else { IconVariant::Regular },
             icon_ink,
         );
 
