@@ -2803,6 +2803,48 @@ fn click_away_mid_composition_keeps_its_text_and_the_click() {
     assert_eq!(ws.get_text(), "hellon worldzhong\n");
 }
 
+/// Dictation revising an already-committed word (`"their"` -> `"there"`) or an
+/// emoji surrogate pair via `ImeEvent::DeleteSurrounding` + `Preedit`/`Commit`
+/// replaces the targeted scalars in the same frame without losing the marked range.
+#[test]
+fn ime_delete_surrounding_revises_word_and_surrogate_emoji_atomically() {
+    use egui::{Event as Egui, ImeEvent};
+    let at = |offset: usize| Event::Select {
+        region: Region::BetweenLocations {
+            start: Location::Grapheme(Grapheme(offset)),
+            end: Location::Grapheme(Grapheme(offset)),
+        },
+    };
+
+    let mut ws = TestEditor::new("Hi 🚀 their");
+    let end = ws.editor.edit.renderer.last_cursor_position().0;
+    ws.push(at(end));
+    ws.enter_frame();
+
+    // DeleteSurrounding(5) + Preedit("there") executes in one frame.
+    ws.enter_frame_with_input(vec![
+        Egui::Ime(ImeEvent::DeleteSurrounding { before_chars: 5, after_chars: 0 }),
+        Egui::Ime(ImeEvent::Preedit { text: "there".into(), active_range_chars: None }),
+    ]);
+    assert_eq!(ws.get_text(), "Hi 🚀 there");
+    assert!(ws.editor.edit.renderer.ime_marked.is_some());
+
+    // Commit replaces the marked preedit cleanly.
+    ws.enter_frame_with_input(vec![
+        Egui::Ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None }),
+        Egui::Ime(ImeEvent::Commit("there!".into())),
+    ]);
+    assert_eq!(ws.get_text(), "Hi 🚀 there!");
+    assert!(ws.editor.edit.renderer.ime_marked.is_none());
+
+    // DeleteSurrounding across an emoji scalar ("🚀 there!" = 8 scalars) removes it cleanly.
+    ws.enter_frame_with_input(vec![
+        Egui::Ime(ImeEvent::DeleteSurrounding { before_chars: 8, after_chars: 0 }),
+        Egui::Ime(ImeEvent::Commit("🎉 ok".into())),
+    ]);
+    assert_eq!(ws.get_text(), "Hi 🎉 ok");
+}
+
 /// What a click away abandons is ignored only until the editor gets input of
 /// its own: a later composition with the same text still commits.
 #[test]

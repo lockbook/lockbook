@@ -287,7 +287,7 @@ impl Thread {
         if let Some(lines) = arrived(&mut self.recovering) {
             self.take(lines);
         }
-        if let Some(dir) = arrived(&mut self.picking).flatten() {
+        if let Some((Some(dir), _guard)) = arrived(&mut self.picking) {
             self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
         }
         if let Some(forked) = self.poll_fork() {
@@ -3167,13 +3167,14 @@ impl Thread {
                                 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                                 {
                                     let from = modal.dir.clone().or_else(|| self.prefs.dir.clone());
+                                    let guard = crate::NativeFileDialogGuard::new();
                                     let pick = move || {
                                         let mut dialog = rfd::FileDialog::new()
                                             .set_title("Folder to continue this thread in");
                                         if let Some(from) = from {
                                             dialog = dialog.set_directory(from);
                                         }
-                                        dialog.pick_folder()
+                                        (dialog.pick_folder(), guard)
                                     };
                                     modal.picking = Some(spawn(&self.ctx, pick));
                                 }

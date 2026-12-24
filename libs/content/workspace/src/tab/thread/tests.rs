@@ -1848,6 +1848,35 @@ fn composer_ime_commits_emojis_and_dictation_without_premature_send() {
     ]);
     assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
     assert_eq!(thread(&mut t).draft(), "🚀 hello world");
+
+    // Dictation revising a committed word via DeleteSurrounding + Preedit + Commit
+    // replaces only the targeted suffix in place without sending.
+    t.frame_with(vec![
+        egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 5, after_chars: 0 }),
+        egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "there".into(),
+            active_range_chars: None,
+        }),
+    ]);
+    assert_eq!(thread(&mut t).draft(), "🚀 hello there");
+    assert!(thread(&mut t).composer.renderer.ime_marked.is_some());
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+
+    t.frame_with(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }),
+        egui::Event::Ime(egui::ImeEvent::Commit("there!".into())),
+    ]);
+    assert_eq!(thread(&mut t).draft(), "🚀 hello there!");
+    assert!(thread(&mut t).composer.renderer.ime_marked.is_none());
+
+    // Dictated "new line" (`Event::Text("\n")`) and "new paragraph" (`ImeEvent::Commit("\n\n")`)
+    // insert newlines in the composer instead of prematurely sending the turn.
+    t.frame_with(vec![egui::Event::Text("\n".into())]);
+    t.frame_with(vec![egui::Event::Ime(egui::ImeEvent::Commit("next line".into()))]);
+    t.frame_with(vec![egui::Event::Ime(egui::ImeEvent::Commit("\n\n".into()))]);
+    t.frame_with(vec![egui::Event::Ime(egui::ImeEvent::Commit("new para".into()))]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(thread(&mut t).draft(), "🚀 hello there!\nnext line\n\nnew para");
 }
 
 #[test]

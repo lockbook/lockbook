@@ -416,7 +416,8 @@ impl Workspace {
             self.toggle_source();
         }
 
-        // Ctrl-M to open mind map
+        // Ctrl-M to open mind map (skip on macOS, where Cmd-M is Minimize Window).
+        #[cfg(not(target_os = "macos"))]
         if self
             .ctx
             .input_mut(|i| i.consume_key_exact(COMMAND, egui::Key::M))

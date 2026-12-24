@@ -596,6 +596,90 @@ impl Layout {
     }
 }
 
+/// Read-only UTF-8 text, selection byte range, and optional active preedit
+/// byte range for OS `NSTextInputClient` bridges (macOS Dictation / IME).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImeTextSnapshot {
+    /// Visible text (committed text with any active preedit spliced at `cursor`).
+    pub text: String,
+    /// Ordered selection byte range `[sel_start_byte, sel_end_byte]` in `text`.
+    /// While composing, collapsed at the end of the active preedit.
+    pub sel_start_byte: usize,
+    pub sel_end_byte: usize,
+    /// Active uncommitted preedit byte range `(start_byte, end_byte)` in `text`, if any.
+    pub marked_byte_range: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+struct PublishedImeSnapshot {
+    pass_nr: u64,
+    snapshot: ImeTextSnapshot,
+}
+
+fn ime_snapshot_key() -> egui::Id {
+    egui::Id::unique("lb_ui_active_text_input_ime_snapshot")
+}
+
+/// Build an [`ImeTextSnapshot`] for a focused, enabled, non-password input.
+/// Returns `None` when unfocused, disabled, or `props.password` is true so
+/// secrets are never exposed to the OS text input system.
+pub fn ime_text_snapshot(state: &State, props: &Props<'_>) -> Option<ImeTextSnapshot> {
+    if !state.focused || props.disabled || props.password {
+        return None;
+    }
+    let cursor = state.cursor.min(state.char_len());
+    let cursor_byte = char_to_byte(&state.text, cursor);
+    if let Some(pre) = state.preedit.as_deref().filter(|s| !s.is_empty()) {
+        let mut text = String::with_capacity(state.text.len() + pre.len());
+        text.push_str(&state.text[..cursor_byte]);
+        text.push_str(pre);
+        text.push_str(&state.text[cursor_byte..]);
+        let end_byte = cursor_byte + pre.len();
+        Some(ImeTextSnapshot {
+            text,
+            sel_start_byte: end_byte,
+            sel_end_byte: end_byte,
+            marked_byte_range: Some((cursor_byte, end_byte)),
+        })
+    } else {
+        let (lo_byte, hi_byte) = match state.selection_range() {
+            Some((lo, hi)) => (char_to_byte(&state.text, lo), char_to_byte(&state.text, hi)),
+            None => (cursor_byte, cursor_byte),
+        };
+        Some(ImeTextSnapshot {
+            text: state.text.clone(),
+            sel_start_byte: lo_byte,
+            sel_end_byte: hi_byte,
+            marked_byte_range: None,
+        })
+    }
+}
+
+/// Publish the active focused single-line field's snapshot for this pass so
+/// platform IME hosts (macOS Dictation / `NSTextInputClient`) can query it.
+/// No-op for unfocused, disabled, or password fields.
+pub fn publish_ime_snapshot(ctx: &egui::Context, state: &State, props: &Props<'_>) {
+    if let Some(snapshot) = ime_text_snapshot(state, props) {
+        let pass_nr = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| {
+            d.insert_temp(ime_snapshot_key(), PublishedImeSnapshot { pass_nr, snapshot });
+        });
+    }
+}
+
+/// Read the [`ImeTextSnapshot`] published by whichever `text_input` was focused
+/// during the just-completed egui pass (or `None` if none published).
+///
+/// egui increments `cumulative_pass_nr()` at the end of each pass, so a
+/// snapshot published during pass `N` is observed at `cumulative_pass_nr() == N + 1`
+/// immediately after `ctx.run` / `ctx.run_pass` returns.
+pub fn current_ime_snapshot(ctx: &egui::Context) -> Option<ImeTextSnapshot> {
+    let pass_nr = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<PublishedImeSnapshot>(ime_snapshot_key()))
+        .filter(|p| p.pass_nr.saturating_add(1) == pass_nr)
+        .map(|p| p.snapshot)
+}
+
 /// Build an [`egui::output::IMEOutput`] for `ctx.output_mut(|o| o.ime = ...)`
 /// when this text input is focused and enabled.
 pub fn ime_output(
@@ -1956,6 +2040,45 @@ mod tests {
         assert!(!o3.changed);
         assert!(!st.is_composing());
         assert_eq!(st.text, "a你好b");
+    }
+
+    #[test]
+    fn ime_text_snapshot_tracks_selection_preedit_and_suppresses_passwords() {
+        let ctx = test_ctx();
+        let props = Props::new("Search…");
+        let pw_props = Props::new("Secret").password(true);
+        let mut st = State::with_text("Hi 🚀 world");
+
+        // Unfocused yields None.
+        assert!(ime_text_snapshot(&st, &props).is_none());
+
+        st.focus(0.0);
+        // Select "world" (chars 5..10).
+        st.place_cursor(10, 5);
+        let snap = ime_text_snapshot(&st, &props).expect("focused field publishes snapshot");
+        assert_eq!(snap.text, "Hi 🚀 world");
+        assert_eq!(&snap.text[snap.sel_start_byte..snap.sel_end_byte], "world");
+        assert_eq!(snap.marked_byte_range, None);
+
+        // Password fields never expose text to AppKit.
+        assert!(ime_text_snapshot(&st, &pw_props).is_none());
+
+        // Active preedit splices into visible text with exact marked byte range.
+        st.place_cursor(5, 5);
+        st.preedit = Some("dear ".into());
+        let snap = ime_text_snapshot(&st, &props).expect("preedit snapshot");
+        assert_eq!(snap.text, "Hi 🚀 dear world");
+        let (m0, m1) = snap.marked_byte_range.expect("marked byte range");
+        assert_eq!(&snap.text[m0..m1], "dear ");
+        assert_eq!((snap.sel_start_byte, snap.sel_end_byte), (m1, m1));
+
+        // Publish during pass N -> readable right after pass N, cleared on pass N+1.
+        let _ = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            publish_ime_snapshot(ctx, &st, &props);
+        });
+        assert_eq!(current_ime_snapshot(&ctx), Some(snap));
+        let _ = ctx.run_pass(egui::RawInput::default(), |_ctx| {});
+        assert_eq!(current_ime_snapshot(&ctx), None);
     }
 
     #[test]

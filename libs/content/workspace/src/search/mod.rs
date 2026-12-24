@@ -394,6 +394,7 @@ impl Search {
         text_input::paint(&self.query_input, &props, &lay, &cs, &mut p);
         if let Some(ime) = text_input::ime_output(&self.query_input, &props, &lay) {
             ctx.output_mut(|o| o.ime = Some(ime));
+            text_input::publish_ime_snapshot(&ctx, &self.query_input, &props);
         }
         crate::style::schedule_valid_until(&ctx, now, earliest_time(m.valid_until(), p.valid_until));
         self.query_layout = Some(lay);

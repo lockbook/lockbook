@@ -439,6 +439,7 @@ impl Find {
                 text_input::paint(&self.find_input, &find_props, &lay, &cs, &mut p);
                 if let Some(ime) = text_input::ime_output(&self.find_input, &find_props, &lay) {
                     ctx.output_mut(|o| o.ime = Some(ime));
+                    text_input::publish_ime_snapshot(&ctx, &self.find_input, &find_props);
                 }
                 valid_until = earliest_time(valid_until, p.valid_until);
                 self.find_layout = Some(lay);
@@ -469,6 +470,7 @@ impl Find {
                 if let Some(ime) = text_input::ime_output(&self.replace_input, &replace_props, &lay)
                 {
                     ctx.output_mut(|o| o.ime = Some(ime));
+                    text_input::publish_ime_snapshot(&ctx, &self.replace_input, &replace_props);
                 }
                 valid_until = earliest_time(valid_until, p.valid_until);
                 self.replace_layout = Some(lay);

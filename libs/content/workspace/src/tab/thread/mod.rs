@@ -146,7 +146,7 @@ pub struct Thread {
     /// Touch-sized model/agent/permissions sheet state on iOS & Android.
     touch_menu: Option<TouchMenu>,
     /// The folder dialog, while it's up.
-    picking: Option<Receiver<Option<PathBuf>>>,
+    picking: Option<Receiver<(Option<PathBuf>, crate::NativeFileDialogGuard)>>,
     /// A fork of this thread being made, to open once it is.
     forking: Option<Receiver<Result<Uuid, String>>>,
     /// The thread this one was forked from, by name where this device has it.
@@ -197,7 +197,7 @@ enum TouchMenu {
 struct ContinueHereModal {
     harness: Harness,
     dir: Option<PathBuf>,
-    picking: Option<Receiver<Option<PathBuf>>>,
+    picking: Option<Receiver<(Option<PathBuf>, crate::NativeFileDialogGuard)>>,
 }
 
 struct InlineEdit {
@@ -1745,7 +1745,7 @@ impl Thread {
 
     fn poll_continue_modal(&mut self) {
         if let Some(modal) = &mut self.continue_modal {
-            if let Some(dir) = arrived(&mut modal.picking).flatten() {
+            if let Some((Some(dir), _guard)) = arrived(&mut modal.picking) {
                 modal.dir = Some(dir);
             }
         }
@@ -2508,12 +2508,13 @@ impl Thread {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self.picking.is_none() {
             let from = self.prefs.dir.clone();
+            let guard = crate::NativeFileDialogGuard::new();
             let pick = move || {
                 let mut dialog = rfd::FileDialog::new().set_title("Folder for this thread's turns");
                 if let Some(from) = from {
                     dialog = dialog.set_directory(from);
                 }
-                dialog.pick_folder()
+                (dialog.pick_folder(), guard)
             };
             self.picking = Some(spawn(&self.ctx, pick));
         }

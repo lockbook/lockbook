@@ -347,6 +347,43 @@ impl MdEdit {
     /// Desktop IME composition: the preedit sits in the buffer as the marked
     /// range, which each update and the commit replace, undoing as one edit.
     fn apply_ime(&mut self, ime: ImeEvent) -> buffer::Response {
+        if let ImeEvent::DeleteSurrounding { before_chars, after_chars } = ime {
+            let composing = self.ime_marked_range();
+            let snap = &self.renderer.buffer.current;
+            let sel = snap.selection;
+            let (lo, hi) = composing.unwrap_or((sel.0.min(sel.1), sel.0.max(sel.1)));
+            let lo_byte = snap.segs.offset_to_byte(lo).0;
+            let hi_byte = snap.segs.offset_to_byte(hi).0;
+            let del_start_byte = if before_chars == 0 {
+                lo_byte
+            } else {
+                snap.text[..lo_byte]
+                    .char_indices()
+                    .rev()
+                    .nth(before_chars - 1)
+                    .map_or(0, |(b, _)| b)
+            };
+            let del_end_byte = if after_chars == 0 {
+                hi_byte
+            } else {
+                snap.text[hi_byte..]
+                    .char_indices()
+                    .nth(after_chars)
+                    .map_or(snap.text.len(), |(b, _)| hi_byte + b)
+            };
+            let del_start = snap.segs.byte_to_char_floor(lb_rs::model::text::offset_types::Byte(del_start_byte));
+            let del_end = snap.segs.byte_to_char_ceil(lb_rs::model::text::offset_types::Byte(del_end_byte));
+            self.renderer.ime_marked = None;
+            if del_end > del_start {
+                let event = Event::Replace {
+                    region: Region::from((del_start, del_end)),
+                    text: String::new(),
+                    advance_cursor: true,
+                };
+                return self.apply_platform(event, true);
+            }
+            return buffer::Response::default();
+        }
         let (text, marked) = match ime {
             ImeEvent::Preedit { text: t, .. } | ImeEvent::Commit(t) if t == "\n" || t == "\r" => {
                 return buffer::Response::default();
@@ -408,9 +445,22 @@ impl MdEdit {
                     n += 1;
                 }
             }
-            let edit = events
+            let mut edit = events
                 .iter()
                 .position(|e| matches!(e, egui::Event::Ime(_)));
+            // Keep a `DeleteSurrounding` paired with its immediately following
+            // `Preedit` or `Commit` on the same frame (e.g. macOS Dictation revising
+            // a committed word via `replacementRange`) so there is no 1-frame flash.
+            if let Some(idx) = edit {
+                if matches!(events[idx], egui::Event::Ime(ImeEvent::DeleteSurrounding { .. }))
+                    && matches!(
+                        events.get(idx + 1),
+                        Some(egui::Event::Ime(ImeEvent::Preedit { .. } | ImeEvent::Commit(_)))
+                    )
+                {
+                    edit = Some(idx + 1);
+                }
+            }
             let later = edit.map(|n| events.split_off(n + 1)).unwrap_or_default();
             let (keyboard, other): (Vec<_>, Vec<_>) = later.into_iter().partition(|e| {
                 matches!(
