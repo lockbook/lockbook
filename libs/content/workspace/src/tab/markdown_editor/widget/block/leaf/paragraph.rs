@@ -8,16 +8,19 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::Layout;
 impl<'ast> MdRender {
     pub fn height_paragraph(&self, node: &'ast AstNode<'ast>) -> f32 {
         let mut result = 0.;
-        let last_line_idx = self.node_last_line_idx(node);
+        let first_line_idx = self.node_first_line_idx(node);
         for line_idx in self.node_lines(node).iter() {
             let line = self.bounds.source_lines[line_idx];
             let node_line = self.node_line(node, line);
+            // under a formula drawn on an earlier line
+            if self.math_hides_line(node, node_line) {
+                continue;
+            }
 
-            result += self.height_paragraph_line(node, node_line);
-
-            if line_idx != last_line_idx {
+            if line_idx != first_line_idx {
                 result += self.layout.block_spacing;
             }
+            result += self.height_paragraph_line(node, node_line);
         }
 
         result + self.height_math_errors(node)
@@ -70,6 +73,10 @@ impl<'ast> MdRender {
         for line in self.node_lines(node).iter() {
             let line = self.bounds.source_lines[line];
             let node_line = self.node_line(node, line);
+            // under a formula drawn on an earlier line
+            if self.math_hides_line(node, node_line) {
+                continue;
+            }
 
             let line_height = self.height_paragraph_line(node, node_line);
 

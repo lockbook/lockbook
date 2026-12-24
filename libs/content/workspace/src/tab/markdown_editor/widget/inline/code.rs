@@ -30,6 +30,15 @@ impl<'ast> MdRender {
     pub fn layout_code(
         &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
     ) {
+        self.layout_code_delimited(layout, node, range, 1);
+    }
+
+    /// [`Self::layout_code`] for a node that opens and closes with
+    /// `delimiter` graphemes of syntax, as display math does with `$$`.
+    pub fn layout_code_delimited(
+        &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
+        delimiter: usize,
+    ) {
         let node_range = self.node_range(node);
         // Multi-line paragraphs dispatch every inline child to every
         // source line's layout. Without this guard the code scope's
@@ -39,9 +48,11 @@ impl<'ast> MdRender {
         if node_range.trim(&range).is_empty() {
             return;
         }
-        let prefix = (node_range.start(), node_range.start() + 1).trim(&range);
-        let infix = (node_range.start() + 1, node_range.end() - 1).trim(&range);
-        let postfix = (node_range.end() - 1, node_range.end()).trim(&range);
+        let open = (node_range.start() + delimiter).min(node_range.end());
+        let close = (node_range.end() - delimiter).max(open);
+        let prefix = (node_range.start(), open).trim(&range);
+        let infix = (open, close).trim(&range);
+        let postfix = (close, node_range.end()).trim(&range);
         let reveal = self.node_revealed(node);
 
         layout

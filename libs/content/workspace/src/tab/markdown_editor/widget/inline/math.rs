@@ -25,18 +25,35 @@ impl<'ast> MdRender {
         self.text_format_code(parent)
     }
 
-    /// The box `node` draws as on `line`: its formula sized to the text it
-    /// sits in, and in a table cell scaled down to fit like an image. `None`
-    /// shows its source: while the caret is inside it, as an image reveals,
-    /// while it renders, when it spans lines, and when it doesn't typeset.
+    /// The box `node` draws as on `line`, the line it starts on: its formula
+    /// sized to the text it sits in, and in a table cell scaled down to fit
+    /// like an image. `None` shows its source: while the caret is inside it,
+    /// as an image reveals, while it renders, and when it doesn't typeset.
     pub fn math_size(
         &self, node: &'ast AstNode<'ast>, line: (Grapheme, Grapheme),
     ) -> Option<MathSize> {
+        let start = self.node_range(node).start();
+        if !line.contains(start, true, false) {
+            return None;
+        }
+        self.math_drawn(node)
+    }
+
+    /// The box `node` draws as where it starts. A formula across the lines
+    /// of a paragraph draws whole on its first, and the lines it covers take
+    /// no room ([`Self::math_hides_line`]); across those of any other block
+    /// it shows its source.
+    fn math_drawn(&self, node: &'ast AstNode<'ast>) -> Option<MathSize> {
         let range = self.node_range(node);
-        if !line.contains_range(&range, true, true) || self.range_revealed_interior(range) {
+        if self.range_revealed_interior(range) {
             return None;
         }
         let block = self.math_block(node);
+        let paragraph =
+            block.is_some_and(|b| matches!(b.data.borrow().value, NodeValue::Paragraph));
+        if !paragraph && self.buffer[range].contains('\n') {
+            return None;
+        }
         let cell = block.filter(|b| matches!(b.data.borrow().value, NodeValue::TableCell));
         match self.math_typeset(node)? {
             Typeset::Ready(mut size) => {
@@ -58,6 +75,18 @@ impl<'ast> MdRender {
             }
             _ => None,
         }
+    }
+
+    /// Whether a formula drawn on an earlier line of paragraph `node` covers
+    /// all of `line`, which then takes no room.
+    pub fn math_hides_line(&self, node: &'ast AstNode<'ast>, line: (Grapheme, Grapheme)) -> bool {
+        node.descendants().any(|n| {
+            let range = self.node_range(n);
+            matches!(n.data.borrow().value, NodeValue::Math(_))
+                && range.start() < line.start()
+                && line.end() <= range.end()
+                && self.math_drawn(n).is_some()
+        })
     }
 
     /// Where `node`'s render stands, sized to the text it sits in.
@@ -121,15 +150,22 @@ impl<'ast> MdRender {
     pub fn layout_math(
         &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
     ) {
+        let source = self.node_range(node);
+        // a paragraph lays out each of its lines with all of its inlines
+        let shown = source.trim(&range);
+        if shown.is_empty() {
+            return;
+        }
         let Some(math) = self.math_size(node, range) else {
-            // its source, underlined when it doesn't typeset
-            let source = self.node_range(node);
-            if range.contains_range(&source, true, true)
-                && matches!(self.math_typeset(node), Some(Typeset::Failed { .. }))
-            {
-                layout.push_error(source);
+            // a later line of a formula drawn where it starts
+            if self.math_drawn(node).is_some() {
+                return;
             }
-            return self.layout_code(layout, node, range);
+            // its source, underlined when it doesn't typeset
+            if matches!(self.math_typeset(node), Some(Typeset::Failed { .. })) {
+                layout.push_error(shown);
+            }
+            return self.layout_math_source(layout, node, range);
         };
         let display = matches!(&node.data.borrow().value, NodeValue::Math(m) if m.display_math);
         // past the room its row has, a formula scrolls in a window that wide,
@@ -144,7 +180,7 @@ impl<'ast> MdRender {
             Some((room, _)) => math.size.x.min(room),
             None => math.size.x,
         };
-        let source_range = self.node_range(node);
+        let source_range = source;
         layout.interaction_open(Self::math_interaction_id_salt(source_range), Sense::click());
         layout.push_embed(EmbedSpec {
             advance,
@@ -155,6 +191,23 @@ impl<'ast> MdRender {
             kind: EmbedKind::Math,
         });
         layout.interaction_close();
+    }
+
+    /// A formula's source as code, its delimiters as syntax.
+    fn layout_math_source(
+        &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
+    ) {
+        let delimiter = Self::math_delimiter_len(node);
+        self.layout_code_delimited(layout, node, range, delimiter);
+    }
+
+    /// How many graphemes open a formula and close it: two for `$$…$$` and
+    /// `` $`…`$ ``, one for `$…$`.
+    fn math_delimiter_len(node: &'ast AstNode<'ast>) -> usize {
+        match &node.data.borrow().value {
+            NodeValue::Math(math) if math.display_math || !math.dollar_math => 2,
+            _ => 1,
+        }
     }
 
     pub fn math_interaction_id_salt(node_range: (Grapheme, Grapheme)) -> egui::Id {
@@ -323,9 +376,7 @@ impl<'ast> MdEdit {
 
     /// The end of a formula's source, inside its closing delimiter.
     fn math_edit_caret(&self, node: &'ast AstNode<'ast>) -> (Grapheme, Grapheme) {
-        let NodeValue::Math(math) = &node.data.borrow().value else { unreachable!() };
-        // `$$…$$` and `$`…`$` close with two graphemes, `$…$` with one
-        let close = if math.display_math || !math.dollar_math { 2 } else { 1 };
+        let close = MdRender::math_delimiter_len(node);
         let end = self.renderer.node_range(node).end() - close;
         (end, end)
     }
