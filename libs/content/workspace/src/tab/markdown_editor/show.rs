@@ -604,7 +604,9 @@ impl MdEdit {
         self.renderer.fragments.sort_by_key(|f| f.source_range);
 
         // Favicon + selection tint, over the opaque capsule pills.
-        self.renderer.show_capsule_overlays(ui, root, rect, 0);
+        let capsule_clip = if self.clip_to_host { ui.clip_rect() } else { rect };
+        self.renderer
+            .show_capsule_overlays(ui, root, capsule_clip, 0);
 
         self.track_drag_travel(ui);
         self.handle_block_drag(ui);
@@ -1553,6 +1555,7 @@ impl MdEdit {
     /// memoized by `LayoutCache`, so the subsequent `show` re-uses the
     /// cached work.
     pub fn measure_height(&mut self, width: f32) -> f32 {
+        self.renderer.follow_fonts();
         self.renderer.set_width(width);
         let arena = Arena::new();
         let root = self.renderer.reparse(&arena);

@@ -865,6 +865,9 @@ impl Thread {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
         reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        // Read-only thread messages never scroll internally; clip to the thread ScrollArea
+        // viewport so post_render doesn't slice descenders, inline code pills, or link capsules.
+        reader.clip_to_host = true;
         let resolver = self.thread_link_resolver(turn);
         wire(
             &mut reader.renderer,
@@ -882,6 +885,9 @@ impl Thread {
     fn reader(&self, turn: Option<Uuid>) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
+        // Read-only thread replies never scroll internally; clip to the thread ScrollArea
+        // viewport so post_render doesn't slice descenders, inline code pills, or link capsules.
+        reader.clip_to_host = true;
         let resolver = self.thread_link_resolver(turn);
         wire(
             &mut reader.renderer,

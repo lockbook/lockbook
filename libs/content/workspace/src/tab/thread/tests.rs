@@ -3449,25 +3449,19 @@ fn intermediate_item_said_renders_as_markdown_prose_not_muted_thinking_trace() {
     t.frame();
     t.frame();
 
-    // Even while the turn's thinking/tool trace is folded, intermediate `Item::Said` renders
-    // as real parsed Markdown prose via `row.said` (NOT hidden or demoted into a muted trace).
+    // When the turn has a final `view.answer` and its trace is folded, intermediate `Item::Said`
+    // passing remarks stay folded inside `Worked for ...` rather than rendering outside as a
+    // second response; expanding the trace renders them as indented parsed Markdown prose.
     let said_idx = {
         let row = &thread(&mut t).rows[0];
         assert_eq!(row.trace, Rect::NOTHING, "thinking & tool trace starts folded");
         assert_eq!(row.view.answer, "Final");
         assert_eq!(row.said.len(), 1, "only intermediate Step::Said gets a Markdown prose reader");
         let (&idx, reader) = row.said.iter().next().unwrap();
-        assert_eq!(reader.renderer.buffer.current.text, "**Summary**\n1. Item");
         assert!(
-            !reader.renderer.fragments.is_empty(),
-            "intermediate Step::Said must lay out Markdown fragments even when trace is folded"
+            reader.renderer.fragments.is_empty(),
+            "intermediate Step::Said stays folded while a final answer exists"
         );
-        // Verify Markdown actually parsed bold `**Summary**` instead of raw plain text with asterisks.
-        let has_bold_summary = reader.renderer.fragments.iter().any(|f| {
-            f.style_stack.last().is_some_and(|s| s.format.bold)
-                && reader.renderer.buffer[f.source_range].contains("Summary")
-        });
-        assert!(has_bold_summary, "intermediate Step::Said must render **Summary** as bold Markdown");
         // Verify `Item::Thought` was NOT placed into `row.said`.
         assert!(
             !row.said
@@ -3479,14 +3473,20 @@ fn intermediate_item_said_renders_as_markdown_prose_not_muted_thinking_trace() {
     };
 
     // Expanding the trace renders Thought/Tools in the collapsible gutter while intermediate
-    // `Step::Said` continues to render via its Markdown prose `MdEdit`.
+    // `Step::Said` renders as indented parsed Markdown prose via its `MdEdit`.
     thread(&mut t).rows[0].fold.chosen = Some(true);
     t.frame();
     t.frame();
     let row = &thread(&mut t).rows[0];
     assert_ne!(row.trace, Rect::NOTHING, "expanded trace draws");
     let reader = row.said.get(&said_idx).expect("intermediate Step::Said reader");
+    assert_eq!(reader.renderer.buffer.current.text, "**Summary**\n1. Item");
     assert!(!reader.renderer.fragments.is_empty());
+    let has_bold_summary = reader.renderer.fragments.iter().any(|f| {
+        f.style_stack.last().is_some_and(|s| s.format.bold)
+            && reader.renderer.buffer[f.source_range].contains("Summary")
+    });
+    assert!(has_bold_summary, "intermediate Step::Said must render **Summary** as bold Markdown");
     assert!(!row.answer.renderer.fragments.is_empty());
 }
 
@@ -3835,5 +3835,295 @@ fn thread_content_column_does_not_bounce_vertically_when_following_bottom() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn thread_readers_clip_to_host_and_do_not_narrow_text_scissor_rect() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 6000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    buf.push(line(now - 5000, "travis", ask(turn, "Inspect `glyphon` descenders: gypqj")));
+    for item in [
+        call("c1", "Read", "view.rs"),
+        result("c1", Detail::None),
+        said("Checking `gypqj` [view.rs](https://example.com) now."),
+        call("c2", "Bash", "cargo test"),
+        result("c2", Detail::None),
+        said("Finished with `gypqj` [link](https://example.com) descenders."),
+    ] {
+        buf.push(line(now - 3000, "travis", Body::Item { turn, agent: None, item }));
+    }
+    buf.push(line(now - 1000, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let mut t = TestWs::on(&lb);
+    let id = t.doc("clip.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    let (answer_h, prompt_h) = {
+        let row = &thread(&mut t).rows[0];
+        assert!(row.prompt.edit.clip_to_host, "prompt reader must clip to host viewport");
+        assert!(row.answer.clip_to_host, "answer reader must clip to host viewport");
+        assert!(
+            row.said.values().all(|r| r.clip_to_host),
+            "intermediate Step::Said readers must clip to host viewport"
+        );
+        let a_h = row
+            .answer
+            .renderer
+            .fragments
+            .iter()
+            .map(|f| f.rect.bottom())
+            .reduce(f32::max)
+            .unwrap()
+            - row
+                .answer
+                .renderer
+                .fragments
+                .iter()
+                .map(|f| f.rect.top())
+                .reduce(f32::min)
+                .unwrap();
+        let p_h = row
+            .prompt
+            .edit
+            .renderer
+            .fragments
+            .iter()
+            .map(|f| f.rect.bottom())
+            .reduce(f32::max)
+            .unwrap()
+            - row
+                .prompt
+                .edit
+                .renderer
+                .fragments
+                .iter()
+                .map(|f| f.rect.top())
+                .reduce(f32::min)
+                .unwrap();
+        (a_h, p_h)
+    };
+
+    // Every PaintCallback emitted for the thread's read-only text blocks must use the
+    // ScrollArea viewport clip rect (hundreds of pt tall), never a tight single-line rect
+    // that slices descenders or inline-code/link-capsule vertical padding.
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+        ..Default::default()
+    };
+    let mut frame = t.ctx.run_pass(input, |ctx| {
+        ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
+    });
+    frame.textures_delta.clear();
+    fn collect_callbacks(shape: &egui::Shape, out: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Callback(cb) => out.push(cb.rect.height()),
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_callbacks(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut callback_heights = Vec::new();
+    for s in &frame.shapes {
+        collect_callbacks(&s.shape, &mut callback_heights);
+    }
+    assert!(!callback_heights.is_empty(), "expected glyphon PaintCallback shapes");
+    let tight_max = answer_h.max(prompt_h) + 4.0;
+    assert!(
+        !callback_heights.iter().any(|&h| h > 0.0 && h <= tight_max),
+        "found a PaintCallback clipped tightly to a single-line block ({tight_max}pt): {callback_heights:?}"
+    );
+}
+
+#[test]
+fn live_thinking_stream_does_not_duplicate_answer_as_remark() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 6000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    buf.push(line(now - 5000, "travis", ask(turn, "Investigate clip")));
+    buf.push(line(now - 4500, "travis", Body::Delivered { turn }));
+    buf.push(line(
+        now - 3000,
+        "travis",
+        Body::Item { turn, agent: None, item: said("Initial findings before next step.") },
+    ));
+
+    let mut t = TestWs::on(&lb);
+    let id = t.doc("thinking.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+
+    // While a thinking stream is active alongside an existing `view.answer`, `remark` must NOT
+    // be populated or rendered (otherwise `view.answer` would render twice: once as remark and
+    // once as answer).
+    thread(&mut t).writing = Some(Writing {
+        turn,
+        thinking: true,
+        text: "Evaluating layout clipping invariants.".into(),
+        done: false,
+    });
+    t.frame();
+    t.frame();
+    {
+        let row = &thread(&mut t).rows[0];
+        assert!(
+            row.remark.is_none(),
+            "thinking stream must not allocate or render view.answer as remark"
+        );
+        assert_eq!(row.answer.renderer.buffer.current.text, "Initial findings before next step.");
+        assert_ne!(row.trace, Rect::NOTHING, "running turn with thinking shows open trace");
+    }
+
+    // Once a non-thinking reply begins streaming, `view.answer` legitimately moves into `remark`
+    // (indented inside the trace) while `row.answer` streams the new reply.
+    thread(&mut t).writing = Some(Writing {
+        turn,
+        thinking: false,
+        text: "Final streamed response.".into(),
+        done: false,
+    });
+    t.frame();
+    t.frame();
+    {
+        let row = &thread(&mut t).rows[0];
+        let remark = row
+            .remark
+            .as_ref()
+            .expect("non-thinking stream displacing view.answer should allocate remark");
+        assert_eq!(remark.renderer.buffer.current.text, "Initial findings before next step.");
+        assert_eq!(row.answer.renderer.buffer.current.text, "Final streamed response.");
+    }
+}
+
+#[test]
+fn folded_turn_keeps_intermediate_said_inside_trace_and_falls_back_when_answer_empty() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn_with_answer = Uuid::new_v4();
+    let turn_without_answer = Uuid::new_v4();
+    let mut buf = Buffer::default();
+    buf.push(line(
+        now - 10_000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+    ));
+    // Turn 0: has an intermediate remark AND a final answer.
+    buf.push(line(now - 9000, "travis", ask(turn_with_answer, "Fix the clip")));
+    for item in [
+        Item::Thought { text: "Checking post_render clip.".into() },
+        call("c1", "Read", "show.rs"),
+        result("c1", Detail::None),
+        said("I found a likely root cause; running tests now."),
+        call("c2", "Bash", "cargo test"),
+        result("c2", Detail::None),
+        said("Fixed and verified."),
+    ] {
+        buf.push(line(
+            now - 8000,
+            "travis",
+            Body::Item { turn: turn_with_answer, agent: None, item },
+        ));
+    }
+    buf.push(line(
+        now - 7000,
+        "travis",
+        Body::End { turn: turn_with_answer, outcome: Outcome::Done, detail: None },
+    ));
+    // Turn 1: gave a reply, then ended after a trailing tool call with no subsequent final answer.
+    buf.push(line(now - 6000, "travis", ask(turn_without_answer, "Kick off background work")));
+    for item in [
+        said("**Status report**\n1. Ready"),
+        call("c3", "schedule", "keepalive"),
+        result("c3", Detail::None),
+    ] {
+        buf.push(line(
+            now - 5000,
+            "travis",
+            Body::Item { turn: turn_without_answer, agent: None, item },
+        ));
+    }
+    buf.push(line(
+        now - 4000,
+        "travis",
+        Body::End { turn: turn_without_answer, outcome: Outcome::Done, detail: None },
+    ));
+
+    let mut t = TestWs::on(&lb);
+    let id = t.doc("folded_said.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    // Turn 0 (folded, with final answer): intermediate remark stays folded; only final answer renders.
+    {
+        let row0 = &thread(&mut t).rows[0];
+        assert_eq!(row0.trace, Rect::NOTHING);
+        assert!(
+            row0.said.values().all(|r| r.renderer.fragments.is_empty()),
+            "mid-turn passing remarks must stay folded when a final answer exists"
+        );
+        assert!(!row0.answer.renderer.fragments.is_empty());
+    }
+    // Turn 1 (folded, empty view.answer): last intermediate Step::Said renders as fallback.
+    {
+        let row1 = &thread(&mut t).rows[1];
+        assert_eq!(row1.trace, Rect::NOTHING);
+        assert!(row1.view.answer.is_empty());
+        assert!(
+            row1.said.values().any(|r| !r.renderer.fragments.is_empty()),
+            "fallback Step::Said must stay visible when folded turn has no final view.answer"
+        );
+    }
+
+    // Expanding Turn 0 renders its intermediate Step::Said indented inside the work trace.
+    thread(&mut t).rows[0].fold.chosen = Some(true);
+    t.frame();
+    t.frame();
+    {
+        let row0 = &thread(&mut t).rows[0];
+        assert_ne!(row0.trace, Rect::NOTHING);
+        let said_left = row0
+            .said
+            .values()
+            .next()
+            .unwrap()
+            .renderer
+            .fragments
+            .iter()
+            .map(|f| f.rect.left())
+            .reduce(f32::min)
+            .expect("expanded Step::Said fragments");
+        let answer_left = row0
+            .answer
+            .renderer
+            .fragments
+            .iter()
+            .map(|f| f.rect.left())
+            .reduce(f32::min)
+            .expect("answer fragments");
+        assert!(
+            said_left > answer_left + 8.0,
+            "expanded intermediate Step::Said ({said_left}) must be indented relative to answer ({answer_left})"
+        );
     }
 }

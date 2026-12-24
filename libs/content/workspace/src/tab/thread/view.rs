@@ -825,9 +825,10 @@ impl Thread {
                             .next()
                             .is_some_and(|first| authors.any(|author| author != first));
                         let dividers = self.session_dividers();
-                        // Lazily allocate a read-only Markdown reader for `remark` only while streaming.
+                        // Lazily allocate a read-only Markdown reader for `remark` only while
+                        // streaming a new non-thinking reply that displaces a prior `view.answer`.
                         if let Some(writing) = &self.writing {
-                            if !writing.text.trim().is_empty() {
+                            if !writing.thinking && !writing.text.trim().is_empty() {
                                 if let Some(idx) =
                                     self.rows.iter().position(|r| r.view.id == writing.turn)
                                 {
@@ -4964,9 +4965,11 @@ enum Ask {
 
 impl Turn<'_> {
     /// Renders read-only Markdown prose (`MdEdit`) at full readable foreground contrast
-    /// across the message column. Used for both intermediate `Step::Said` responses and final answers.
+    /// within `[left, left + width]`. Used for final answers and expanded intermediate `Step::Said`.
+    #[allow(clippy::too_many_arguments)]
     fn markdown_prose(
-        &self, ui: &mut Ui, reader: &mut MdEdit, id: Id, text: &str, top: f32,
+        &self, ui: &mut Ui, reader: &mut MdEdit, id: Id, text: &str, left: f32, width: f32,
+        top: f32,
     ) -> Rect {
         reader.renderer.dark_mode = ui.style().visuals.dark_mode;
         if reader.renderer.buffer.current.text != text {
@@ -4984,8 +4987,8 @@ impl Turn<'_> {
             let (_, end) = reader.renderer.buffer.current.selection;
             reader.renderer.buffer.current.selection = (end, end);
         }
-        let height = reader.measure_height(self.lay.width);
-        let rect = Rect::from_min_size(pos2(self.lay.left, top), vec2(self.lay.width, height));
+        let height = reader.measure_height(width);
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, height));
         if focused || ui.is_rect_visible(rect) {
             let _ = reader.handle_input(ui.ctx(), id);
             ui.push_id(id, |ui| reader.show(ui, rect, id));
@@ -5021,21 +5024,16 @@ impl Turn<'_> {
         }
         let open = row.fold.chosen.unwrap_or(row.fold.lingering);
 
-        // an answer is only the last thing said; with more being written it was a remark
+        // an answer is only the last thing said; when a new non-thinking reply is streaming,
+        // the prior `view.answer` moves up into the work trace as a remark
         let live = self
             .writing
             .filter(|writing| !writing.text.trim().is_empty());
         let remark = live
-            .filter(|_| !view.answer.is_empty())
+            .filter(|writing| !writing.thinking && !view.answer.is_empty())
             .map(|_| view.answer.as_str());
         let thought = live.filter(|writing| writing.thinking);
-        // Only actual reasoning, tool calls, and session notes belong inside the collapsible work trace;
-        // intermediate `Step::Said` assistant messages render as full Markdown prose.
-        let has_work = view
-            .steps
-            .iter()
-            .any(|step| !matches!(step, Step::Said(_)))
-            || thought.is_some();
+        let has_work = !view.steps.is_empty() || remark.is_some() || thought.is_some();
 
         let took = |until: i64| match until - view.started {
             ms if ms < 1000 && view.ended.is_some() => "under 1s".to_string(),
@@ -5182,6 +5180,8 @@ impl Turn<'_> {
                                     reader,
                                     self.salt.with(("said", idx)),
                                     text,
+                                    left,
+                                    width,
                                     y,
                                 );
                                 y = rect.bottom() + Space::Md.pts();
@@ -5227,8 +5227,15 @@ impl Turn<'_> {
             }
             if let Some(remark) = remark {
                 if let Some(reader) = &mut row.remark {
-                    let rect =
-                        self.markdown_prose(ui, reader, self.salt.with("remark"), remark, y);
+                    let rect = self.markdown_prose(
+                        ui,
+                        reader,
+                        self.salt.with("remark"),
+                        remark,
+                        left,
+                        width,
+                        y,
+                    );
                     y = rect.bottom() + Space::Sm.pts();
                 }
             }
@@ -5237,32 +5244,6 @@ impl Turn<'_> {
             }
             row.trace =
                 Rect::from_min_max(pos2(lay.left, trace_top), pos2(lay.left + lay.width, y));
-        } else {
-            // Even when reasoning & tool calls are folded, keep intermediate assistant `Step::Said`
-            // responses visible as real Markdown prose (never hidden or demoted into a muted trace).
-            for (idx, step) in view.steps.iter().enumerate() {
-                if let Step::Said(text) = step {
-                    if !text.trim().is_empty() {
-                        if let Some(reader) = row.said.get_mut(&idx) {
-                            let rect = self.markdown_prose(
-                                ui,
-                                reader,
-                                self.salt.with(("said", idx)),
-                                text,
-                                y,
-                            );
-                            y = rect.bottom() + Space::Sm.pts();
-                        }
-                    }
-                }
-            }
-            if let Some(remark) = remark {
-                if let Some(reader) = &mut row.remark {
-                    let rect =
-                        self.markdown_prose(ui, reader, self.salt.with("remark"), remark, y);
-                    y = rect.bottom() + Space::Sm.pts();
-                }
-            }
         }
 
         // the answer, in the place it keeps once the work above it folds
@@ -5276,6 +5257,8 @@ impl Turn<'_> {
                 &mut row.answer,
                 self.salt.with("answer"),
                 answer,
+                lay.left,
+                lay.width,
                 y,
             );
             y = rect.bottom();
@@ -5307,6 +5290,29 @@ impl Turn<'_> {
                     );
                 }
                 y = copy.bottom();
+            }
+        } else if !open {
+            // If the turn ended after a trailing tool call with no final `view.answer` (for
+            // example a reply followed by background keepalive wakeups), keep the last
+            // intermediate `Step::Said` visible when the work trace folds so the reply isn't lost.
+            if let Some((idx, text)) = view.steps.iter().enumerate().rev().find_map(|(idx, step)| {
+                match step {
+                    Step::Said(text) if !text.trim().is_empty() => Some((idx, text.as_str())),
+                    _ => None,
+                }
+            }) {
+                if let Some(reader) = row.said.get_mut(&idx) {
+                    let rect = self.markdown_prose(
+                        ui,
+                        reader,
+                        self.salt.with(("said", idx)),
+                        text,
+                        lay.left,
+                        lay.width,
+                        y,
+                    );
+                    y = rect.bottom();
+                }
             }
         }
 
