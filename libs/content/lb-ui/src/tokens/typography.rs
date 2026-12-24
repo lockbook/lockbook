@@ -220,6 +220,16 @@ impl ShapedText {
         p.record_text();
     }
 
+    /// Paint preserving per-span colors baked at shape time (e.g. from [`shape_colored`]).
+    pub fn paint_baked_at(&self, p: &mut PaintCtx<'_>, top_left: Pos2) {
+        if p.opacity() <= 0.001 {
+            return;
+        }
+        let pos = p.apply_pos(top_left);
+        self.shaped.clone().paint(p.painter(), pos);
+        p.record_text();
+    }
+
     /// Paint so the first line's optical baseline lands on `baseline_y`.
     pub fn paint_on_baseline(&self, p: &mut PaintCtx<'_>, left_x: f32, baseline_y: f32, color: Color32) {
         let top = baseline_y - self.metrics.first_baseline_offset;
@@ -280,6 +290,56 @@ pub fn shape_role_scaled(
     )
 }
 
+/// Shape text with an explicit font family override (e.g. font-picker preview pills).
+#[allow(clippy::too_many_arguments)]
+pub fn shape_family(
+    m: &MeasureCtx<'_>,
+    text: &str,
+    family: &'static str,
+    size: f32,
+    line_height: f32,
+    weight: Weight,
+    max_width: f32,
+    max_lines: usize,
+    mono: bool,
+) -> ShapedText {
+    let ctx = m.egui_ctx();
+    let metrics = if mono { FontMetrics::mono() } else { FontMetrics::interface() };
+    let bold = weight == Weight::Strong;
+    let clamped_w = if max_width.is_finite() { max_width.max(16.0) } else { f32::MAX };
+    let mut label = GlyphonLabel::new_rich(vec![(text, bold)], Color32::WHITE)
+        .family(family)
+        .font_size(size)
+        .line_height(line_height)
+        .max_width(clamped_w)
+        .text_overflow(TextOverflow::EndEllipsis)
+        .max_lines(max_lines);
+    if mono {
+        label = label.mono();
+    }
+    let shaped = label.build(ctx);
+    let first_baseline = shaped.baseline(ctx).unwrap_or(line_height * 0.78);
+    let lines = ((shaped.size.y / line_height).round() as usize).max(1);
+    let ascender_h = metrics.ascender_em * size;
+    let x_h = metrics.x_height_em * size;
+    let top_air = (first_baseline - ascender_h).max(0.0);
+    let last_baseline = first_baseline + (lines - 1) as f32 * line_height;
+    let bottom_air = (shaped.size.y - last_baseline).max(0.0);
+    ShapedText {
+        metrics: MeasuredText {
+            size: Size::new(shaped.size.x, shaped.size.y),
+            line_height,
+            lines,
+            first_baseline_offset: first_baseline,
+            ascender_h,
+            x_h,
+            top_air,
+            bottom_air,
+        },
+        shaped,
+    }
+}
+
 /// Shape custom text metrics during the **measure/layout** phase.
 #[allow(clippy::too_many_arguments)]
 pub fn shape_custom(
@@ -319,6 +379,105 @@ pub fn shape_custom(
     let last_baseline = first_baseline + (lines - 1) as f32 * line_height;
     let bottom_air = (shaped.size.y - last_baseline).max(0.0);
 
+    ShapedText {
+        metrics: MeasuredText {
+            size: Size::new(shaped.size.x, shaped.size.y),
+            line_height,
+            lines,
+            first_baseline_offset: first_baseline,
+            ascender_h,
+            x_h,
+            top_air,
+            bottom_air,
+        },
+        shaped,
+    }
+}
+
+/// Shape multi-span rich text (`(text, bold)`) for a [`TextRole`] during Phase 2 (`layout`).
+///
+/// Paint with [`ShapedText::paint_at`] to supply the uniform ink color.
+pub fn shape_rich(
+    m: &MeasureCtx<'_>,
+    role: TextRole,
+    spans: &[(&str, bool)],
+    max_width: f32,
+    max_lines: usize,
+) -> ShapedText {
+    let ctx = m.egui_ctx();
+    let size = role.size();
+    let line_height = role.line_height();
+    let metrics = if role.is_mono() { FontMetrics::mono() } else { FontMetrics::interface() };
+    let clamped_w = if max_width.is_finite() { max_width.max(16.0) } else { f32::MAX };
+    let mut label = GlyphonLabel::new_rich(spans.to_vec(), Color32::WHITE)
+        .font_size(size)
+        .line_height(line_height)
+        .max_width(clamped_w)
+        .text_overflow(TextOverflow::EndEllipsis)
+        .max_lines(max_lines);
+    if role.is_mono() {
+        let family = crate::font::note_family(true);
+        let adjust = crate::font::size_adjust(true);
+        label = label.mono().family(family).font_size(size * adjust).line_height(line_height);
+    }
+    let shaped = label.build(ctx);
+    let first_baseline = shaped.baseline(ctx).unwrap_or(line_height * 0.78);
+    let lines = ((shaped.size.y / line_height).round() as usize).max(1);
+    let ascender_h = metrics.ascender_em * size;
+    let x_h = metrics.x_height_em * size;
+    let top_air = (first_baseline - ascender_h).max(0.0);
+    let last_baseline = first_baseline + (lines - 1) as f32 * line_height;
+    let bottom_air = (shaped.size.y - last_baseline).max(0.0);
+    ShapedText {
+        metrics: MeasuredText {
+            size: Size::new(shaped.size.x, shaped.size.y),
+            line_height,
+            lines,
+            first_baseline_offset: first_baseline,
+            ascender_h,
+            x_h,
+            top_air,
+            bottom_air,
+        },
+        shaped,
+    }
+}
+
+/// Shape multi-span text with per-span optional color overrides (`(text, color)`).
+///
+/// Paint with [`ShapedText::paint_baked_at`] so per-span highlight colors are preserved.
+pub fn shape_colored(
+    m: &MeasureCtx<'_>,
+    role: TextRole,
+    spans: &[(&str, Option<Color32>)],
+    default_color: Color32,
+    max_width: f32,
+    max_lines: usize,
+) -> ShapedText {
+    let ctx = m.egui_ctx();
+    let size = role.size();
+    let line_height = role.line_height();
+    let metrics = if role.is_mono() { FontMetrics::mono() } else { FontMetrics::interface() };
+    let clamped_w = if max_width.is_finite() { max_width.max(16.0) } else { f32::MAX };
+    let mut label = GlyphonLabel::new_colored(spans.to_vec(), default_color)
+        .font_size(size)
+        .line_height(line_height)
+        .max_width(clamped_w)
+        .text_overflow(TextOverflow::EndEllipsis)
+        .max_lines(max_lines);
+    if role.is_mono() {
+        let family = crate::font::note_family(true);
+        let adjust = crate::font::size_adjust(true);
+        label = label.mono().family(family).font_size(size * adjust).line_height(line_height);
+    }
+    let shaped = label.build(ctx);
+    let first_baseline = shaped.baseline(ctx).unwrap_or(line_height * 0.78);
+    let lines = ((shaped.size.y / line_height).round() as usize).max(1);
+    let ascender_h = metrics.ascender_em * size;
+    let x_h = metrics.x_height_em * size;
+    let top_air = (first_baseline - ascender_h).max(0.0);
+    let last_baseline = first_baseline + (lines - 1) as f32 * line_height;
+    let bottom_air = (shaped.size.y - last_baseline).max(0.0);
     ShapedText {
         metrics: MeasuredText {
             size: Size::new(shaped.size.x, shaped.size.y),

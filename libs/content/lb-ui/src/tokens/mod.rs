@@ -19,5 +19,6 @@ pub use surface::{
 };
 pub use typography::{
     FontMetrics, Ink, MeasuredText, SHORTCUT_TOKEN_GAP, ShapedShortcut, ShapedText, TextRole,
-    Weight, shape_custom, shape_role, shape_role_scaled, shape_shortcut_token, shortcut_tokens,
+    Weight, shape_colored, shape_custom, shape_family, shape_rich, shape_role, shape_role_scaled,
+    shape_shortcut_token, shortcut_tokens,
 };
