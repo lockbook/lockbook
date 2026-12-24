@@ -7,10 +7,9 @@
 
 use std::time::Duration;
 
-use egui::scroll_area::ScrollBarVisibility;
 use egui::{
-    Id, MouseWheelSource, MouseWheelUnit, Order, Pos2, Rect, Response, ScrollArea, Sense, Stroke,
-    TouchPhase, Ui, UiBuilder, Vec2, pos2, vec2,
+    Id, MouseWheelSource, MouseWheelUnit, Order, Pos2, Rect, Response, Sense, Stroke, TouchPhase,
+    Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Outcome, TaskStatus};
@@ -20,7 +19,7 @@ use lb_ui::compositions::thread::{
     approval_deck, assistant_reply, machine, message_bubble, status_banner, turn_minimap,
     work_trace,
 };
-use lb_ui::containers::{disclosure, sticky_viewport};
+use lb_ui::containers::{disclosure, scroll, sticky_viewport};
 use lb_ui::core::{FrameEffects, FrameInput};
 use lb_ui::phosphor;
 use lb_ui::primitives::status::{Tone, paint_spinner};
@@ -33,13 +32,11 @@ use super::ui_bridge;
 use super::view::{
     ALLOW_FOLDER, APPROVAL_CODE_BOTTOM_PAD, APPROVAL_CODE_MAX, APPROVAL_SIDE_INSET, BARS,
     BOX_TEXT_MAX, CONVERSATION_BOTTOM_PAD, DETENT, Lay, MORE_LINES, PLATE_PAD, PROMPT_SIZE,
-    TEXT_DESCENDER_PAD, TURN_GAP, clock, composer_fill, display_model_name, effort_label, is_touch,
+    TEXT_DESCENDER_PAD, TURN_GAP, clock, display_model_name, effort_label, is_touch,
     permission_label, strip_code_fences_for_preview, sync_reader_text,
 };
 use super::*;
-use crate::style::{
-    Space as StyleSpace, TIP_MARGIN, Theme, TypeRole, context_menu, tip_card_placed, tip_text,
-};
+use crate::style::{TIP_MARGIN, Theme, context_menu, tip_card_placed, tip_text};
 use crate::tab::ExtendedOutput as _;
 
 const STEP_ROW_HEIGHT: f32 = 26.0;
@@ -586,11 +583,12 @@ fn paint_md_slot(ui: &mut Ui, reader: &mut MdEdit, id: Id, screen_rect: Rect, vi
 
 fn message_card_tooltip(
     ui: &Ui,
-    t: &Theme,
+    cs: &ColorSystem,
     agent: Agent,
     hit: &Response,
     place: Rect,
     view: &TurnView,
+    time: f64,
 ) {
     let effort = view
         .effort
@@ -603,22 +601,56 @@ fn message_card_tooltip(
     let delivered = view.delivered.map(|at| ("Delivered", clock(at)));
     let agent_name = agent.title();
     let permission = permission_label(view.permission.as_deref());
-    let rows = [("Sent", clock(view.started))]
+    let rows: Vec<(&str, String)> = [("Sent", clock(view.started))]
         .into_iter()
         .chain(delivered)
         .chain([("Agent", agent_name.to_string()), ("Model", model), ("Thinking", effort)])
-        .chain((agent != Agent::Lockbook).then_some(("Permissions", permission)));
+        .chain((agent != Agent::Lockbook).then_some(("Permissions", permission)))
+        .collect();
     tip_card_placed(ui.ctx(), hit, place, 280.0, TIP_MARGIN, |ui| {
-        egui::Grid::new("thread_message_card")
-            .num_columns(2)
-            .spacing(vec2(StyleSpace::Md.pts(), StyleSpace::Xxs.pts()))
-            .show(ui, |ui| {
-                for (label, value) in rows {
-                    ui.label(TypeRole::Body.rich(label).color(t.neutral_fg_secondary()));
-                    ui.label(TypeRole::Body.rich(value).color(t.neutral_fg()));
-                    ui.end_row();
-                }
-            });
+        let m = ui_bridge::measure_ctx(ui.ctx(), time);
+        let col_gap = Space::S12.pts();
+        let row_gap = Space::Micro.pts();
+        let labels: Vec<ShapedText> = rows
+            .iter()
+            .map(|(label, _)| shape_role(&m, TextRole::Body, None, label, 120.0, 1))
+            .collect();
+        let label_col_w = labels
+            .iter()
+            .map(ShapedText::width)
+            .fold(0.0_f32, f32::max)
+            .ceil();
+        let val_max_w = (280.0 - label_col_w - col_gap).max(40.0);
+        let values: Vec<ShapedText> = rows
+            .iter()
+            .map(|(_, value)| shape_role(&m, TextRole::Body, None, value, val_max_w, 2))
+            .collect();
+        let val_col_w = values
+            .iter()
+            .map(ShapedText::width)
+            .fold(0.0_f32, f32::max)
+            .ceil();
+        let total_w = (label_col_w + col_gap + val_col_w).min(280.0);
+        let mut total_h = 0.0_f32;
+        for (i, (lbl, val)) in labels.iter().zip(&values).enumerate() {
+            if i > 0 {
+                total_h += row_gap;
+            }
+            total_h += lbl.height().max(val.height());
+        }
+        let (rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
+        let mut p = ui_bridge::paint_ctx(ui, time);
+        let label_ink = Ink::Secondary.resolve(cs);
+        let value_ink = Ink::Primary.resolve(cs);
+        let mut y = rect.top();
+        for (i, (lbl, val)) in labels.iter().zip(&values).enumerate() {
+            if i > 0 {
+                y += row_gap;
+            }
+            lbl.paint_at(&mut p, pos2(rect.left(), y), label_ink);
+            val.paint_at(&mut p, pos2(rect.left() + label_col_w + col_gap, y), value_ink);
+            y += lbl.height().max(val.height());
+        }
     });
 }
 
@@ -1913,7 +1945,7 @@ impl Thread {
                     PromptLayout::InlineEdit { plate, inner } => {
                         let screen_plate = p.apply_rect(plate);
                         let screen_inner = p.apply_rect(inner);
-                        p.rect_filled(plate, Radii::SURFACE, composer_fill(t));
+                        p.rect_filled(plate, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
                         p.rect_stroke(
                             plate,
                             Radii::SURFACE,
@@ -1961,7 +1993,15 @@ impl Thread {
                         let bubble_screen = p.apply_rect(b_lay.bubble_rect);
                         let hit =
                             ui_bridge::register_rect(&transcript_ui, bubble_screen, salt.with("message"));
-                        message_card_tooltip(&transcript_ui, t, agent, &hit, bubble_screen, &row.view);
+                        message_card_tooltip(
+                            &transcript_ui,
+                            cs,
+                            agent,
+                            &hit,
+                            bubble_screen,
+                            &row.view,
+                            time,
+                        );
                         if touch || row.bubble.hovered {
                             if let Some(bl) = &b_lay.copy_btn {
                                 let r = ui_bridge::register_touch_target(
@@ -2308,12 +2348,20 @@ impl Thread {
         let approvals = self.approvals();
         if self.embedded || elsewhere || approvals.is_empty() {
             self.last_approval_layout = None;
+            self.approval_scroll = scroll::State::new();
+            self.approval_scroll_id = None;
+            self.last_approval_scroll = None;
             return (None, effects, None);
         }
 
         let count = approvals.len();
         let active_idx = self.machine.selected_approval().min(count.saturating_sub(1));
         let approval = approvals[active_idx].clone();
+        if self.approval_scroll_id.as_deref() != Some(approval.id.as_str()) {
+            self.approval_scroll = scroll::State::new();
+            self.approval_scroll_id = Some(approval.id.clone());
+            self.last_approval_scroll = None;
+        }
         let title = format!("{} asks for permission", self.agent().title());
         let width = (lay.width - 2.0 * APPROVAL_SIDE_INSET).max(240.0);
         let code_slot_w = (width - 2.0 * Space::S16.pts() - 2.0 * Space::S12.pts()).max(80.0);
@@ -2322,6 +2370,20 @@ impl Thread {
         sync_reader_text(&mut self.approval_code, &md);
         let full_code_h = self.approval_code.measure_height(code_slot_w) + APPROVAL_CODE_BOTTOM_PAD;
         let view_code_h = full_code_h.min(APPROVAL_CODE_MAX);
+
+        if full_code_h > APPROVAL_CODE_MAX {
+            let sc_props = scroll::Props::new(view_code_h, full_code_h);
+            let sc_out = scroll::handle_input(
+                &mut self.approval_scroll,
+                &sc_props,
+                self.last_approval_scroll.as_ref(),
+                input,
+            );
+            effects.merge(sc_out.effects);
+        } else {
+            self.approval_scroll.offset = 0.0;
+            self.last_approval_scroll = None;
+        }
 
         let props = Self::build_approval_props(
             &title,
@@ -2350,6 +2412,7 @@ impl Thread {
                 decision,
             });
             self.last_approval_layout = None;
+            self.last_approval_scroll = None;
             return (None, effects, None);
         }
 
@@ -2416,9 +2479,9 @@ impl Thread {
         self.approval_code.renderer.code_block_fill = Some(cs.neutral.canvas);
         let mut p = ui_bridge::paint_ctx(ui, time);
         let code_salt = self.salt.with(("approval_code", &frame.approval.id));
-        let scroll_salt = self.salt.with(("approval_scroll", &frame.approval.id));
         let full_code_h = frame.full_code_h;
         let needs_scroll = full_code_h > APPROVAL_CODE_MAX;
+        let mut next_approval_scroll: Option<scroll::Layout> = None;
 
         approval_deck::paint_with_code_slot(
             &self.approval_ui,
@@ -2426,27 +2489,27 @@ impl Thread {
             &deck_lay,
             cs,
             &mut p,
-            |code_slot, _p| {
+            |code_slot, p| {
                 if needs_scroll {
+                    let sc_props = scroll::Props::new(code_slot.height(), full_code_h);
+                    let sc_lay = scroll::layout(&self.approval_scroll, &sc_props, code_slot);
                     let clip = code_slot.intersect(ui.clip_rect());
                     ui.scope_builder(UiBuilder::new().max_rect(code_slot), |ui| {
                         ui.set_clip_rect(clip);
-                        ScrollArea::vertical()
-                            .id_salt(scroll_salt)
-                            .auto_shrink([false, false])
-                            .max_height(code_slot.height())
-                            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                            .show(ui, |ui| {
-                                let (slot, _) = ui.allocate_exact_size(
-                                    vec2(code_slot.width(), full_code_h),
-                                    Sense::hover(),
-                                );
-                                let _ = self.approval_code.handle_input(ui.ctx(), code_salt);
-                                ui.push_id(code_salt, |ui| {
-                                    self.approval_code.show(ui, slot, code_salt)
-                                });
-                            });
+                        let _ = self.approval_code.handle_input(ui.ctx(), code_salt);
+                        ui.push_id(code_salt, |ui| {
+                            self.approval_code.show(ui, sc_lay.content_rect, code_salt);
+                        });
                     });
+                    scroll::paint_chrome(
+                        &self.approval_scroll,
+                        &sc_props,
+                        &sc_lay,
+                        SurfaceGround::Chrome,
+                        cs,
+                        p,
+                    );
+                    next_approval_scroll = Some(sc_lay);
                 } else {
                     let _ = self.approval_code.handle_input(ui.ctx(), code_salt);
                     ui.push_id(code_salt, |ui| {
@@ -2455,6 +2518,7 @@ impl Thread {
                 }
             },
         );
+        self.last_approval_scroll = next_approval_scroll;
         valid_until = ui_bridge::merge_valid_until(valid_until, p.valid_until);
 
         // Register approval button rects for tooltips & deterministic test clicks.
