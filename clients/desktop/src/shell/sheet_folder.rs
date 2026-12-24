@@ -3,13 +3,14 @@ use lb::Uuid;
 use workspace_rs::file_cache::{Change, FilesExt};
 
 use crate::components::{
-    SheetFooterOpts, Space, Spacer, Theme, TypeRole, centered_sheet_origin, display_file_name,
-    sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
+    SheetFooterOpts, Space, Spacer, Theme, centered_sheet_origin, display_file_name, sheet_dim,
+    sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
 };
 
 use super::ShellApp;
 use super::action::Action as A;
 use super::action::Action;
+use super::text_helpers::{WRAP_LINES, measure_lb_custom_w, show_lb_rich, show_lb_text};
 
 pub(crate) fn folder_path_slash(app: &ShellApp, id: Option<Uuid>) -> String {
     app.session
@@ -31,16 +32,10 @@ pub(crate) fn folder_path_slash(app: &ShellApp, id: Option<Uuid>) -> String {
 /// Flowing summary via glyphon (file names / folder paths can include emoji):
 /// middle-ellipsis only when the path alone exceeds `max_w`.
 pub(crate) fn fit_slash_path(
-    ui: &egui::Ui, path: &str, max_w: f32, font_size: f32, line_height: f32, color: egui::Color32,
+    ui: &egui::Ui, path: &str, max_w: f32, font_size: f32, line_height: f32, _color: egui::Color32,
 ) -> String {
-    use workspace_rs::widgets::GlyphonLabel;
-
     let measure = |s: &str| {
-        GlyphonLabel::new_rich(vec![(s, true)], color)
-            .font_size(font_size)
-            .line_height(line_height)
-            .measure(ui)
-            .x
+        measure_lb_custom_w(ui, s, font_size, line_height, lb_ui::tokens::Weight::Strong, false)
     };
     let max_w = max_w.max(1.0);
     if path.is_empty() || measure(path) <= max_w {
@@ -797,20 +792,13 @@ pub(crate) fn show_decline_share(
 
 /// You will lose access to **name**.
 fn paint_decline_summary(ui: &mut egui::Ui, t: &Theme, name: &str) {
-    use workspace_rs::widgets::GlyphonLabel;
     let name = display_file_name(name);
-    let ink = t.neutral_fg();
-    let fs = TypeRole::Body.size();
-    let lh = TypeRole::Body.line_height();
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    ui.add(
-        GlyphonLabel::new_rich(
-            vec![("You will lose access to ", false), (name, true), (".", false)],
-            ink,
-        )
-        .font_size(fs)
-        .line_height(lh)
-        .max_width(max_w),
+    show_lb_rich(
+        ui,
+        lb_ui::tokens::TextRole::Body,
+        &[("You will lose access to ", false), (name, true), (".", false)],
+        t.neutral_fg(),
+        WRAP_LINES,
     );
 }
 
@@ -883,7 +871,14 @@ fn import_folder_picker_sheet(
                 // Identity lives in the commit summary only (`subject` is for that
                 // line — never a second title under the muted chrome).
                 ui.add(Spacer::new(Space::Md));
-                ui.label(TypeRole::Body.rich(hint).color(t.neutral_fg()));
+                show_lb_text(
+                    ui,
+                    lb_ui::tokens::TextRole::Body,
+                    None,
+                    hint,
+                    t.neutral_fg(),
+                    WRAP_LINES,
+                );
                 ui.add(Spacer::new(Space::Sm));
                 // Flush sticky fills + Outside hairline (not Frame Inside).
                 let tree_h = super::tree::folder_tree_default_height();
@@ -1105,7 +1100,6 @@ fn series(items: &[String]) -> String {
 
 /// A paragraph with `**…**` spans bold, wrapped to the sheet.
 fn sentence(ui: &mut egui::Ui, t: &Theme, text: &str) {
-    use workspace_rs::widgets::GlyphonLabel;
     // A leading "." forbids a line break before it (UAX #14 LB13); ZWSP allows one.
     let text = text.replace(" **.", " \u{200B}**.");
     let spans: Vec<(&str, bool)> = text
@@ -1114,13 +1108,7 @@ fn sentence(ui: &mut egui::Ui, t: &Theme, text: &str) {
         .filter(|(_, s)| !s.is_empty())
         .map(|(i, s)| (s, i % 2 == 1))
         .collect();
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    ui.add(
-        GlyphonLabel::new_rich(spans, t.neutral_fg())
-            .font_size(TypeRole::Body.size())
-            .line_height(TypeRole::Body.line_height())
-            .max_width(max_w),
-    );
+    show_lb_rich(ui, lb_ui::tokens::TextRole::Body, &spans, t.neutral_fg(), WRAP_LINES);
 }
 
 /// SI bytes the way the usage bar reads them: 142 MB, with a no-break space so the

@@ -11,18 +11,19 @@
 use egui::{
     Align, Area, Color32, Id, Layout, Order, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
-use workspace_rs::widgets::GlyphonLabel;
+use lb_ui::tokens::TextRole;
 
 use crate::components::{
-    Button, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, TypeRole, centered_sheet_origin,
-    control_height, phosphor, plate_content_shadow, segmented, sense_click, sheet_band_centered,
-    sheet_dim, sheet_panel_fit, sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
+    Button, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, centered_sheet_origin, control_height,
+    phosphor, plate_content_shadow, segmented, sense_click, sheet_band_centered, sheet_dim,
+    sheet_panel_fit, sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
 };
 
 use super::ShellApp;
 use super::action::{Action as A, BackupKeyTab, Modal};
 use super::onboard::phrase_grid::show_display_grid;
 use super::settings_account::paint_account_qr_image;
+use super::text_helpers::{WRAP_LINES, show_lb_rich_width, show_lb_text};
 
 const SHEET_W: f32 = 500.0;
 const QR_DISPLAY_SIDE: f32 = 196.0;
@@ -112,38 +113,34 @@ fn show_rules_plate(ui: &mut Ui, _t: &Theme) {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         with_pad_fit(ui, Space::Md, |ui| {
             let max_w = (ui_width(ui) - 4.0).max(1.0);
-            let fs = TypeRole::Body.size();
-            let lh = TypeRole::Body.line_height();
-            ui.add(
-                GlyphonLabel::new_rich(
-                    vec![
-                        ("1. Keep it secret. ", true),
-                        (
-                            "Anyone with your key can read, edit, or delete your files. The Lockbook team will never ask for it.",
-                            false,
-                        ),
-                    ],
-                    ds.cs.neutral.text_high(),
-                )
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(max_w),
+            show_lb_rich_width(
+                ui,
+                TextRole::Body,
+                &[
+                    ("1. Keep it secret. ", true),
+                    (
+                        "Anyone with your key can read, edit, or delete your files. The Lockbook team will never ask for it.",
+                        false,
+                    ),
+                ],
+                ds.cs.neutral.text_high(),
+                max_w,
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Sm));
-            ui.add(
-                GlyphonLabel::new_rich(
-                    vec![
-                        ("2. Don’t lose it. ", true),
-                        (
-                            "We don’t have your key and can’t recover your files without it. The easy way is to sign in on another device.",
-                            false,
-                        ),
-                    ],
-                    ds.cs.neutral.text_high(),
-                )
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(max_w),
+            show_lb_rich_width(
+                ui,
+                TextRole::Body,
+                &[
+                    ("2. Don’t lose it. ", true),
+                    (
+                        "We don’t have your key and can’t recover your files without it. The easy way is to sign in on another device.",
+                        false,
+                    ),
+                ],
+                ds.cs.neutral.text_high(),
+                max_w,
+                WRAP_LINES,
             );
         });
     });
@@ -160,7 +157,7 @@ fn show_qr_tab(
     app: &ShellApp, ui: &mut Ui, t: &Theme, revealed: bool, can_done: bool, queue: &mut Vec<A>,
 ) {
     let box_side = QR_DISPLAY_SIDE + Space::Md.pts() * 2.0;
-    let caption_h = TypeRole::Body.line_height();
+    let caption_h = TextRole::Body.line_height();
     let qr_content_h = box_side + Space::Lg.pts() + caption_h;
     let extra_h = (super::onboard::phrase_grid::grid_height() - qr_content_h).max(0.0);
     let pad_top = (extra_h / 2.0).floor();
@@ -221,7 +218,7 @@ fn show_qr_tab(
                     }
                 }
                 super::AccountQrCache::Err(e) => {
-                    ui.label(TypeRole::Body.rich(e).color(t.danger()));
+                    show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
                 }
             }
         }
@@ -229,10 +226,13 @@ fn show_qr_tab(
 
     ui.add(Spacer::new(Space::Lg));
     sheet_band_centered(ui, caption_h, |ui| {
-        ui.label(
-            TypeRole::Body
-                .rich("Scan this QR with Lockbook to sign in on your phone.")
-                .color(t.neutral_fg_secondary()),
+        show_lb_text(
+            ui,
+            TextRole::Body,
+            None,
+            "Scan this QR with Lockbook to sign in on your phone.",
+            t.neutral_fg_secondary(),
+            WRAP_LINES,
         );
     });
 
@@ -408,10 +408,13 @@ fn show_backup_footer(
         );
     });
     ui.add(Spacer::new(Space::Xs));
-    ui.label(
-        TypeRole::Caption
-            .rich("Copied keys clear from your clipboard automatically after 60 seconds.")
-            .color(t.neutral_fg_secondary()),
+    show_lb_text(
+        ui,
+        TextRole::Caption,
+        None,
+        "Copied keys clear from your clipboard automatically after 60 seconds.",
+        t.neutral_fg_secondary(),
+        WRAP_LINES,
     );
 }
 
@@ -423,6 +426,7 @@ mod tests {
     #[test]
     fn esc_closes_backup_key_modal_and_clears_qr() {
         let ctx = egui::Context::default();
+        let _ = lb_ui::register_font_system(&ctx);
         let state =
             BackupKeyState { tab: BackupKeyTab::Qr, qr_revealed: true, ..Default::default() };
         let mut app = ShellApp {

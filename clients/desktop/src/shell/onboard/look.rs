@@ -9,15 +9,13 @@
 
 use std::sync::Arc;
 
-use egui::{
-    Align2, Color32, FontFamily, FontId, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2,
-    vec2,
-};
+use egui::{Align2, FontFamily, FontId, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use lb_ui::core::{MeasureCtx, PaintCtx};
+use lb_ui::tokens::{ShapedText, TextRole, Weight};
 use workspace_rs::font::slot::Slot;
 use workspace_rs::style::swatches::swatches_with_hover;
 use workspace_rs::tab::markdown_editor::MdEdit;
 use workspace_rs::theme::palette_v2::Palette;
-use workspace_rs::widgets::GlyphonLabel;
 
 use crate::components::{
     FG_HOVER, FG_PRESS, Radius, STROKE_HAIRLINE, SheetFooterOpts, Space, Spacer, Theme, TypeRole,
@@ -26,6 +24,7 @@ use crate::components::{
 };
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardStep};
+use crate::shell::text_helpers::{WRAP_LINES, show_lb_text};
 
 use super::{centered_column_with_height, column_width, measure_text_h};
 
@@ -120,7 +119,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
 
     let prepared_pills: Vec<PreparedPill> = slots
         .iter()
-        .map(|&slot| prepare_font_pill(ui, t, slot))
+        .map(|&slot| prepare_font_pill(ui, slot))
         .collect();
     let pills_avail_w = (w - LABEL_W).max(1.0);
     let font_row_h = wrapped_pills_height(
@@ -132,10 +131,10 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     );
     let err_h = err
         .as_deref()
-        .map_or(0.0, |e| Space::Sm.pts() + measure_text_h(ui, TypeRole::Body.rich(e), w));
-    let total_h = measure_text_h(ui, TypeRole::Title.rich(TITLE).strong(), w)
+        .map_or(0.0, |e| Space::Sm.pts() + measure_text_h(ui, TextRole::Body, None, e, w));
+    let total_h = measure_text_h(ui, TextRole::Title, Some(Weight::Strong), TITLE, w)
         + Space::Xs.pts()
-        + measure_text_h(ui, TypeRole::Body.rich(SUBTITLE), w)
+        + measure_text_h(ui, TextRole::Body, None, SUBTITLE, w)
         + Space::Lg.pts()
         + (specimen_slot_h + card_pad * 2.0)
         + Space::Lg.pts()
@@ -150,12 +149,22 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     let mut hovered_font: Option<Slot> = None;
 
     centered_column_with_height(ui, COL_W, total_h, |ui| {
-        ui.label(TypeRole::Title.rich(TITLE).strong().color(t.neutral_fg()));
+        show_lb_text(
+            ui,
+            TextRole::Title,
+            Some(Weight::Strong),
+            TITLE,
+            t.neutral_fg(),
+            WRAP_LINES,
+        );
         ui.add(Spacer::new(Space::Xs));
-        ui.label(
-            TypeRole::Body
-                .rich(SUBTITLE)
-                .color(t.neutral_fg_secondary()),
+        show_lb_text(
+            ui,
+            TextRole::Body,
+            None,
+            SUBTITLE,
+            t.neutral_fg_secondary(),
+            WRAP_LINES,
         );
         ui.add(Spacer::new(Space::Lg));
 
@@ -239,7 +248,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
 
         if let Some(e) = &err {
             ui.add(Spacer::new(Space::Sm));
-            ui.label(TypeRole::Body.rich(e).color(t.danger()));
+            show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
         }
 
         ui.add(Spacer::new(Space::Lg));
@@ -362,34 +371,29 @@ fn paint_row_label(ui: &mut Ui, t: &Theme, text: &str, h: f32, focused: bool) {
 struct PreparedPill {
     slot: Slot,
     name: &'static str,
-    shaped: Option<workspace_rs::widgets::glyphon_label::ShapedLabel>,
+    shaped: ShapedText,
     width: f32,
 }
 
-fn prepare_font_pill(ui: &Ui, t: &Theme, slot: Slot) -> PreparedPill {
+fn prepare_font_pill(ui: &Ui, slot: Slot) -> PreparedPill {
     let family = slot.drawn_family();
     let name = workspace_rs::font::system::shown_name(family);
     let pad_x = Space::Sm.pts();
-    let ink = t.neutral_fg();
-    let shaped = workspace_rs::font::load_family(ui.ctx(), family).map(|adjust| {
-        let size = TypeRole::Body.size() * adjust;
-        GlyphonLabel::new(name, ink)
-            .family(family)
-            .font_size(size)
-            .line_height(TypeRole::Body.line_height().max(size * 1.4))
-            .max_lines(1)
-            .build(ui.ctx())
-    });
-    let text_w = match &shaped {
-        Some(s) => s.size.x,
-        None => {
-            ui.painter()
-                .layout_no_wrap(name.to_owned(), TypeRole::Body.font_id(), ink)
-                .size()
-                .x
-        }
-    };
-    let width = (text_w.ceil() + pad_x * 2.0).max(52.0);
+    let adjust = workspace_rs::font::load_family(ui.ctx(), family).unwrap_or(1.0);
+    let time = ui.input(|i| i.time);
+    let m = MeasureCtx::new(ui.ctx(), time);
+    let shaped = lb_ui::tokens::shape_family(
+        &m,
+        name,
+        family,
+        TextRole::Body.size() * adjust,
+        TextRole::Body.line_height(),
+        Weight::Regular,
+        f32::MAX,
+        1,
+        slot == Slot::Mono,
+    );
+    let width = (shaped.width().ceil() + pad_x * 2.0).max(52.0);
     PreparedPill { slot, name, shaped, width }
 }
 
@@ -439,36 +443,10 @@ fn paint_font_pill_at(
         StrokeKind::Inside,
     );
 
-    // Align every font face to the same typographic baseline (matching Settings' font picker),
-    // and center horizontally inside the pill using its own measured width.
-    let body =
-        ui.painter()
-            .layout_no_wrap("Hg".into(), TypeRole::Body.font_id(), Color32::PLACEHOLDER);
-    let body_baseline = body
-        .rows
-        .first()
-        .map_or(0.0, |r| r.pos.y + r.row.glyphs.first().map_or(0.0, |gl| gl.pos.y));
-    let target_baseline = rect.center().y - body.size().y / 2.0 + body_baseline;
-
-    match pill.shaped {
-        Some(shaped) => {
-            let x = rect.center().x - shaped.size.x / 2.0;
-            let top = target_baseline - shaped.baseline(ui.ctx()).unwrap_or(0.0);
-            let at = Rect::from_min_size(pos2(x, top), shaped.size);
-            let clip = rect.intersect(ui.clip_rect());
-            let area = shaped.text_area(at, ui.ctx(), clip);
-            workspace_rs::paint_text(ui.painter(), clip, vec![area]);
-        }
-        None => {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                pill.name,
-                TypeRole::Body.font_id(),
-                ink,
-            );
-        }
-    }
+    let time = ui.input(|i| i.time);
+    let clip = rect.intersect(ui.clip_rect());
+    let mut p = PaintCtx::new(ui.painter().with_clip_rect(clip), time);
+    pill.shaped.paint_centered(&mut p, rect, ink);
 
     (resp.clicked(), over)
 }

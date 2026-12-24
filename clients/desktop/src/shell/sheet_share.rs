@@ -1,16 +1,18 @@
 use egui::{Area, Id, Order};
 use lb::Uuid;
+use lb_ui::tokens::{TextRole, Weight};
 use workspace_rs::file_cache::FilesExt;
 
 use crate::components::{
     Chip, ChipHue, EqualCells, Field, PersonRow, PersonTone, SheetFooterOpts, Space, Spacer, Theme,
-    TypeRole, centered_sheet_origin, fixed_height_list, person_row_height, phosphor, sheet_dim,
+    centered_sheet_origin, fixed_height_list, person_row_height, phosphor, sheet_dim,
     sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_return,
 };
 
 use super::ShellApp;
 use super::action::Action as A;
 use super::action::{Action, Modal, ShareLookup, ShareStaged};
+use super::text_helpers::{WRAP_LINES, show_lb_rich, show_lb_text};
 use lb::model::file::ShareMode;
 
 pub(crate) fn is_invite_open(
@@ -129,7 +131,14 @@ pub(crate) fn show_share(
                     } else {
                         "People with access".to_owned()
                     };
-                    let lbl = ui.label(TypeRole::Heading.rich(title).color(t.neutral_fg()));
+                    let lbl = show_lb_text(
+                        ui,
+                        TextRole::Heading,
+                        Some(Weight::Regular),
+                        &title,
+                        t.neutral_fg(),
+                        1,
+                    );
                     let right_w = (head_w - lbl.rect.width() - Space::Sm.pts()).max(96.0);
                     ui.add(Spacer::new(Space::Sm).fill_cross(head_h));
                     ui.allocate_ui_with_layout(
@@ -166,10 +175,13 @@ pub(crate) fn show_share(
                 let access_list_h = access_visible * person_row_height(ui, true);
                 fixed_height_list(ui, t, Id::unique("shell_share_access"), access_list_h, |ui| {
                     if access.is_empty() {
-                        ui.label(
-                            TypeRole::Body
-                                .rich("Only you have access.")
-                                .color(t.neutral_fg_secondary()),
+                        show_lb_text(
+                            ui,
+                            TextRole::Body,
+                            None,
+                            "Only you have access.",
+                            t.neutral_fg_secondary(),
+                            WRAP_LINES,
                         );
                     } else {
                         for row in &access {
@@ -226,11 +238,7 @@ pub(crate) fn show_share(
 
                 // ── 2. Add people (expanded via + Invite) ────────────────
                 ui.add(Spacer::new(Space::Md));
-                ui.label(
-                    TypeRole::Body
-                        .rich("Invite")
-                        .color(t.neutral_fg_secondary()),
-                );
+                show_lb_text(ui, TextRole::Body, None, "Invite", t.neutral_fg_secondary(), 1);
                 ui.add(Spacer::new(Space::Xs));
                 // Lookup icon: keep last result while typing; mute until debounce
                 // settles (avoids USER ↔ check/x flicker). Settled = full accent/danger.
@@ -311,15 +319,11 @@ pub(crate) fn show_share(
                 }
                 if let Some(e) = err.as_deref().filter(|e| !e.is_empty()) {
                     ui.add(Spacer::new(Space::Xs));
-                    ui.label(TypeRole::Body.rich(e).color(t.danger()));
+                    show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
                 }
 
                 ui.add(Spacer::new(Space::Sm));
-                ui.label(
-                    TypeRole::Body
-                        .rich("Access")
-                        .color(t.neutral_fg_secondary()),
-                );
+                show_lb_text(ui, TextRole::Body, None, "Access", t.neutral_fg_secondary(), 1);
                 ui.add(Spacer::new(Space::Xs));
                 let labels = ["Can edit", "Can view"];
                 if crate::components::segmented(ui, t, &labels, &mut mode_buf).changed() {
@@ -405,13 +409,8 @@ fn share_summary_names(
 /// Body fg; bold on the variable bits (subject, people, access). Glyphon for
 /// emoji-safe names — same stack as create/move summaries.
 fn paint_share_summary(ui: &mut egui::Ui, t: &Theme, subject: &str, names: &[String], edit: bool) {
-    use workspace_rs::widgets::GlyphonLabel;
-
     let access = if edit { "edit access" } else { "view access" };
     let ink = t.neutral_fg();
-    let fs = TypeRole::Body.size();
-    let lh = TypeRole::Body.line_height();
-    let max_w = crate::components::ui_width(ui).max(1.0);
 
     // (text, bold)
     let mut spans: Vec<(String, bool)> = Vec::new();
@@ -448,12 +447,7 @@ fn paint_share_summary(ui: &mut egui::Ui, t: &Theme, subject: &str, names: &[Str
     spans.push((".".into(), false));
 
     let rich: Vec<(&str, bool)> = spans.iter().map(|(s, b)| (s.as_str(), *b)).collect();
-    ui.add(
-        GlyphonLabel::new_rich(rich, ink)
-            .font_size(fs)
-            .line_height(lh)
-            .max_width(max_w),
-    );
+    show_lb_rich(ui, TextRole::Body, &rich, ink, WRAP_LINES);
 }
 
 #[derive(Clone, Debug)]

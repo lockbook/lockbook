@@ -1,6 +1,7 @@
 //! Step 2 (Create) — Choose a username.
 
 use egui::{Id, Ui, pos2, vec2};
+use lb_ui::tokens::{TextRole, Weight};
 
 use crate::components::{
     Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, control_height, phosphor, sheet_footer,
@@ -9,6 +10,7 @@ use crate::components::{
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardLookup, OnboardStep};
 use crate::shell::apply_onboard::uname_check_matches_core;
+use crate::shell::text_helpers::{WRAP_LINES, show_lb_text};
 
 use super::{centered_column, measure_text_h};
 
@@ -51,12 +53,12 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         ui,
         COL_W,
         |ui, w| {
-            let err_h = err_for_h
-                .as_deref()
-                .map_or(0.0, |e| Space::Xs.pts() + measure_text_h(ui, TypeRole::Body.rich(e), w));
-            measure_text_h(ui, TypeRole::Title.rich(TITLE).strong(), w)
+            let err_h = err_for_h.as_deref().map_or(0.0, |e| {
+                Space::Xs.pts() + measure_text_h(ui, TextRole::Body, None, e, w)
+            });
+            measure_text_h(ui, TextRole::Title, Some(Weight::Strong), TITLE, w)
                 + Space::Sm.pts()
-                + measure_text_h(ui, TypeRole::Body.rich(SUBTITLE), w)
+                + measure_text_h(ui, TextRole::Body, None, SUBTITLE, w)
                 + Space::Lg.pts()
                 + control_height()
                 + Space::Xs.pts()
@@ -66,12 +68,22 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
                 + control_height()
         },
         |ui| {
-            ui.label(TypeRole::Title.rich(TITLE).strong().color(t.neutral_fg()));
+            show_lb_text(
+                ui,
+                TextRole::Title,
+                Some(Weight::Strong),
+                TITLE,
+                t.neutral_fg(),
+                WRAP_LINES,
+            );
             ui.add(Spacer::new(Space::Sm));
-            ui.label(
-                TypeRole::Body
-                    .rich(SUBTITLE)
-                    .color(t.neutral_fg_secondary()),
+            show_lb_text(
+                ui,
+                TextRole::Body,
+                None,
+                SUBTITLE,
+                t.neutral_fg_secondary(),
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Lg));
 
@@ -157,7 +169,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
 
             if let Some(e) = &err {
                 ui.add(Spacer::new(Space::Xs));
-                ui.label(TypeRole::Body.rich(e).color(t.danger()));
+                show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
             }
 
             ui.add(Spacer::new(Space::Md));

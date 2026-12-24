@@ -2,14 +2,16 @@
 //! switch to update the links it would break, and the ones it breaks anyway.
 
 use lb::Uuid;
+use lb_ui::tokens::TextRole;
 use workspace_rs::file_cache::{Change, FilesExt as _};
 use workspace_rs::link_plan::Plan;
 
 use crate::components::compounds::form::{metrics, toggle};
-use crate::components::{Space, Spacer, Theme, TypeRole, display_file_name};
+use crate::components::{Space, Spacer, Theme, display_file_name};
 
 use super::ShellApp;
 use super::action::Action;
+use super::text_helpers::{WRAP_LINES, show_lb_rich_width};
 
 /// Under a sheet's summary: nothing when `change` touches no links.
 pub(crate) fn show_link_plan(
@@ -165,7 +167,7 @@ fn switch_row(ui: &mut egui::Ui, t: &Theme, spans: &[(String, bool)], on: &mut b
     let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text));
     paragraph(&mut text_ui, spans, t.neutral_fg());
     // the switch centers on the first line
-    let line = TypeRole::Body.line_height();
+    let line = TextRole::Body.line_height();
     let at =
         egui::pos2(top.x + width - metrics::TOGGLE_W, top.y + (line - metrics::TOGGLE_H) / 2.0);
     let switch = egui::Rect::from_min_size(at, egui::vec2(metrics::TOGGLE_W, metrics::TOGGLE_H));
@@ -177,15 +179,9 @@ fn switch_row(ui: &mut egui::Ui, t: &Theme, spans: &[(String, bool)], on: &mut b
 }
 
 fn paragraph(ui: &mut egui::Ui, spans: &[(String, bool)], ink: egui::Color32) {
-    use workspace_rs::widgets::GlyphonLabel;
     let rich: Vec<(&str, bool)> = spans.iter().map(|(s, b)| (s.as_str(), *b)).collect();
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    ui.add(
-        GlyphonLabel::new_rich(rich, ink)
-            .font_size(TypeRole::Body.size())
-            .line_height(TypeRole::Body.line_height())
-            .max_width(max_w),
-    );
+    let max_w = crate::components::ui_width(ui).max(16.0);
+    show_lb_rich_width(ui, TextRole::Body, &rich, ink, max_w, WRAP_LINES);
 }
 
 #[cfg(test)]

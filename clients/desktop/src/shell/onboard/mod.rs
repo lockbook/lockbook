@@ -9,10 +9,7 @@ mod look;
 pub(crate) mod phrase_grid;
 mod welcome;
 
-use egui::{
-    Align, Id, Layout, Rect, TextStyle, TextWrapMode, TextureHandle, Ui, UiBuilder, WidgetText,
-    pos2, vec2,
-};
+use egui::{Align, Id, Layout, Rect, TextureHandle, Ui, UiBuilder, pos2, vec2};
 use workspace_rs::font::slot::Slot;
 use workspace_rs::theme::palette_v2::Palette;
 
@@ -140,13 +137,22 @@ pub(super) fn column_width(ui: &Ui, col_w: f32) -> f32 {
     col_w.min((avail.width() - pad_x * 2.0).max(200.0))
 }
 
-/// Exact wrapped height of an `egui` label at `max_width` — uses the same
-/// `WidgetText::into_galley` layout path as `ui.label(...)`.
-pub(super) fn measure_text_h(ui: &Ui, text: impl Into<WidgetText>, max_width: f32) -> f32 {
-    text.into()
-        .into_galley(ui, Some(TextWrapMode::Wrap), max_width, TextStyle::Body)
-        .size()
-        .y
+/// Exact wrapped height of an `lb_ui::tokens::shape_role` text block at `max_width`.
+pub(super) fn measure_text_h(
+    ui: &Ui,
+    role: lb_ui::tokens::TextRole,
+    weight: Option<lb_ui::tokens::Weight>,
+    text: &str,
+    max_width: f32,
+) -> f32 {
+    crate::shell::text_helpers::measure_lb_text_h(
+        ui,
+        role,
+        weight,
+        text,
+        max_width,
+        crate::shell::text_helpers::WRAP_LINES,
+    )
 }
 
 /// Center a column of width `col_w` horizontally and vertically within `ui.max_rect()`

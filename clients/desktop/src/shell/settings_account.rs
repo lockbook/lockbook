@@ -1,15 +1,17 @@
 //! Settings → Account (key, plan, Stripe, QR, logout / delete).
 
 use egui::{Id, Ui};
+use lb_ui::tokens::TextRole;
 
 use crate::components::{
-    Button, Field, Radius, SheetFooterOpts, Space, Spacer, Theme, TypeRole, control_height,
-    footnote, form_group, form_row, form_row_detail, form_value, section_label,
-    sheet_band_centered, sheet_footer, shortcut_return, ui_width,
+    Button, Field, Radius, SheetFooterOpts, Space, Spacer, Theme, control_height, footnote,
+    form_group, form_row, form_row_detail, form_value, section_label, sheet_band_centered,
+    sheet_footer, shortcut_return, ui_width,
 };
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A, SettingsCat, UpgradeStage};
 use crate::shell::prefs::AccountPanel;
+use crate::shell::text_helpers::{WRAP_LINES, show_lb_rich, show_lb_text};
 
 fn plan_standing(app: &ShellApp) -> super::account_plan::AccountStanding {
     use super::account_plan::AccountStanding;
@@ -110,12 +112,13 @@ pub(crate) fn page_account(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
 /// In-settings phrase view (body · mono plate · Back · Copy). Esc → HideAccountKey.
 fn page_account_phrase(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
     // Parallel to QR: “Scan this QR… to sign in.”
-    ui.label(
-        TypeRole::Body
-            .rich(
-                "Write these 24 words down or enter them in Lockbook on another device to sign in.",
-            )
-            .color(t.neutral_fg()),
+    show_lb_text(
+        ui,
+        TextRole::Body,
+        None,
+        "Write these 24 words down or enter them in Lockbook on another device to sign in.",
+        t.neutral_fg(),
+        WRAP_LINES,
     );
     ui.add(Spacer::new(Space::Md));
 
@@ -142,7 +145,7 @@ fn page_account_phrase(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
             ui.set_width(ui_width(ui));
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             crate::components::with_pad_fit(ui, Space::Md, |ui| {
-                ui.label(TypeRole::Mono.rich(phrase).color(t.neutral_fg()));
+                show_lb_text(ui, TextRole::Mono, None, phrase, t.neutral_fg(), WRAP_LINES);
             });
         },
     );
@@ -167,12 +170,13 @@ fn page_account_phrase(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
 
 /// In-settings log out confirm. Esc / Back → HideAccountKey.
 fn page_account_logout(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
-    ui.label(
-        TypeRole::Body
-            .rich(
-                "Your key and all data on this device will be removed. You’ll need your phrase or compact key to sign back in.",
-            )
-            .color(t.neutral_fg()),
+    show_lb_text(
+        ui,
+        TextRole::Body,
+        None,
+        "Your key and all data on this device will be removed. You’ll need your phrase or compact key to sign back in.",
+        t.neutral_fg(),
+        WRAP_LINES,
     );
     ui.add(Spacer::new(Space::Md));
     let acked_now = {
@@ -213,28 +217,22 @@ fn page_account_delete(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut V
         .ready()
         .map(|r| r.workspace.account.username.clone())
         .unwrap_or_default();
-    ui.label(
-        TypeRole::Body
-            .rich("This account will be permanently deleted on the server. This cannot be undone.")
-            .color(t.neutral_fg()),
+    show_lb_text(
+        ui,
+        TextRole::Body,
+        None,
+        "This account will be permanently deleted on the server. This cannot be undone.",
+        t.neutral_fg(),
+        WRAP_LINES,
     );
     ui.add(Spacer::new(Space::Md));
-    {
-        use workspace_rs::widgets::GlyphonLabel;
-        let ink = t.neutral_fg();
-        let fs = TypeRole::Body.size();
-        let lh = TypeRole::Body.line_height();
-        let max_w = ui_width(ui).max(1.0);
-        ui.add(
-            GlyphonLabel::new_rich(
-                vec![("Type ", false), (username.as_str(), true), (" to confirm.", false)],
-                ink,
-            )
-            .font_size(fs)
-            .line_height(lh)
-            .max_width(max_w),
-        );
-    }
+    show_lb_rich(
+        ui,
+        TextRole::Body,
+        &[("Type ", false), (username.as_str(), true), (" to confirm.", false)],
+        t.neutral_fg(),
+        WRAP_LINES,
+    );
     ui.add(Spacer::new(Space::Xs));
     let edit_id = Id::unique("shell_delete_account_field").with("edit");
     let need_focus = ui.ctx().data(|d| {
@@ -282,13 +280,7 @@ const PRICE_MONTHLY: &str = "$2.99 / month";
 
 /// Body copy with **bold** runs, wrapped to the column.
 fn rich_body(ui: &mut Ui, t: &Theme, runs: Vec<(&str, bool)>) {
-    use workspace_rs::widgets::GlyphonLabel;
-    ui.add(
-        GlyphonLabel::new_rich(runs, t.neutral_fg())
-            .font_size(TypeRole::Body.size())
-            .line_height(TypeRole::Body.line_height())
-            .max_width(ui_width(ui).max(1.0)),
-    );
+    show_lb_rich(ui, TextRole::Body, &runs, t.neutral_fg(), WRAP_LINES);
 }
 
 /// Upgrade as an in-Settings page: review plan, pay on Stripe's page, done.
@@ -356,10 +348,13 @@ fn page_account_upgrade(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut 
             sheet_band_centered(ui, 80.0, |ui| {
                 ui.spinner();
                 ui.add(Spacer::new(Space::Sm));
-                ui.label(
-                    TypeRole::Body
-                        .rich("Finish paying in your browser.")
-                        .color(t.neutral_fg_secondary()),
+                show_lb_text(
+                    ui,
+                    TextRole::Body,
+                    None,
+                    "Finish paying in your browser.",
+                    t.neutral_fg_secondary(),
+                    WRAP_LINES,
                 );
             });
             ui.add(Spacer::new(Space::Md));
@@ -418,7 +413,7 @@ fn page_account_cancel_sub(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut V
         None => "You’ll keep Premium until the end of the billing period, then return to Free."
             .to_owned(),
     };
-    ui.label(TypeRole::Body.rich(body).color(t.neutral_fg()));
+    show_lb_text(ui, TextRole::Body, None, &body, t.neutral_fg(), WRAP_LINES);
     ui.add(Spacer::new(Space::Md));
     let foot = sheet_footer(
         ui,
@@ -439,10 +434,13 @@ fn page_account_cancel_sub(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut V
 
 /// In-settings QR view — same column as phrase (body · code · Back). Esc → HideAccountKey.
 fn page_account_qr(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
-    ui.label(
-        TypeRole::Body
-            .rich("Scan this QR with Lockbook on another device to sign in.")
-            .color(t.neutral_fg()),
+    show_lb_text(
+        ui,
+        TextRole::Body,
+        None,
+        "Scan this QR with Lockbook on another device to sign in.",
+        t.neutral_fg(),
+        WRAP_LINES,
     );
     ui.add(Spacer::new(Space::Md));
 
@@ -458,10 +456,13 @@ fn page_account_qr(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Actio
             sheet_band_centered(ui, 80.0, |ui| {
                 ui.spinner();
                 ui.add(Spacer::new(Space::Sm));
-                ui.label(
-                    TypeRole::Body
-                        .rich("Preparing QR…")
-                        .color(t.neutral_fg_secondary()),
+                show_lb_text(
+                    ui,
+                    TextRole::Body,
+                    None,
+                    "Preparing QR…",
+                    t.neutral_fg_secondary(),
+                    WRAP_LINES,
                 );
             });
         }
@@ -471,7 +472,7 @@ fn page_account_qr(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Actio
             });
         }
         super::AccountQrCache::Err(e) => {
-            ui.label(TypeRole::Body.rich(e).color(t.danger()));
+            show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
         }
     }
 
@@ -522,7 +523,14 @@ pub(crate) fn paint_account_qr_image(ui: &mut Ui, png: &[u8], side: f32) {
                 handle
             }
             Err(e) => {
-                ui.label(TypeRole::Body.rich(e).color(ui.visuals().error_fg_color));
+                show_lb_text(
+                    ui,
+                    TextRole::Body,
+                    None,
+                    &e,
+                    ui.visuals().error_fg_color,
+                    WRAP_LINES,
+                );
                 return;
             }
         }
@@ -572,11 +580,7 @@ fn page_plan_body(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
                 queue.push(A::SetSettingsCat(SettingsCat::Storage));
             }
             ui.add(Spacer::new(Space::Sm).fill_cross(control_height()));
-            ui.label(
-                TypeRole::Body
-                    .rich(&storage)
-                    .color(t.neutral_fg_secondary()),
-            );
+            show_lb_text(ui, TextRole::Body, None, &storage, t.neutral_fg_secondary(), 1);
         });
         if paying {
             // Standing detail (renew / access until) + source line.
@@ -590,7 +594,7 @@ fn page_plan_body(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
             } else if let Some(detail) = standing.detail.as_deref() {
                 if let Some(pay) = standing.payment_line() {
                     form_row_detail(ui, t, "Payment", detail, |ui| {
-                        ui.label(TypeRole::Body.rich(pay).color(t.neutral_fg_secondary()));
+                        show_lb_text(ui, TextRole::Body, None, &pay, t.neutral_fg_secondary(), 1);
                     });
                 } else {
                     form_value(ui, t, "Status", detail);

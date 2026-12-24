@@ -2,12 +2,12 @@
 
 use egui::{Area, Id, Order};
 use lb::Uuid;
+use lb_ui::tokens::TextRole;
 use workspace_rs::file_cache::{Change, FilesExt};
 
 use crate::components::{
-    Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, centered_sheet_origin,
-    display_file_name, sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter,
-    shortcut_return,
+    Field, SheetFooterOpts, Space, Spacer, Theme, centered_sheet_origin, display_file_name,
+    sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
 };
 
 use super::ShellApp;
@@ -15,6 +15,7 @@ use super::action::Action as A;
 use super::action::{Action, Modal};
 use super::ops::is_saved_share;
 use super::settings;
+use super::text_helpers::{WRAP_LINES, show_lb_rich, show_lb_text};
 
 /// True when `q` has been stable for 100ms and verify should run.
 pub(crate) fn debounce_query(
@@ -281,31 +282,17 @@ fn show_delete(
 }
 
 fn paint_delete_item_list(ui: &mut egui::Ui, t: &Theme, names: &[String]) {
-    use workspace_rs::widgets::GlyphonLabel;
     let max_shown = 5;
-    let max_w = crate::components::ui_width(ui).max(1.0);
     let ink = t.neutral_fg();
     let muted = t.neutral_fg_secondary();
-    let fs = TypeRole::Caption.size();
-    let lh = TypeRole::Caption.line_height();
     for name in names.iter().take(max_shown) {
         let line = format!("• {name}");
-        ui.add(
-            GlyphonLabel::new(&line, ink)
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(max_w),
-        );
+        show_lb_text(ui, TextRole::Caption, None, &line, ink, WRAP_LINES);
     }
     if names.len() > max_shown {
         let extra = names.len() - max_shown;
         let more = format!("and {extra} more");
-        ui.add(
-            GlyphonLabel::new(&more, muted)
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(max_w),
-        );
+        show_lb_text(ui, TextRole::Caption, None, &more, muted, 1);
     }
 }
 
@@ -330,21 +317,11 @@ fn paint_delete_parts(ui: &mut egui::Ui, t: &Theme, parts: &DeleteParts) {
 }
 
 fn paint_delete_para(ui: &mut egui::Ui, t: &Theme, spans: &[(String, bool)]) {
-    use workspace_rs::widgets::GlyphonLabel;
     if spans.is_empty() {
         return;
     }
-    let ink = t.neutral_fg();
-    let fs = TypeRole::Body.size();
-    let lh = TypeRole::Body.line_height();
-    let max_w = crate::components::ui_width(ui).max(1.0);
     let rich: Vec<(&str, bool)> = spans.iter().map(|(s, b)| (s.as_str(), *b)).collect();
-    ui.add(
-        GlyphonLabel::new_rich(rich, ink)
-            .font_size(fs)
-            .line_height(lh)
-            .max_width(max_w),
-    );
+    show_lb_rich(ui, TextRole::Body, &rich, t.neutral_fg(), WRAP_LINES);
 }
 
 fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
@@ -628,7 +605,7 @@ fn show_rename(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut V
                 let live_err = live.error;
                 if let Some(err) = live_err.as_deref().filter(|e| !e.is_empty()) {
                     ui.add(Spacer::new(Space::Xs));
-                    ui.label(TypeRole::Body.rich(err).color(t.danger()));
+                    show_lb_text(ui, TextRole::Body, None, err, t.danger(), WRAP_LINES);
                 }
                 if can_commit {
                     let name =

@@ -3,15 +3,17 @@
 
 use egui::{Align, Event, Id, Layout, Rect, Sense, Ui, pos2, vec2};
 use lb::model::account::{is_valid_compact_key, is_valid_phrase_word};
+use lb_ui::tokens::{TextRole, Weight};
 
 use crate::components::ds::kit::input as kit_input;
 use crate::components::{
-    Button, Field, Radius, Space, Spacer, Theme, TypeRole, control_height, icon_button, phosphor,
+    Button, Field, Radius, Space, Spacer, Theme, control_height, icon_button, phosphor,
     shortcut_enter, shortcut_esc, ui_width,
 };
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardStep};
 use crate::shell::apply_onboard::onboard_import_focus;
+use crate::shell::text_helpers::{WRAP_LINES, show_lb_text};
 
 use super::phrase_grid::{
     PasteOutcome, WORD_COUNT, all_words_filled, all_words_valid, apply_paste_to_words, grid_height,
@@ -47,12 +49,12 @@ fn show_phrase_grid(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<
         ui,
         GRID_COL_W,
         |ui, w| {
-            let err_h = err_for_h
-                .as_deref()
-                .map_or(0.0, |e| Space::Sm.pts() + measure_text_h(ui, TypeRole::Body.rich(e), w));
-            measure_text_h(ui, TypeRole::Title.rich("Sign in").strong(), w)
+            let err_h = err_for_h.as_deref().map_or(0.0, |e| {
+                Space::Sm.pts() + measure_text_h(ui, TextRole::Body, None, e, w)
+            });
+            measure_text_h(ui, TextRole::Title, Some(Weight::Strong), "Sign in", w)
                 + Space::Sm.pts()
-                + measure_text_h(ui, TypeRole::Body.rich(GRID_SUBTITLE), w)
+                + measure_text_h(ui, TextRole::Body, None, GRID_SUBTITLE, w)
                 + Space::Lg.pts()
                 + grid_height()
                 + err_h
@@ -60,17 +62,22 @@ fn show_phrase_grid(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<
                 + control_height()
         },
         |ui| {
-            ui.label(
-                TypeRole::Title
-                    .rich("Sign in")
-                    .strong()
-                    .color(t.neutral_fg()),
+            show_lb_text(
+                ui,
+                TextRole::Title,
+                Some(Weight::Strong),
+                "Sign in",
+                t.neutral_fg(),
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Sm));
-            ui.label(
-                TypeRole::Body
-                    .rich(GRID_SUBTITLE)
-                    .color(t.neutral_fg_secondary()),
+            show_lb_text(
+                ui,
+                TextRole::Body,
+                None,
+                GRID_SUBTITLE,
+                t.neutral_fg_secondary(),
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Lg));
 
@@ -114,7 +121,7 @@ fn show_phrase_grid(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<
 
             if let Some(e) = &err {
                 ui.add(Spacer::new(Space::Sm));
-                ui.label(TypeRole::Body.rich(e).color(t.danger()));
+                show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
             }
 
             ui.add(Spacer::new(Space::Lg));
@@ -224,12 +231,12 @@ fn show_compact(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A>) 
         ui,
         COMPACT_COL_W,
         |ui, w| {
-            let err_h = err_for_h
-                .as_deref()
-                .map_or(0.0, |e| Space::Sm.pts() + measure_text_h(ui, TypeRole::Body.rich(e), w));
-            measure_text_h(ui, TypeRole::Title.rich("Sign in").strong(), w)
+            let err_h = err_for_h.as_deref().map_or(0.0, |e| {
+                Space::Sm.pts() + measure_text_h(ui, TextRole::Body, None, e, w)
+            });
+            measure_text_h(ui, TextRole::Title, Some(Weight::Strong), "Sign in", w)
                 + Space::Sm.pts()
-                + measure_text_h(ui, TypeRole::Body.rich(COMPACT_SUBTITLE), w)
+                + measure_text_h(ui, TextRole::Body, None, COMPACT_SUBTITLE, w)
                 + Space::Lg.pts()
                 + control_height()
                 + err_h
@@ -237,17 +244,22 @@ fn show_compact(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A>) 
                 + control_height()
         },
         |ui| {
-            ui.label(
-                TypeRole::Title
-                    .rich("Sign in")
-                    .strong()
-                    .color(t.neutral_fg()),
+            show_lb_text(
+                ui,
+                TextRole::Title,
+                Some(Weight::Strong),
+                "Sign in",
+                t.neutral_fg(),
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Sm));
-            ui.label(
-                TypeRole::Body
-                    .rich(COMPACT_SUBTITLE)
-                    .color(t.neutral_fg_secondary()),
+            show_lb_text(
+                ui,
+                TextRole::Body,
+                None,
+                COMPACT_SUBTITLE,
+                t.neutral_fg_secondary(),
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Lg));
 
@@ -318,7 +330,7 @@ fn show_compact(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A>) 
 
             if let Some(e) = &err {
                 ui.add(Spacer::new(Space::Sm));
-                ui.label(TypeRole::Body.rich(e).color(t.danger()));
+                show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
             }
 
             ui.add(Spacer::new(Space::Lg));
@@ -417,7 +429,7 @@ pub(super) fn show_syncing(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
         |ui, w| {
             let tail_h = match err_for_h.as_deref() {
                 Some(e) => {
-                    measure_text_h(ui, TypeRole::Body.rich(e), w)
+                    measure_text_h(ui, TextRole::Body, None, e, w)
                         + Space::Md.pts()
                         + control_height()
                 }
@@ -425,26 +437,36 @@ pub(super) fn show_syncing(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
             };
             LOGO_SIDE
                 + Space::Lg.pts()
-                + measure_text_h(ui, TypeRole::Title.rich(&heading_for_h).strong(), w)
+                + measure_text_h(ui, TextRole::Title, Some(Weight::Strong), &heading_for_h, w)
                 + Space::Sm.pts()
-                + measure_text_h(ui, TypeRole::Body.rich(&subtitle_for_h), w)
+                + measure_text_h(ui, TextRole::Body, None, &subtitle_for_h, w)
                 + Space::Lg.pts()
                 + tail_h
         },
         |ui| {
             paint_logo(ui, LOGO_SIDE);
             ui.add(Spacer::new(Space::Lg));
-            ui.label(TypeRole::Title.rich(heading).strong().color(t.neutral_fg()));
+            show_lb_text(
+                ui,
+                TextRole::Title,
+                Some(Weight::Strong),
+                &heading,
+                t.neutral_fg(),
+                WRAP_LINES,
+            );
             ui.add(Spacer::new(Space::Sm));
-            ui.label(
-                TypeRole::Body
-                    .rich(subtitle)
-                    .color(t.neutral_fg_secondary()),
+            show_lb_text(
+                ui,
+                TextRole::Body,
+                None,
+                &subtitle,
+                t.neutral_fg_secondary(),
+                WRAP_LINES,
             );
             ui.add(Spacer::new(Space::Lg));
 
             if let Some(e) = &err {
-                ui.label(TypeRole::Body.rich(e).color(t.danger()));
+                show_lb_text(ui, TextRole::Body, None, e, t.danger(), WRAP_LINES);
                 ui.add(Spacer::new(Space::Md));
                 let row_w = ui_width(ui);
                 let row_h = control_height();

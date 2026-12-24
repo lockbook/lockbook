@@ -1227,25 +1227,30 @@ fn paint_command_row(
         if cursor < label.len() {
             spans.push((&label[cursor..], false));
         }
-        let shaped = if is_ink_accent && !item.command.destructive {
-            workspace_rs::widgets::GlyphonLabel::new_rich(spans, ink)
+        let time = ui.input(|i| i.time);
+        let m = lb_ui::core::MeasureCtx::new(ui.ctx(), time);
+        let mut p = lb_ui::core::PaintCtx::new(ui.painter().clone(), time);
+        if is_ink_accent && !item.command.destructive {
+            let shaped =
+                lb_ui::tokens::shape_rich(&m, lb_ui::tokens::TextRole::Body, &spans, lbl_w, 1);
+            let top = shaped.metrics.box_top_for_optical_center(rect.center().y);
+            shaped.paint_at(&mut p, pos2(x, top), ink);
         } else {
             let colored_spans: Vec<(&str, Option<Color32>)> = spans
                 .into_iter()
                 .map(|(txt, hit)| (txt, hit.then_some(hl_color)))
                 .collect();
-            workspace_rs::widgets::GlyphonLabel::new_colored(colored_spans, ink)
+            let shaped = lb_ui::tokens::shape_colored(
+                &m,
+                lb_ui::tokens::TextRole::Body,
+                &colored_spans,
+                ink,
+                lbl_w,
+                1,
+            );
+            let top = shaped.metrics.box_top_for_optical_center(rect.center().y);
+            shaped.paint_baked_at(&mut p, pos2(x, top));
         }
-        .font_size(13.5)
-        .line_height(18.0)
-        .max_width(lbl_w)
-        .text_overflow(workspace_rs::widgets::TextOverflow::EndEllipsis)
-        .max_lines(1)
-        .build(ui.ctx());
-        let first_baseline = shaped.baseline(ui.ctx()).unwrap_or(18.0 * 0.78);
-        let ascender_h = crate::components::ds::kit::text::FontMetrics::interface().ascender_em * 13.5;
-        let top = (rect.center().y + ascender_h * 0.5) - first_baseline;
-        shaped.paint(ui.painter(), pos2(x, top));
     } else {
         let (lsh, lm) = prepare_custom(
             ui.ctx(),

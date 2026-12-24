@@ -32,8 +32,8 @@ use crate::components::{
     section_label, sheet_dim, theme_family, ui_width, with_h_pad,
 };
 use egui::{
-    Align, Area, CornerRadius, Id, Label, Layout, Order, Pos2, Rect, Sense, Shape, Stroke,
-    StrokeKind, TextWrapMode, Ui, UiBuilder, vec2,
+    Align, Area, CornerRadius, Id, Layout, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, vec2,
 };
 
 use workspace_rs::theme::palette_v2::Palette;
@@ -846,13 +846,14 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
                             .edges(Edge::Open, Edge::Open)
                             .tail(false)
                             .show(ui, |ui, _| {
-                                ui.add(
-                                    Label::new(
-                                        TypeRole::Mono
-                                            .rich(dump)
-                                            .color(ds.cs.neutral.text_high()),
-                                    )
-                                    .wrap_mode(TextWrapMode::Extend),
+                                super::text_helpers::show_lb_text_width(
+                                    ui,
+                                    lb_ui::tokens::TextRole::Mono,
+                                    None,
+                                    dump,
+                                    ds.cs.neutral.text_high(),
+                                    f32::MAX,
+                                    super::text_helpers::WRAP_LINES,
                                 );
                             });
                     });
@@ -982,10 +983,13 @@ fn page_shortcuts(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
     });
 
     ui.add(Spacer::new(Space::Sm));
-    ui.label(
-        TypeRole::Body
-            .rich("Click any shortcut to rebind. Press Backspace to clear, or Esc to cancel.")
-            .color(t.neutral_fg_secondary()),
+    super::text_helpers::show_lb_text(
+        ui,
+        lb_ui::tokens::TextRole::Body,
+        None,
+        "Click any shortcut to rebind. Press Backspace to clear, or Esc to cancel.",
+        t.neutral_fg_secondary(),
+        super::text_helpers::WRAP_LINES,
     );
     ui.add(Spacer::new(Space::Md));
 
@@ -1059,10 +1063,13 @@ fn page_shortcuts(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
     }
 
     if !any_shown {
-        ui.label(
-            TypeRole::Body
-                .rich("No matching commands.")
-                .color(t.neutral_fg_secondary()),
+        super::text_helpers::show_lb_text(
+            ui,
+            lb_ui::tokens::TextRole::Body,
+            None,
+            "No matching commands.",
+            t.neutral_fg_secondary(),
+            super::text_helpers::WRAP_LINES,
         );
     }
 

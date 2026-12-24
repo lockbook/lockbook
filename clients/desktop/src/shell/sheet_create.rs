@@ -1,5 +1,6 @@
 use egui::{Align, Area, Id, Layout, Order, Stroke, StrokeKind};
 use lb::Uuid;
+use lb_ui::tokens::{TextRole, Weight};
 use workspace_rs::file_cache::FilesExt;
 
 use crate::components::interact::{ControlFills, interact_fill, sense_click};
@@ -13,6 +14,9 @@ use crate::components::{
 use super::ShellApp;
 use super::action::Action as A;
 use super::action::{Action, CreateKind, CreateLoc, Modal};
+use super::text_helpers::{
+    WRAP_LINES, measure_lb_text_w, show_lb_rich_width, show_lb_text,
+};
 
 /// Wide enough for location plates (username · Alongside {note} · Choose…).
 const CREATE_SHEET_W: f32 = 480.0;
@@ -153,7 +157,7 @@ fn create_form_body(app: &mut ShellApp, ui: &mut egui::Ui, t: &Theme, queue: &mu
         }
     });
     ui.add(Spacer::new(Space::Md));
-    ui.label(TypeRole::Body.rich("Name").color(t.neutral_fg_secondary()));
+    show_lb_text(ui, TextRole::Body, None, "Name", t.neutral_fg_secondary(), 1);
     ui.add(Spacer::new(Space::Xs));
 
     // Field edits Modal::Create.name in place (in-place modal fields).
@@ -184,11 +188,7 @@ fn create_form_body(app: &mut ShellApp, ui: &mut egui::Ui, t: &Theme, queue: &mu
     }
 
     ui.add(Spacer::new(Space::Md));
-    ui.label(
-        TypeRole::Body
-            .rich("Location")
-            .color(t.neutral_fg_secondary()),
-    );
+    show_lb_text(ui, TextRole::Body, None, "Location", t.neutral_fg_secondary(), 1);
     ui.add(Spacer::new(Space::Xs));
 
     // Exclusive location plates: unselected = surface rest; selected = canvas
@@ -316,7 +316,7 @@ fn create_form_body(app: &mut ShellApp, ui: &mut egui::Ui, t: &Theme, queue: &mu
 
     if let Some(err) = error.as_deref().filter(|e| !e.is_empty()) {
         ui.add(Spacer::new(Space::Sm));
-        ui.label(TypeRole::Body.rich(err).color(t.danger()));
+        show_lb_text(ui, TextRole::Body, None, err, t.danger(), WRAP_LINES);
     }
 }
 
@@ -536,10 +536,13 @@ fn create_location_body(
         queue.push(A::CloseModal);
     }
     ui.add(Spacer::new(Space::Md));
-    ui.label(
-        TypeRole::Body
-            .rich("Choose a folder for the new file.")
-            .color(t.neutral_fg()),
+    show_lb_text(
+        ui,
+        TextRole::Body,
+        None,
+        "Choose a folder for the new file.",
+        t.neutral_fg(),
+        WRAP_LINES,
     );
     ui.add(Spacer::new(Space::Sm));
 
@@ -596,8 +599,6 @@ fn create_summary_line(
     ui: &mut egui::Ui, t: &Theme, app: &ShellApp, kind: CreateKind, name: &str,
     parent: Option<Uuid>,
 ) {
-    use workspace_rs::widgets::GlyphonLabel;
-
     let kind_l = kind.label();
     let ext = kind.ext().unwrap_or("");
     let full = if name.is_empty() {
@@ -612,16 +613,13 @@ fn create_summary_line(
     let dest = super::sheet_folder::folder_path_slash(app, parent);
 
     let max_w = crate::components::ui_width(ui).max(1.0);
-    let fs = TypeRole::Body.size();
-    let lh = TypeRole::Body.line_height();
+    let fs = TextRole::Body.size();
+    let lh = TextRole::Body.line_height();
     let ink = t.neutral_fg();
 
     let measure = |text: &str, bold: bool| -> f32 {
-        GlyphonLabel::new_rich(vec![(text, bold)], ink)
-            .font_size(fs)
-            .line_height(lh)
-            .measure(ui)
-            .x
+        let w = if bold { Weight::Strong } else { Weight::Regular };
+        measure_lb_text_w(ui, TextRole::Body, Some(w), text)
     };
 
     let head = format!("{kind_l} ");
@@ -631,30 +629,25 @@ fn create_summary_line(
         measure(&head, false) + measure(display_name, true) + measure(mid, false) + path_w;
 
     if one_line_w <= max_w {
-        ui.add(
-            GlyphonLabel::new_rich(
-                vec![(&head, false), (display_name, true), (mid, false), (&dest, true)],
-                ink,
-            )
-            .font_size(fs)
-            .line_height(lh)
-            .max_width(f32::MAX),
+        show_lb_rich_width(
+            ui,
+            TextRole::Body,
+            &[(&head, false), (display_name, true), (mid, false), (&dest, true)],
+            ink,
+            f32::MAX,
+            1,
         );
     } else {
         // Line 1: prose; line 2: path fitted to full sheet width (no Clip chop).
-        ui.add(
-            GlyphonLabel::new_rich(vec![(&head, false), (display_name, true), (mid, false)], ink)
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(max_w)
-                .text_overflow(workspace_rs::widgets::TextOverflow::EndEllipsis),
+        show_lb_rich_width(
+            ui,
+            TextRole::Body,
+            &[(&head, false), (display_name, true), (mid, false)],
+            ink,
+            max_w,
+            1,
         );
         let path_shown = super::sheet_folder::fit_slash_path(ui, &dest, max_w, fs, lh, ink);
-        ui.add(
-            GlyphonLabel::new_rich(vec![(&path_shown, true)], ink)
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(f32::MAX),
-        );
+        show_lb_rich_width(ui, TextRole::Body, &[(&path_shown, true)], ink, f32::MAX, 1);
     }
 }

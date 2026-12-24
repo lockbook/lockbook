@@ -29,6 +29,7 @@ mod sheet_share;
 mod sheets;
 pub mod sidebar;
 mod storage_report;
+mod text_helpers;
 pub mod titlebar;
 pub mod toasts;
 pub mod ws_compat;
@@ -56,7 +57,7 @@ use workspace_rs::search::SearchType;
 
 use crate::components::ds::{self, DesktopDs, kit::button::update_focus_modality};
 use crate::components::{
-    self, Space, Spacer, Theme, ThemeExt, TypeRole, centered_sheet_origin, set_mode_preference,
+    self, Space, Spacer, Theme, ThemeExt, centered_sheet_origin, set_mode_preference,
     set_theme_accent, set_theme_contrast, set_theme_family, set_use_system_accent, sheet_panel_fit,
 };
 use crate::settings::Settings;
@@ -2470,21 +2471,37 @@ fn boot_screen(ctx: &egui::Context, t: &Theme, msg: &str, spinner: bool) {
         .show(ctx, |ui| {
             // Match onboard form width so the plate doesn’t jump at sign-in.
             sheet_panel_fit(ui, t, 380.0, |ui| {
-                ui.label(
-                    TypeRole::Title
-                        .rich("Lockbook")
-                        .strong()
-                        .color(t.neutral_fg()),
+                text_helpers::show_lb_text(
+                    ui,
+                    lb_ui::tokens::TextRole::Title,
+                    Some(lb_ui::tokens::Weight::Strong),
+                    "Lockbook",
+                    t.neutral_fg(),
+                    1,
                 );
                 ui.add(Spacer::new(Space::Md));
                 if spinner {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.add(Spacer::new(Space::Sm));
-                        ui.label(TypeRole::Body.rich(msg).color(t.neutral_fg_secondary()));
+                        text_helpers::show_lb_text(
+                            ui,
+                            lb_ui::tokens::TextRole::Body,
+                            None,
+                            msg,
+                            t.neutral_fg_secondary(),
+                            text_helpers::WRAP_LINES,
+                        );
                     });
                 } else {
-                    ui.label(TypeRole::Body.rich(msg).color(t.neutral_fg_secondary()));
+                    text_helpers::show_lb_text(
+                        ui,
+                        lb_ui::tokens::TextRole::Body,
+                        None,
+                        msg,
+                        t.neutral_fg_secondary(),
+                        text_helpers::WRAP_LINES,
+                    );
                 }
             });
         });
