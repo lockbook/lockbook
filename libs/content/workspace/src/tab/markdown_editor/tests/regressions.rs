@@ -3244,6 +3244,142 @@ fn unchanged_text_is_not_parsed_again() {
     assert_eq!(first.children().count(), 2);
 }
 
+/// A formula's embed fragments and its paragraph's height, with the caret at
+/// `caret`.
+fn math_embeds(md: &str, caret: usize) -> (Vec<egui::Rect>, f32) {
+    let mut ws = TestEditor::new(md);
+    ws.push(Event::Select { region: Region::Location(Location::Grapheme(Grapheme(caret))) });
+    ws.enter_frame();
+    ws.enter_frame();
+    let r = &mut ws.editor.edit.renderer;
+    let embeds = r
+        .fragments
+        .iter()
+        .filter(|f| matches!(f.content, FragmentContent::Embed { .. }))
+        .map(|f| f.rect)
+        .collect();
+    let arena = Arena::new();
+    let root = r.reparse(&arena);
+    (embeds, r.height(root.first_child().unwrap()))
+}
+
+/// Display math written across lines, its `$$` on lines of their own, draws
+/// as it does on one line: once, with no room left for the lines it covers
+/// (#5676).
+#[test]
+fn math_across_lines_draws_as_on_one_line() {
+    let (one, one_height) = math_embeds("$$x = 1$$\n", 0);
+    assert_eq!(one.len(), 1, "one line: {one:?}");
+    for md in ["$$\nx = 1\n$$\n", "$$x = 1\n$$\n", "$$\nx = 1$$\n"] {
+        let (across, height) = math_embeds(md, 0);
+        assert_eq!(across.len(), 1, "{md:?}: {across:?}");
+        assert!((across[0].size() - one[0].size()).length() < 0.01, "{md:?}: {across:?} {one:?}");
+        assert!((height - one_height).abs() < 0.01, "{md:?}: {height} vs {one_height}");
+    }
+
+    // in a quote and in a list item, whose later lines have prefixes
+    let (quoted, quoted_height) = math_embeds("> $$x = 1$$\n", 0);
+    let (across, height) = math_embeds("> $$\n> x = 1\n> $$\n", 0);
+    assert_eq!((quoted.len(), across.len()), (1, 1));
+    assert!((height - quoted_height).abs() < 0.01, "{height} vs {quoted_height}");
+    let (item, item_height) = math_embeds("- $$x = 1$$\n", 0);
+    let (across, height) = math_embeds("- $$\n  x = 1\n  $$\n", 0);
+    assert_eq!((item.len(), across.len()), (1, 1));
+    assert!((height - item_height).abs() < 0.01, "{height} vs {item_height}");
+}
+
+/// The caret inside a formula across lines shows its source, a row a line.
+#[test]
+fn math_across_lines_reveals_its_lines() {
+    let md = "$$\nx = 1\n$$\n";
+    let (drawn, drawn_height) = math_embeds(md, 0);
+    assert_eq!(drawn.len(), 1);
+    let (revealed, revealed_height) = math_embeds(md, 4);
+    assert!(revealed.is_empty(), "the source shows: {revealed:?}");
+    let (lines, lines_height) = math_embeds("a\nb\nc\n", 0);
+    assert!(lines.is_empty());
+    assert!((revealed_height - lines_height).abs() < 0.01, "{revealed_height} vs {lines_height}");
+    assert!(revealed_height > drawn_height);
+
+    // at its end, as at its start, the caret is beside it
+    let (at_end, _) = math_embeds(md, 11);
+    assert_eq!(at_end.len(), 1);
+}
+
+/// Text after a formula across lines shows on a row below it, and text before
+/// it on a row above.
+#[test]
+fn math_across_lines_keeps_the_text_around_it() {
+    let mut ws = TestEditor::new("before $$\nx = 1\n$$ after\n");
+    ws.enter_frame();
+    ws.enter_frame();
+    let r = &ws.editor.edit.renderer;
+    let embed = r
+        .fragments
+        .iter()
+        .find(|f| matches!(f.content, FragmentContent::Embed { .. }))
+        .expect("the formula draws");
+    let text = |range: (usize, usize)| {
+        r.fragments
+            .iter()
+            .find(|f| f.source_range == (Grapheme(range.0), Grapheme(range.1)))
+            .unwrap_or_else(|| panic!("no fragment for {range:?}"))
+            .rect
+    };
+    assert!(text((0, 6)).bottom() <= embed.rect.top(), "before, above");
+    assert!(text((19, 24)).top() >= embed.rect.bottom(), "after, below");
+    let hidden = r.fragments.iter().any(|f| {
+        matches!(f.content, FragmentContent::Glyphs { .. })
+            && f.source_range.start() >= embed.source_range.start()
+            && f.source_range.end() <= embed.source_range.end()
+    });
+    assert!(!hidden, "none of its source shows");
+}
+
+/// A formula across lines that doesn't typeset shows its source, each line
+/// underlined, with its error below.
+#[test]
+fn failed_math_across_lines_shows_its_source() {
+    let mut ws = TestEditor::new("$$\n\\fracc{1}{2}\n$$\n");
+    ws.enter_frame();
+    ws.enter_frame();
+    let r = &ws.editor.edit.renderer;
+    assert!(
+        !r.fragments
+            .iter()
+            .any(|f| matches!(f.content, FragmentContent::Embed { .. })),
+        "the source shows"
+    );
+    assert_eq!(r.error_marks.len(), 3, "each line is underlined: {:?}", r.error_marks);
+}
+
+/// A formula's source shows both of its `$$`s as syntax, and hides both away
+/// from the caret.
+#[test]
+fn display_math_delimiters_are_two_dollars() {
+    let glyphs = |md: &str| {
+        let mut ws = TestEditor::new(md);
+        ws.enter_frame();
+        ws.enter_frame();
+        let r = &ws.editor.edit.renderer;
+        let math = r.bounds.math[0];
+        let shown: Vec<_> = r
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.content, FragmentContent::Glyphs { .. }))
+            .map(|f| f.source_range)
+            .filter(|range| math.contains_range(range, true, true))
+            .collect();
+        let start = shown.iter().map(|range| range.start()).min().unwrap();
+        let end = shown.iter().map(|range| range.end()).max().unwrap();
+        (start - math.start(), math.end() - end)
+    };
+    // unrendered and away from the caret, its delimiters hide
+    assert_eq!(glyphs("a\n\n$$\\fracc{1}{2}$$\n"), (2.into(), 2.into()));
+    assert_eq!(glyphs("a\n\n$\\fracc{1}{2}$\n"), (1.into(), 1.into()));
+    assert_eq!(glyphs("a\n\n$`\\fracc{1}{2}`$\n"), (2.into(), 2.into()));
+}
+
 /// The edit menu's Open on a selected formula opens it in its own tab.
 #[test]
 fn selected_math_opens_in_a_tab() {
