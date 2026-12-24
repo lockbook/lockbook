@@ -535,7 +535,7 @@ pub enum Action {
     SetUseSystemAccent(bool),
     /// Shows an accent hue without saving it; `None` restores the saved theme.
     PreviewThemeAccent(Option<workspace_rs::theme::palette_v2::Palette>),
-    SetThemeContrast(crate::components::kit::color::Contrast),
+    SetThemeContrast(lb_ui::tokens::Contrast),
     /// Reveal an external local file in the OS file manager (Finder / Explorer / Files).
     RevealLocalFile(PathBuf),
     /// An installed family for notes' text; `None` is the platform's.

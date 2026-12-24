@@ -16,21 +16,25 @@ use egui::{
 };
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
-use workspace_rs::widgets::ShapedLabel;
+use lb_ui::tokens::{
+    ColorSystem, Ink, ShapedText, Space, SurfaceGround, TextRole, Weight, hairline as hairline_stroke,
+};
 
-use super::button::{AnimChannel, Button, ButtonSize, ButtonStyle, SurfaceGround, activated};
-use super::color::ColorSystem;
+use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
+
+use super::button::{AnimChannel, Button, ButtonSize, ButtonStyle, activated};
 pub use super::elements::OverlayBorder;
 use super::elements::{DesignElements, RevealStyle, paint_icon_centered};
 use super::feedback::{
     Badge, FeedbackStyle, StatusTone, UsageSegment, paint_spinner, paint_status_dot,
     paint_usage_bar, progress_bar, usage_legend,
 };
-use super::space::{Space, vgap};
-use super::surface::hairline;
-use super::text::{
-    Ink, MeasuredText, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom,
-};
+
+fn paint_hairline(ui: &mut Ui, cs: &ColorSystem, width: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    ui.painter()
+        .hline(r.left()..=r.right(), r.center().y, hairline_stroke(cs));
+}
 
 // ---------------------------------------------------------------------------
 // 1. Style options
@@ -483,17 +487,17 @@ fn paint_toast_card_alpha(
         match ov.toast_surface {
             ToastSurface::ElevatedCard => (
                 el.surface.card_fill(cs),
-                ov.border.stroke(el.surface, cs.neutral.border()),
-                cs.neutral.text_high(),
-                cs.neutral.text_low(),
+                ov.border.stroke(el.surface, cs.neutral.border),
+                cs.neutral.text_primary,
+                cs.neutral.text_secondary,
                 item.tone.ink(cs),
                 item.tone.tint_bg(cs),
                 item.tone.ink(cs),
             ),
             ToastSurface::Inverted => {
                 // High-contrast HUD polarity flip derived from semantic palette tokens.
-                let bg = cs.neutral.text_high();
-                let fg = cs.neutral.app_bg();
+                let bg = cs.neutral.text_primary;
+                let fg = cs.neutral.canvas;
                 let sub = fg.lerp_to_gamma(bg, 0.30);
                 let ic = match item.tone {
                     StatusTone::Neutral => fg,
@@ -512,8 +516,8 @@ fn paint_toast_card_alpha(
             ToastSurface::Tinted => (
                 item.tone.soft_bg(cs),
                 ov.border.stroke(el.surface, item.tone.border_subtle(cs)),
-                cs.neutral.text_high(),
-                cs.neutral.text_low(),
+                cs.neutral.text_primary,
+                cs.neutral.text_secondary,
                 item.tone.ink(cs),
                 item.tone.tint_bg(cs),
                 item.tone.ink(cs),
@@ -546,19 +550,8 @@ fn paint_toast_card_alpha(
 
             let has_action = item.action_label.is_some();
             let action_w = if let Some(lbl) = &item.action_label {
-                let (_, m) = prepare_custom(
-                    ui.ctx(),
-                    lbl,
-                    13.0,
-                    18.0,
-                    Weight::Strong,
-                    title_ink,
-                    100.0,
-                    1,
-                    false,
-                    false,
-                );
-                m.box_rect.width() + 24.0
+                let m = prepare_custom(ui.ctx(), lbl, 13.0, 18.0, Weight::Strong, 100.0, 1, false);
+                m.width() + 24.0
             } else {
                 0.0
             };
@@ -587,46 +580,46 @@ fn paint_toast_card_alpha(
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(text_w);
-                        let (t_sh, t_m) = prepare_custom(
+                        let t_sh = prepare_custom(
                             ui.ctx(),
                             &item.title,
                             13.5,
                             18.0,
                             Weight::Strong,
-                            title_ink,
                             text_w,
                             1,
                             false,
-                            false,
                         );
                         let (tr, _) =
-                            ui.allocate_exact_size(vec2(text_w, t_m.box_rect.height()), Sense::hover());
-                        paint_on_baseline(ui.painter(), t_sh, t_m, tr.left(), tr.top() + t_m.ascender_h);
+                            ui.allocate_exact_size(vec2(text_w, t_sh.height()), Sense::hover());
+                        paint_on_baseline(
+                            ui.painter(),
+                            &t_sh,
+                            tr.left(),
+                            tr.top() + t_sh.metrics.ascender_h,
+                            title_ink,
+                        );
 
                         if let Some(detail) = &item.detail {
                             ui.add_space(2.0);
-                            let (d_sh, d_m) = prepare_custom(
+                            let d_sh = prepare_custom(
                                 ui.ctx(),
                                 detail,
                                 TextRole::Caption.size(),
                                 TextRole::Caption.line_height(),
                                 Weight::Regular,
-                                detail_ink,
                                 text_w,
                                 2,
                                 false,
-                                false,
                             );
-                            let (dr, _) = ui.allocate_exact_size(
-                                vec2(text_w, d_m.box_rect.height()),
-                                Sense::hover(),
-                            );
+                            let (dr, _) =
+                                ui.allocate_exact_size(vec2(text_w, d_sh.height()), Sense::hover());
                             paint_on_baseline(
                                 ui.painter(),
-                                d_sh,
-                                d_m,
+                                &d_sh,
                                 dr.left(),
-                                dr.top() + d_m.ascender_h,
+                                dr.top() + d_sh.metrics.ascender_h,
+                                detail_ink,
                             );
                         }
                     },
@@ -658,19 +651,17 @@ fn paint_toast_card_alpha(
                     // Optional action button (Undo / Retry / Show)
                     if let Some(lbl) = &item.action_label {
                         if inverted {
-                            let (a_sh, a_m) = prepare_custom(
+                            let a_sh = prepare_custom(
                                 ui.ctx(),
                                 lbl,
                                 13.0,
                                 18.0,
                                 Weight::Strong,
-                                title_ink,
                                 96.0,
                                 1,
                                 false,
-                                false,
                             );
-                            let bw = (a_m.box_rect.width() + 16.0).ceil();
+                            let bw = (a_sh.width() + 16.0).ceil();
                             let (br, _) = ui.allocate_exact_size(vec2(bw, 24.0), Sense::hover());
                             let resp = ui.interact(br, id_salt.with("act"), Sense::click());
                             if resp.hovered() {
@@ -688,10 +679,10 @@ fn paint_toast_card_alpha(
                             );
                             paint_on_baseline(
                                 ui.painter(),
-                                a_sh,
-                                a_m,
-                                br.center().x - a_m.box_rect.width() * 0.5,
-                                br.center().y + a_m.ascender_h * 0.5,
+                                &a_sh,
+                                br.center().x - a_sh.width() * 0.5,
+                                br.center().y + a_sh.metrics.ascender_h * 0.5,
+                                title_ink,
                             );
                             if resp.clicked() {
                                 action_clicked = true;
@@ -712,27 +703,25 @@ fn paint_toast_card_alpha(
                     // Coalesced count pill (e.g. ×4)
                     if item.count > 1 {
                         let txt = format!("×{}", item.count);
-                        let (c_sh, c_m) = prepare_custom(
+                        let c_sh = prepare_custom(
                             ui.ctx(),
                             &txt,
-                            TextRole::Kicker.size(),
-                            TextRole::Kicker.line_height(),
+                            TextRole::Caption.size(),
+                            TextRole::Caption.line_height(),
                             Weight::Strong,
-                            badge_ink,
                             40.0,
                             1,
                             true,
-                            false,
                         );
-                        let cw = (c_m.box_rect.width() + 12.0).ceil();
+                        let cw = (c_sh.width() + 12.0).ceil();
                         let (cr_rect, _) = ui.allocate_exact_size(vec2(cw, 18.0), Sense::hover());
                         ui.painter().rect_filled(cr_rect, CornerRadius::same(9), badge_bg);
                         paint_on_baseline(
                             ui.painter(),
-                            c_sh,
-                            c_m,
-                            cr_rect.center().x - c_m.box_rect.width() * 0.5,
-                            cr_rect.center().y + c_m.ascender_h * 0.5,
+                            &c_sh,
+                            cr_rect.center().x - c_sh.width() * 0.5,
+                            cr_rect.center().y + c_sh.metrics.ascender_h * 0.5,
+                            badge_ink,
                         );
                     }
 
@@ -942,8 +931,8 @@ pub enum TooltipPlacement {
 }
 
 struct TooltipShape {
-    lines: Vec<(ShapedLabel, MeasuredText)>,
-    kbd: Option<(ShapedLabel, MeasuredText)>,
+    lines: Vec<ShapedText>,
+    kbd: Option<ShapedText>,
     /// The whole tooltip's width and height.
     w: f32,
     h: f32,
@@ -951,28 +940,20 @@ struct TooltipShape {
 }
 
 /// A tooltip's text (single- or multi-line) and shortcut cap, shaped to fit `room` points across.
-fn shape_tooltip(
-    ctx: &egui::Context, text: &str, shortcut: Option<&str>, ink: Color32, kbd_ink: Color32,
-    room: f32,
-) -> TooltipShape {
+fn shape_tooltip(ctx: &egui::Context, text: &str, shortcut: Option<&str>, room: f32) -> TooltipShape {
     let kbd = shortcut.map(|s| {
         prepare_custom(
             ctx,
             s,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
-            kbd_ink,
             140.0,
             1,
             true,
-            false,
         )
     });
-    let kbd_w = kbd
-        .as_ref()
-        .map(|(_, m)| 8.0 + m.box_rect.width() + 10.0)
-        .unwrap_or(0.0);
+    let kbd_w = kbd.as_ref().map(|m| 8.0 + m.width() + 10.0).unwrap_or(0.0);
     let line_h = TextRole::Caption.line_height();
     let raw_lines: Vec<&str> = if text.contains('\n') {
         text.lines().take(TOOLTIP_MAX_LINES).collect()
@@ -991,13 +972,11 @@ fn shape_tooltip(
             TextRole::Caption.size(),
             line_h,
             Weight::Regular,
-            ink,
             text_room,
             1,
             false,
-            false,
         );
-        max_line_w = max_line_w.max(shaped.1.box_rect.width() + row_kbd_w);
+        max_line_w = max_line_w.max(shaped.width() + row_kbd_w);
         lines.push(shaped);
     }
     let w = (TOOLTIP_PAD_X * 2.0 + max_line_w).ceil();
@@ -1016,8 +995,8 @@ fn paint_tooltip_inline_alpha(
     let alpha = alpha.clamp(0.0, 1.0);
     let (fill, stroke, ink, kbd_bg, kbd_ink) = match ov.tooltip_surface {
         TooltipSurface::Inverted => {
-            let bg = cs.neutral.text_high();
-            let fg = cs.neutral.app_bg();
+            let bg = cs.neutral.text_primary;
+            let fg = cs.neutral.canvas;
             (
                 bg,
                 ov.border.stroke(el.surface, fg.gamma_multiply(0.14)),
@@ -1028,10 +1007,10 @@ fn paint_tooltip_inline_alpha(
         }
         TooltipSurface::Matched => (
             el.surface.card_fill(cs),
-            ov.border.stroke(el.surface, cs.neutral.border()),
-            cs.neutral.text_high(),
-            cs.neutral.ui_bg(),
-            cs.neutral.text_low(),
+            ov.border.stroke(el.surface, cs.neutral.border),
+            cs.neutral.text_primary,
+            cs.neutral.fill,
+            cs.neutral.text_secondary,
         ),
     };
     let fill = fill.gamma_multiply(alpha);
@@ -1040,8 +1019,7 @@ fn paint_tooltip_inline_alpha(
     let kbd_bg = kbd_bg.gamma_multiply(alpha);
     let kbd_ink = kbd_ink.gamma_multiply(alpha);
 
-    let TooltipShape { lines, kbd, w, h, line_h } =
-        shape_tooltip(ui.ctx(), text, shortcut, ink, kbd_ink, room);
+    let TooltipShape { lines, kbd, w, h, line_h } = shape_tooltip(ui.ctx(), text, shortcut, room);
     let pad_x = TOOLTIP_PAD_X;
     let rad = el.corner.control_radius(28.0).min(7.0);
 
@@ -1067,29 +1045,35 @@ fn paint_tooltip_inline_alpha(
         rect.center().y
     };
     let mut first_line_w = 0.0_f32;
-    for (idx, (t_sh, t_m)) in lines.into_iter().enumerate() {
+    for (idx, t_sh) in lines.iter().enumerate() {
         if idx == 0 {
-            first_line_w = t_m.box_rect.width();
+            first_line_w = t_sh.width();
         }
         let row_cy = if is_multi {
             rect.top() + TOOLTIP_PAD_Y + (idx as f32 + 0.5) * line_h
         } else {
             rect.center().y
         };
-        paint_on_baseline(painter, t_sh, t_m, rect.left() + pad_x, row_cy + t_m.ascender_h * 0.5);
+        paint_on_baseline(
+            painter,
+            t_sh,
+            rect.left() + pad_x,
+            row_cy + t_sh.metrics.ascender_h * 0.5,
+            ink,
+        );
     }
 
-    if let Some((k_sh, k_m)) = kbd {
+    if let Some(k_sh) = &kbd {
         let kx = rect.left() + pad_x + first_line_w + 8.0;
-        let kw = (k_m.box_rect.width() + 10.0).ceil();
+        let kw = (k_sh.width() + 10.0).ceil();
         let kr = Rect::from_center_size(pos2(kx + kw * 0.5, first_line_cy), vec2(kw, 18.0));
         painter.rect_filled(kr, CornerRadius::same(4), kbd_bg);
         paint_on_baseline(
             painter,
             k_sh,
-            k_m,
-            kr.center().x - k_m.box_rect.width() * 0.5,
-            kr.center().y + k_m.ascender_h * 0.5,
+            kr.center().x - k_sh.width() * 0.5,
+            kr.center().y + k_sh.metrics.ascender_h * 0.5,
+            kbd_ink,
         );
     }
 
@@ -1204,7 +1188,7 @@ pub fn show_floating_tooltip_placed(
     // narrower than what it says.
     let screen = ctx.content_rect();
     let room = (screen.width() - 16.0).max(64.0);
-    let shape = shape_tooltip(ctx, text, shortcut, Color32::PLACEHOLDER, Color32::PLACEHOLDER, room);
+    let shape = shape_tooltip(ctx, text, shortcut, room);
     let (w, h) = (shape.w, shape.h);
     let (x, y) = match placement {
         TooltipPlacement::AutoVertical => {
@@ -1397,8 +1381,8 @@ pub fn show_sync_inspector(
                         mr.center(),
                         6.5,
                         spin_t,
-                        cs.accent().solid(),
-                        cs.neutral.border_subtle(),
+                        cs.accent().solid,
+                        cs.neutral.border_subtle,
                     );
                 } else {
                     paint_status_dot(
@@ -1414,15 +1398,15 @@ pub fn show_sync_inspector(
                 ui.vertical(|ui| {
                     let tw = (w_in - 26.0).max(120.0);
                     ui.set_width(tw);
-                    paint_role(ui, cs, TextRole::Ui, Ink::Primary, Some(Weight::Strong), headline, tw, 1);
+                    paint_role(ui, cs, TextRole::Body, Ink::Primary, Some(Weight::Strong), headline, tw, 1);
                     ui.add_space(2.0);
                     paint_role(ui, cs, TextRole::Caption, Ink::Secondary, None, durability, tw, 2);
                 });
             });
 
-            vgap(ui, Space::S12);
-            hairline(ui, cs, w_in);
-            vgap(ui, Space::S12);
+            ui.add_space(Space::S12.pts());
+            paint_hairline(ui, cs, w_in);
+            ui.add_space(Space::S12.pts());
 
             // Middle contextual body
             match mode {
@@ -1431,12 +1415,12 @@ pub fn show_sync_inspector(
                         ui.set_width(w_in);
                         paint_role(ui, cs, TextRole::Caption, Ink::Secondary, Some(Weight::Strong), "Storage", 72.0, 1);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            paint_role(ui, cs, TextRole::Code, Ink::Primary, None, "18.4 GB of 30 GB", 140.0, 1);
+                            paint_role(ui, cs, TextRole::Mono, Ink::Primary, None, "18.4 GB of 30 GB", 140.0, 1);
                         });
                     });
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                     progress_bar(ui, cs, fb, w_in, Some(18.4 / 30.0), None, true);
-                    vgap(ui, Space::S12);
+                    ui.add_space(Space::S12.pts());
                     ui.horizontal(|ui| {
                         ui.set_width(w_in);
                         paint_role(ui, cs, TextRole::Caption, Ink::Tertiary, None, "@travis · encrypted vault", 170.0, 1);
@@ -1452,17 +1436,17 @@ pub fn show_sync_inspector(
                 }
                 SyncInspectorMode::Syncing => {
                     paint_role(ui, cs, TextRole::Caption, Ink::Tertiary, Some(Weight::Strong), "In flight", w_in, 1);
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                     paint_inspector_file_row(ui, cs, el, w_in, "demo-recording.mov", "Uploading · 64%", StatusTone::Accent);
-                    vgap(ui, Space::S4);
+                    ui.add_space(Space::S4.pts());
                     progress_bar(ui, cs, fb, w_in, Some(0.64), Some(StatusTone::Accent), false);
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                     paint_inspector_file_row(ui, cs, el, w_in, "Roadmap Q3.md", "Pushing", StatusTone::Success);
                     paint_inspector_file_row(ui, cs, el, w_in, "Design Review.md", "Pulling", StatusTone::Info);
                 }
                 SyncInspectorMode::Offline => {
                     paint_role(ui, cs, TextRole::Caption, Ink::Tertiary, Some(Weight::Strong), "Waiting to sync", w_in, 1);
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                     paint_inspector_file_row(ui, cs, el, w_in, "Feedback Spec.md", "Edited 2m ago", StatusTone::Warning);
                     paint_inspector_file_row(ui, cs, el, w_in, "Status Flow.svg", "Edited 9m ago", StatusTone::Warning);
                     paint_inspector_file_row(ui, cs, el, w_in, "Meeting notes.md", "New file", StatusTone::Warning);
@@ -1494,7 +1478,7 @@ pub fn show_sync_inspector(
                     let uh = fb.progress_shape.usage_height();
                     let (track, _) = ui.allocate_exact_size(vec2(w_in, uh), Sense::hover());
                     paint_usage_bar(ui, cs, fb, track, &segs, Some(0.85));
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                     usage_legend(ui, cs, w_in, &segs);
                 }
                 SyncInspectorMode::OutOfSpaceShared => {
@@ -1520,7 +1504,7 @@ pub fn show_sync_inspector(
                         w_in,
                         3,
                     );
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                         let toggle = Button::ghost(cs, if *show_diag { "Hide details" } else { "Technical details" })
@@ -1545,10 +1529,10 @@ pub fn show_sync_inspector(
                         }
                     });
                     if *show_diag {
-                        vgap(ui, Space::S8);
+                        ui.add_space(Space::S8.pts());
                         Frame::new()
-                            .fill(cs.neutral.subtle_bg())
-                            .stroke(el.surface.stroke(cs.neutral.border_subtle()))
+                            .fill(cs.neutral.subtle)
+                            .stroke(el.surface.stroke(cs.neutral.border_subtle))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {
@@ -1557,7 +1541,7 @@ pub fn show_sync_inspector(
                                 paint_role(
                                     ui,
                                     cs,
-                                    TextRole::Code,
+                                    TextRole::Mono,
                                     Ink::Tertiary,
                                     None,
                                     "POST /v2/upsert → 503 Service Unavailable\nfile: 8f3a…2c91 · client v26.12.4",
@@ -1581,9 +1565,9 @@ pub fn show_sync_inspector(
                 }
             }
 
-            vgap(ui, Space::S12);
-            hairline(ui, cs, w_in);
-            vgap(ui, Space::S8);
+            ui.add_space(Space::S12.pts());
+            paint_hairline(ui, cs, w_in);
+            ui.add_space(Space::S8.pts());
 
             // Footer action strip
             ui.horizontal(|ui| {
@@ -1646,38 +1630,40 @@ fn paint_inspector_file_row(
     let cy = r.center().y;
     paint_status_dot(ui.painter(), pos2(r.left() + 4.0, cy), 3.0, cs, tone, false, None);
 
-    let (n_sh, n_m) = prepare_custom(
+    let n_sh = prepare_custom(
         ui.ctx(),
         name,
         13.0,
         18.0,
         Weight::Regular,
-        cs.neutral.text_high(),
         (width - 116.0).max(60.0),
         1,
-        false,
-        false,
-    );
-    paint_on_baseline(ui.painter(), n_sh, n_m, r.left() + 14.0, cy + n_m.ascender_h * 0.5);
-
-    let (s_sh, s_m) = prepare_custom(
-        ui.ctx(),
-        status,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
-        Weight::Regular,
-        cs.muted_text,
-        100.0,
-        1,
-        true,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        s_sh,
-        s_m,
-        r.right() - s_m.box_rect.width(),
-        cy + s_m.ascender_h * 0.5,
+        &n_sh,
+        r.left() + 14.0,
+        cy + n_sh.metrics.ascender_h * 0.5,
+        cs.neutral.text_primary,
+    );
+
+    let s_sh = prepare_custom(
+        ui.ctx(),
+        status,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Regular,
+        100.0,
+        1,
+        true,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        &s_sh,
+        r.right() - s_sh.width(),
+        cy + s_sh.metrics.ascender_h * 0.5,
+        cs.neutral.text_muted,
     );
 }
 
@@ -1719,7 +1705,7 @@ pub fn show_modal_panel(
     let bg_idx = ui.painter().add(Shape::Noop);
     let resp = Frame::new()
         .fill(el.surface.card_fill(cs))
-        .stroke(ov.border.stroke(el.surface, cs.neutral.border()))
+        .stroke(ov.border.stroke(el.surface, cs.neutral.border))
         .corner_radius(CornerRadius::same(radius.round() as u8))
         .inner_margin(egui::Margin::same(pad as i8))
         .show(ui, |ui| {
@@ -1736,7 +1722,7 @@ pub fn show_modal_panel(
                     paint_role(
                         ui,
                         cs,
-                        TextRole::UiHeading,
+                        TextRole::Heading,
                         Ink::Primary,
                         Some(Weight::Strong),
                         spec.title,
@@ -1762,11 +1748,11 @@ pub fn show_modal_panel(
                 });
             });
 
-            vgap(ui, Space::S12);
+            ui.add_space(Space::S12.pts());
             body(ui, w_in);
-            vgap(ui, Space::S16);
-            hairline(ui, cs, w_in);
-            vgap(ui, Space::S12);
+            ui.add_space(Space::S16.pts());
+            paint_hairline(ui, cs, w_in);
+            ui.add_space(Space::S12.pts());
 
             // Footer obeying ModalFooter
             let make_commit = || {

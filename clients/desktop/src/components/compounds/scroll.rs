@@ -21,7 +21,7 @@ pub fn fixed_height_list<R>(
     let w = crate::components::ui_width(ui).max(1.0);
     let radius = el.corner.control_radius(32.0);
     let corners = CornerRadius::same(radius.round() as u8);
-    let fill = ds.cs.neutral.app_bg();
+    let fill = ds.cs.neutral.canvas;
 
     ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
         ui.set_width(w);
@@ -50,7 +50,7 @@ pub fn fixed_height_list<R>(
         ui.painter().rect_stroke(
             slot,
             corners,
-            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            Stroke::new(1.0, ds.cs.neutral.border_subtle),
             StrokeKind::Inside,
         );
         inner

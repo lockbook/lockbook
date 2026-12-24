@@ -9,13 +9,14 @@ use egui::{
     Ui, pos2, vec2,
 };
 
+use lb_ui::tokens::{Accent, Ink, SurfaceGround, TextRole, Weight, shortcut_tokens};
+
 use crate::components::ds::{
     DesktopDs,
-    kit::button::SurfaceGround,
     kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::phosphor;
 use crate::shell::action::Action;
 use crate::shell::commands::{CommandId, CommandScopeStack, KeyChord, Keymap, RankedCommand};
@@ -577,7 +578,7 @@ pub fn show(
                     ui.painter().hline(
                         sep_r.left()..=sep_r.right(),
                         sep_r.top() + 0.5,
-                        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                        Stroke::new(1.0, ds.cs.neutral.border_subtle),
                     );
 
                     // Scrollable ranked action list (`kit::scroll::ScrollView`).
@@ -600,7 +601,7 @@ pub fn show(
                                         paint_role(
                                             ui,
                                             &ds.cs,
-                                            TextRole::Ui,
+                                            TextRole::Body,
                                             Ink::Secondary,
                                             None,
                                             "No matching actions",
@@ -652,7 +653,7 @@ pub fn show(
                                                         sr.center().y,
                                                         Stroke::new(
                                                             1.0,
-                                                            ds.cs.neutral.border_subtle(),
+                                                            ds.cs.neutral.border_subtle,
                                                         ),
                                                     );
                                                 }
@@ -707,7 +708,7 @@ pub fn show(
                         ui.painter().hline(
                             fsep.left()..=fsep.right(),
                             fsep.top() + 0.5,
-                            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                            Stroke::new(1.0, ds.cs.neutral.border_subtle),
                         );
                         let (foot_r, _) =
                             ui.allocate_exact_size(vec2(card_w, 28.0), Sense::hover());
@@ -716,34 +717,32 @@ pub fn show(
                             matches.len(),
                             if matches.len() == 1 { "" } else { "s" }
                         );
-                        let (csh, cm) = prepare_custom(
+                        let csh = prepare_custom(
                             ui.ctx(),
                             &count_txt,
-                            TextRole::Kicker.size(),
-                            TextRole::Kicker.line_height(),
+                            TextRole::Caption.size(),
+                            TextRole::Caption.line_height(),
                             Weight::Regular,
-                            ds.cs.muted_text,
                             96.0,
                             1,
                             false,
-                            false,
                         );
-                        let count_w = cm.box_rect.width();
+                        let count_w = csh.width();
                         paint_on_baseline(
                             ui.painter(),
-                            csh,
-                            cm,
+                            &csh,
                             foot_r.right() - 12.0 - count_w,
-                            foot_r.center().y + cm.ascender_h * 0.5,
+                            foot_r.center().y + csh.metrics.ascender_h * 0.5,
+                            ds.cs.neutral.text_muted,
                         );
 
                         let (left_txt, left_ink) = if state.capturing.is_some() {
                             (
                                 "Press shortcut  ·  ⌫ Clear/reset  ·  Esc Cancel".to_string(),
-                                ds.cs.accent().text_low(),
+                                ds.cs.accent().ink,
                             )
                         } else if let Some((notice, _)) = &state.status_notice {
-                            (notice.clone(), ds.cs.accent().text_low())
+                            (notice.clone(), ds.cs.accent().ink)
                         } else {
                             let selected_cmd = matches.get(state.selected_idx).map(|m| m.command.id);
                             let shortcut_legend = selected_cmd
@@ -765,31 +764,29 @@ pub fn show(
                                 format!(
                                     "↑↓ Navigate  ·  ⏎ Run{shortcut_legend}  ·  Esc Close"
                                 ),
-                                ds.cs.muted_text,
+                                ds.cs.neutral.text_muted,
                             )
                         };
-                        let (sh, m) = prepare_custom(
+                        let sh = prepare_custom(
                             ui.ctx(),
                             &left_txt,
-                            TextRole::Kicker.size(),
-                            TextRole::Kicker.line_height(),
+                            TextRole::Caption.size(),
+                            TextRole::Caption.line_height(),
                             if state.capturing.is_some() || state.status_notice.is_some() {
                                 Weight::Strong
                             } else {
                                 Weight::Regular
                             },
-                            left_ink,
                             (card_w - 32.0 - count_w).max(60.0),
                             1,
-                            false,
                             false,
                         );
                         paint_on_baseline(
                             ui.painter(),
-                            sh,
-                            m,
+                            &sh,
                             foot_r.left() + 12.0,
-                            foot_r.center().y + m.ascender_h * 0.5,
+                            foot_r.center().y + sh.metrics.ascender_h * 0.5,
+                            left_ink,
                         );
                     }
                 });
@@ -857,28 +854,26 @@ pub fn show(
 
 fn paint_scope_pill(ui: &mut Ui, ds: &DesktopDs, label: &str) -> f32 {
     let max_w = 172.0;
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         label,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.accent().text_low(),
         max_w,
         1,
         false,
-        false,
     );
-    let w = (m.box_rect.width() + 12.0).clamp(32.0, max_w + 12.0);
+    let w = (sh.width() + 12.0).clamp(32.0, max_w + 12.0);
     let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
     ui.painter()
-        .rect_filled(r, CornerRadius::same(5), ds.cs.accent().ui_bg());
+        .rect_filled(r, CornerRadius::same(5), ds.cs.accent().tint_fill);
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
+        &sh,
         r.left() + 6.0,
-        r.center().y + m.ascender_h * 0.5,
+        r.center().y + sh.metrics.ascender_h * 0.5,
+        ds.cs.accent().ink,
     );
     w
 }
@@ -886,24 +881,22 @@ fn paint_scope_pill(ui: &mut Ui, ds: &DesktopDs, label: &str) -> f32 {
 fn paint_group_header(ui: &mut Ui, ds: &DesktopDs, width: f32, title: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(width, GROUP_HEADER_H), Sense::hover());
     let upper = title.to_ascii_uppercase();
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &upper,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         (width - 16.0).max(40.0),
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
+        &sh,
         r.left() + 8.0,
-        r.center().y + m.ascender_h * 0.5,
+        r.center().y + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
     );
 }
 
@@ -926,12 +919,12 @@ fn paint_command_row(
     let radius = ds.el().corner.control_radius(ROW_H);
     let fill = if selected {
         if item.command.destructive {
-            ds.cs.danger().ui_bg()
+            ds.cs.danger().tint_fill
         } else {
-            ds.cs.accent().ui_bg()
+            ds.cs.accent().tint_fill
         }
     } else if row_hovered_raw {
-        ds.cs.neutral.ui_bg()
+        ds.cs.neutral.fill
     } else {
         Color32::TRANSPARENT
     };
@@ -941,19 +934,19 @@ fn paint_command_row(
     }
 
     let ink = if item.command.destructive {
-        ds.cs.danger().text_low()
+        ds.cs.danger().ink
     } else {
-        ds.cs.neutral.text_high()
+        ds.cs.neutral.text_primary
     };
 
     let mut x = rect.left() + 10.0;
     if let Some(glyph) = item.command.icon {
         let icon_ink = if item.command.destructive {
-            ds.cs.danger().text_low()
+            ds.cs.danger().ink
         } else if selected {
-            ds.cs.accent().text_low()
+            ds.cs.accent().ink
         } else {
-            ds.cs.neutral.text_low()
+            ds.cs.neutral.text_secondary
         };
         crate::components::ds::kit::elements::paint_icon_centered(
             ui.painter(),
@@ -980,44 +973,42 @@ fn paint_command_row(
             capture_hint.unwrap_or("Press shortcut… (Esc cancel, ⌫ clear)")
         };
         let max_pill_w = (width - (x - rect.left()) - 64.0).clamp(110.0, 260.0);
-        let (psh, pm) = prepare_custom(
+        let psh = prepare_custom(
             ui.ctx(),
             prompt,
             11.0,
             14.0,
             Weight::Strong,
-            ds.cs.accent().text_high(),
             max_pill_w,
             1,
             false,
-            false,
         );
         let pad_x = 8.0;
-        let pill_w = (pm.box_rect.width() + pad_x * 2.0).min(max_pill_w + pad_x * 2.0);
+        let pill_w = (psh.width() + pad_x * 2.0).min(max_pill_w + pad_x * 2.0);
         let pill_h = 22.0;
         let pill_r = Rect::from_min_size(
             pos2(right_x - pill_w, rect.center().y - pill_h * 0.5),
             vec2(pill_w, pill_h),
         );
         ui.painter()
-            .rect_filled(pill_r, CornerRadius::same(5), ds.cs.accent().ui_bg_hover());
+            .rect_filled(pill_r, CornerRadius::same(5), ds.cs.accent().tint_hover);
         ui.painter().rect_stroke(
             pill_r,
             CornerRadius::same(5),
-            Stroke::new(1.0, ds.cs.accent().solid()),
+            Stroke::new(1.0, ds.cs.accent().solid),
             StrokeKind::Inside,
         );
         paint_on_baseline(
             ui.painter(),
-            psh,
-            pm,
+            &psh,
             pill_r.left() + pad_x,
-            pill_r.center().y + pm.ascender_h * 0.5,
+            pill_r.center().y + psh.metrics.ascender_h * 0.5,
+            ds.cs.accent().ink,
         );
         trailing_rect = Some(pill_r);
         right_x = pill_r.left() - 8.0;
     } else if let Some(kbd) = keymap.label(item.command.id) {
-        let tokens = crate::components::ds::kit::button::shortcut_tokens(&kbd);
+        let tokens = shortcut_tokens(&kbd);
         let kbd_w = crate::components::ds::kit::input::measure_kbd(ui, ds.el().kbd, &tokens, ROW_H);
         let pad_x = 5.0;
         let badge_w = kbd_w + pad_x * 2.0;
@@ -1037,9 +1028,9 @@ fn paint_command_row(
             if badge_is_hot {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 let hot_bg = if selected {
-                    ds.cs.accent().ui_bg_hover()
+                    ds.cs.accent().tint_hover
                 } else {
-                    ds.cs.neutral.ui_bg_hover()
+                    ds.cs.neutral.fill_hover
                 };
                 ui.painter()
                     .rect_filled(badge_r, CornerRadius::same(5), hot_bg);
@@ -1058,15 +1049,15 @@ fn paint_command_row(
             trailing_rect = Some(badge_r);
         }
         let kbd_ink = if badge_is_hot {
-            ds.cs.accent().text_high()
+            ds.cs.accent().ink
         } else if selected {
             if item.command.destructive {
-                ds.cs.danger().text_low()
+                ds.cs.danger().ink
             } else {
-                ds.cs.accent().text_low()
+                ds.cs.accent().ink
             }
         } else {
-            ds.cs.muted_text
+            ds.cs.neutral.text_muted
         };
         let painted_w = crate::components::ds::kit::input::paint_kbd_right(
             ui,
@@ -1083,20 +1074,18 @@ fn paint_command_row(
         }
     } else if item.command.id.is_rebindable() && (selected || row_hovered_raw) {
         let lbl = "+ Shortcut";
-        let (ash, am) = prepare_custom(
+        let ash = prepare_custom(
             ui.ctx(),
             lbl,
             11.0,
             14.0,
             Weight::Regular,
-            ds.cs.muted_text,
             84.0,
             1,
             false,
-            false,
         );
         let pad_x = 6.0;
-        let pill_w = am.box_rect.width() + pad_x * 2.0;
+        let pill_w = ash.width() + pad_x * 2.0;
         let pill_h = 20.0;
         let pill_r = Rect::from_min_size(
             pos2(right_x - pill_w, rect.center().y - pill_h * 0.5),
@@ -1113,40 +1102,38 @@ fn paint_command_row(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let bg = if is_hot {
-                ds.cs.accent().ui_bg_hover()
+                ds.cs.accent().tint_hover
             } else if selected {
-                ds.cs.accent().ui_bg()
+                ds.cs.accent().tint_fill
             } else {
-                ds.cs.neutral.subtle_bg()
+                ds.cs.neutral.subtle
             };
             ui.painter().rect_filled(pill_r, CornerRadius::same(4), bg);
             if is_hot {
-                let (hsh, hm) = prepare_custom(
+                let hsh = prepare_custom(
                     ui.ctx(),
                     lbl,
                     11.0,
                     14.0,
                     Weight::Strong,
-                    ds.cs.accent().text_high(),
                     84.0,
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    hsh,
-                    hm,
+                    &hsh,
                     pill_r.left() + pad_x,
-                    pill_r.center().y + hm.ascender_h * 0.5,
+                    pill_r.center().y + hsh.metrics.ascender_h * 0.5,
+                    ds.cs.accent().ink,
                 );
             } else {
                 paint_on_baseline(
                     ui.painter(),
-                    ash,
-                    am,
+                    &ash,
                     pill_r.left() + pad_x,
-                    pill_r.center().y + am.ascender_h * 0.5,
+                    pill_r.center().y + ash.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_muted,
                 );
             }
             if add_resp.clicked() {
@@ -1161,26 +1148,24 @@ fn paint_command_row(
     if show_scope_tag && !item.scope_tag.is_empty() {
         let (pill_bg, pill_ink) = if selected {
             if item.command.destructive {
-                (ds.cs.danger().ui_bg_hover(), ds.cs.danger().text_low())
+                (ds.cs.danger().tint_hover, ds.cs.danger().ink)
             } else {
-                (ds.cs.accent().ui_bg_hover(), ds.cs.accent().text_low())
+                (ds.cs.accent().tint_hover, ds.cs.accent().ink)
             }
         } else {
-            (ds.cs.neutral.subtle_bg(), ds.cs.muted_text)
+            (ds.cs.neutral.subtle, ds.cs.neutral.text_muted)
         };
-        let (tsh, tm) = prepare_custom(
+        let tsh = prepare_custom(
             ui.ctx(),
             &item.scope_tag,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
-            pill_ink,
             96.0,
             1,
             false,
-            false,
         );
-        let tw = (tm.box_rect.width() + 10.0).min(106.0);
+        let tw = (tsh.width() + 10.0).min(106.0);
         if right_x - tw > x + 60.0 {
             let tr = Rect::from_min_size(
                 pos2(right_x - tw, rect.center().y - 9.0),
@@ -1190,10 +1175,10 @@ fn paint_command_row(
                 .rect_filled(tr, CornerRadius::same(4), pill_bg);
             paint_on_baseline(
                 ui.painter(),
-                tsh,
-                tm,
+                &tsh,
                 tr.left() + 5.0,
-                tr.center().y + tm.ascender_h * 0.5,
+                tr.center().y + tsh.metrics.ascender_h * 0.5,
+                pill_ink,
             );
             right_x = tr.left() - 8.0;
         }
@@ -1207,11 +1192,11 @@ fn paint_command_row(
         crate::shell::commands::fuzzy_match_ranges(query, label)
     };
     if !match_ranges.is_empty() {
-        let is_ink_accent = ds.cs.seed.accent == crate::components::ds::kit::color::Accent::Ink;
+        let is_ink_accent = ds.cs.seed.accent == Accent::Ink;
         let hl_color = if item.command.destructive {
-            ds.cs.danger().text_low()
+            ds.cs.danger().ink
         } else {
-            ds.cs.accent().text_low()
+            ds.cs.accent().ink
         };
         let mut cursor = 0usize;
         let mut spans: Vec<(&str, bool)> = Vec::with_capacity(match_ranges.len() * 2 + 1);
@@ -1231,8 +1216,7 @@ fn paint_command_row(
         let m = lb_ui::core::MeasureCtx::new(ui.ctx(), time);
         let mut p = lb_ui::core::PaintCtx::new(ui.painter().clone(), time);
         if is_ink_accent && !item.command.destructive {
-            let shaped =
-                lb_ui::tokens::shape_rich(&m, lb_ui::tokens::TextRole::Body, &spans, lbl_w, 1);
+            let shaped = lb_ui::tokens::shape_rich(&m, TextRole::Body, &spans, lbl_w, 1);
             let top = shaped.metrics.box_top_for_optical_center(rect.center().y);
             shaped.paint_at(&mut p, pos2(x, top), ink);
         } else {
@@ -1240,36 +1224,28 @@ fn paint_command_row(
                 .into_iter()
                 .map(|(txt, hit)| (txt, hit.then_some(hl_color)))
                 .collect();
-            let shaped = lb_ui::tokens::shape_colored(
-                &m,
-                lb_ui::tokens::TextRole::Body,
-                &colored_spans,
-                ink,
-                lbl_w,
-                1,
-            );
+            let shaped =
+                lb_ui::tokens::shape_colored(&m, TextRole::Body, &colored_spans, ink, lbl_w, 1);
             let top = shaped.metrics.box_top_for_optical_center(rect.center().y);
             shaped.paint_baked_at(&mut p, pos2(x, top));
         }
     } else {
-        let (lsh, lm) = prepare_custom(
+        let lsh = prepare_custom(
             ui.ctx(),
             label,
             13.5,
             18.0,
             if selected { Weight::Strong } else { Weight::Regular },
-            ink,
             lbl_w,
             1,
-            false,
             false,
         );
         paint_on_baseline(
             ui.painter(),
-            lsh,
-            lm,
+            &lsh,
             x,
-            rect.center().y + lm.ascender_h * 0.5,
+            rect.center().y + lsh.metrics.ascender_h * 0.5,
+            ink,
         );
     }
 
@@ -1807,8 +1783,8 @@ mod tests {
         let trigger = Rect::from_min_size(pos2(720.0, 44.0), vec2(28.0, 28.0));
         st.open_anchored(&ctx, trigger, many_command_scopes(4));
         let anchored_ds = resolve_effective_ds(&ds, &st);
-        assert_eq!(anchored_ds.cs.seed.accent, crate::components::ds::kit::color::Accent::Cyan);
-        assert_ne!(anchored_ds.cs.accent().ui_bg(), ds.cs.accent().ui_bg());
+        assert_eq!(anchored_ds.cs.seed.accent, Accent::Cyan);
+        assert_ne!(anchored_ds.cs.accent().tint_fill, ds.cs.accent().tint_fill);
 
         // Centered ⌘K modal ignores `anchored_color` and stays on the global accent.
         st.open_with(&ctx, many_command_scopes(4));

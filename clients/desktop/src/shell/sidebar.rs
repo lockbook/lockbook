@@ -13,6 +13,8 @@ use egui::{
 use workspace_rs::style::layout::PadContent;
 use workspace_rs::tab::Destination;
 
+use lb_ui::tokens::{Space, SurfaceGround, Weight};
+
 use crate::components::domain::footer;
 use crate::components::domain::import_card::ImportCard;
 use crate::components::domain::nudge_card::NudgeCard;
@@ -24,8 +26,8 @@ use crate::components::ds::{
     kit::file_icons::FileIcon,
     kit::file_row::{FileRow, FileRowState},
     kit::sidebar::SidebarAnim,
-    kit::space::{Space, vgap},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{
     LIST_PAD, Space as OldSpace, Spacer, Theme, phosphor, show_sync_footer, show_tree, ui_width,
     with_h_pad,
@@ -228,7 +230,7 @@ pub fn show_content(
 
             // 1) N4 Action Pair: borderless Plate `Search ⌘O` + square `+` button.
             paint_n4_action_row(app, ui, ds, search_active, id_tag, queue);
-            vgap(ui, Space::S4);
+            ui.add_space(Space::S4.pts());
 
             // 2) Smart Rows: `Recents` & `Shared` (`Model 1`: open in Workspace).
             let badge_txt = (pending_shares > 0).then(|| pending_shares.to_string());
@@ -288,7 +290,7 @@ pub fn show_content(
             ui.painter().hline(
                 (div_r.left() + pad)..=(div_r.right() - pad),
                 div_r.center().y.round() + 0.5,
-                Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                Stroke::new(1.0, ds.cs.neutral.border_subtle),
             );
         });
     if focus_sidebar_after {
@@ -365,24 +367,22 @@ fn paint_n4_action_row(
 
     let tx = row_r.left() + pad + Space::S8.pts();
     let max_title_w = (search_r.left() - tx - Space::S8.pts()).max(32.0);
-    let (sh, m) = crate::components::ds::kit::text::prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         "Lockbook",
         14.5,
         20.0,
-        crate::components::ds::kit::text::Weight::Strong,
-        ds.cs.neutral.text_high(),
+        Weight::Strong,
         max_title_w,
         1,
         false,
-        false,
     );
-    crate::components::ds::kit::text::paint_on_baseline(
+    paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
+        &sh,
         tx,
-        cy + m.ascender_h * 0.5,
+        cy + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
     );
 
     let (search_resp, _) = crate::components::place_at(
@@ -528,7 +528,7 @@ pub fn show_collapsed_rail(
     ui.painter().rect_filled(rect, 0.0, side_fill);
 
     // 1px top + right hairline seams below the full-width titlebar.
-    let rule = ds.cs.neutral.border_subtle();
+    let rule = ds.cs.neutral.border_subtle;
     ui.painter()
         .hline(rect.left()..=rect.right(), rect.top() + 0.5, Stroke::new(1.0, rule));
     ui.painter()
@@ -634,9 +634,9 @@ pub fn show_collapsed_rail(
         }
         if root_active {
             let fill = if root_resp.hovered() {
-                ds.cs.accent().ui_bg_hover()
+                ds.cs.accent().tint_hover
             } else {
-                ds.cs.accent().ui_bg()
+                ds.cs.accent().tint_fill
             };
             ui.painter()
                 .rect_filled(r_root, ds.el().corner.control_radius(btn_sz), fill);
@@ -644,7 +644,7 @@ pub fn show_collapsed_rail(
             ui.painter().rect_filled(
                 r_root,
                 ds.el().corner.control_radius(btn_sz),
-                ds.cs.neutral.ui_bg_hover(),
+                ds.cs.neutral.fill_hover,
             );
         }
         ds::paint_lockbook_mark(ui, ds, r_root.center(), 18.0, false);
@@ -692,7 +692,7 @@ pub fn show_collapsed_rail(
         ui.painter().circle_filled(
             pos2(r_shr.right() - 5.5, r_shr.top() + 5.5),
             3.0,
-            ds.cs.accent().solid(),
+            ds.cs.accent().solid,
         );
     }
     if activated(&shr_resp) {
@@ -752,9 +752,9 @@ pub fn show_collapsed_rail(
     if dot_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let hov_fill = match ds.sidebar_ground() {
-            ds::kit::button::SurfaceGround::Canvas => ds.cs.neutral.subtle_bg(),
-            ds::kit::button::SurfaceGround::Chrome => ds.cs.neutral.ui_bg(),
-            ds::kit::button::SurfaceGround::Tinted => ds.cs.accent().ui_bg(),
+            SurfaceGround::Canvas => ds.cs.neutral.subtle,
+            SurfaceGround::Chrome | SurfaceGround::Elevated => ds.cs.neutral.fill,
+            SurfaceGround::Tinted => ds.cs.accent().tint_fill,
         };
         ui.painter()
             .rect_filled(dot_r, ds.el().corner.control_radius(btn_sz), hov_fill);
@@ -767,14 +767,14 @@ pub fn show_collapsed_rail(
             dot_r.center(),
             5.0,
             now,
-            ds.cs.success().solid(),
-            ds.cs.neutral.border_subtle(),
+            ds.cs.success().solid,
+            ds.cs.neutral.border_subtle,
         );
     } else {
         let (tone, ring) = footer::status_tone(app);
         if tone == StatusTone::Neutral {
             ui.painter()
-                .circle_filled(dot_r.center(), 3.5, ds.cs.muted_text);
+                .circle_filled(dot_r.center(), 3.5, ds.cs.neutral.text_muted);
         } else {
             paint_status_dot(ui.painter(), dot_r.center(), 3.5, &ds.cs, tone, ring, None);
         }
@@ -925,7 +925,7 @@ pub fn show_hover_drawer(
                 },
             );
 
-            let rule = ds.cs.neutral.border();
+            let rule = ds.cs.neutral.border;
             ui.painter().hline(
                 drawer_rect.left()..=drawer_rect.right(),
                 drawer_rect.top() + 0.5,

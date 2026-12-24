@@ -105,8 +105,8 @@ fn show_rules_plate(ui: &mut Ui, _t: &Theme) {
     let ds = DesktopDs::resolve(ui.ctx());
     let w = ui_width(ui).max(1.0);
     let warn = ds.cs.warning();
-    let bg = warn.ui_bg();
-    let rail = warn.solid();
+    let bg = warn.tint_fill;
+    let rail = warn.solid;
     let radius = Radius::Control.corner();
     let resp = plate_content_shadow(ui, bg, egui::Shadow::NONE, radius, |ui| {
         ui.set_width(w);
@@ -123,7 +123,7 @@ fn show_rules_plate(ui: &mut Ui, _t: &Theme) {
                         false,
                     ),
                 ],
-                ds.cs.neutral.text_high(),
+                ds.cs.neutral.text_primary,
                 max_w,
                 WRAP_LINES,
             );
@@ -138,7 +138,7 @@ fn show_rules_plate(ui: &mut Ui, _t: &Theme) {
                         false,
                     ),
                 ],
-                ds.cs.neutral.text_high(),
+                ds.cs.neutral.text_primary,
                 max_w,
                 WRAP_LINES,
             );

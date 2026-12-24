@@ -38,21 +38,24 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::SearchState;
 use crate::shell::ws_compat::BrowseMode;
 
+use lb_ui::tokens::{
+    Contrast, Ink, Space as DsSpace, SurfaceGround, TextRole, Weight, stable_centered_column_x,
+    stable_content_center_x,
+};
 use workspace_rs::show::DocType;
 use workspace_rs::widgets::image_cache::{ImageKey, ImageState};
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SecondaryStyle, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, SecondaryStyle, activated},
     kit::controls::MenuEntry,
     kit::elements::{SelectionBorder, SurfaceShadow, SurfaceStyle, paint_icon_centered},
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
-    kit::space::{Space as DsSpace, stable_centered_column_x, stable_content_center_x},
-    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::{STROKE_HAIRLINE, ThemeExt, claim, display_file_name, phosphor, place_at};
 use crate::shell::{
     ShellApp,
@@ -297,7 +300,7 @@ pub fn show(
     app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
     search_state: SearchState, queue: &mut Vec<Action>,
 ) {
-    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.app_bg());
+    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.canvas);
 
     let search_browse = crate::shell::ws_compat::browse_mode_of(&search_state);
     if search_browse == BrowseMode::Shared
@@ -424,7 +427,7 @@ pub fn show(
             ui.painter().hline(
                 header_rect.left()..=header_rect.right(),
                 header_rect.bottom() - 0.5,
-                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
             );
         }
     });
@@ -560,33 +563,33 @@ fn paint_split_new_button(
 
     let rad = ds.el().corner.control_radius(h).round() as u8;
     let corners = CornerRadius::same(rad);
-    ui.painter().rect_filled(full_r, corners, ds.cs.neutral.ui_bg());
+    ui.painter().rect_filled(full_r, corners, ds.cs.neutral.fill);
     if main_resp.hovered() {
         ui.painter().rect_filled(
             main_r,
             CornerRadius { nw: rad, ne: 0, sw: rad, se: 0 },
-            ds.cs.neutral.ui_bg_hover(),
+            ds.cs.neutral.fill_hover,
         );
     }
     if drop_resp.hovered() || menu_open {
         ui.painter().rect_filled(
             drop_r,
             CornerRadius { nw: 0, ne: rad, sw: 0, se: rad },
-            ds.cs.neutral.ui_bg_hover(),
+            ds.cs.neutral.fill_hover,
         );
     }
     if ds.btn.secondary != SecondaryStyle::Plate {
         ui.painter().rect_stroke(
             full_r,
             corners,
-            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            Stroke::new(1.0, ds.cs.neutral.border_subtle),
             egui::StrokeKind::Inside,
         );
     }
     ui.painter().vline(
         main_r.right(),
         (full_r.top() + 6.0)..=(full_r.bottom() - 6.0),
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border),
     );
 
     paint_icon_centered(
@@ -595,21 +598,25 @@ fn paint_split_new_button(
         phosphor::NOTE_PENCIL,
         15.0,
         ds.el().icon_style,
-        ds.cs.neutral.text_high(),
+        ds.cs.neutral.text_primary,
     );
-    let (lsh, lm) = prepare_custom(
+    let lsh = prepare_custom(
         ui.ctx(),
         "New note",
         ButtonSize::Compact.font_size(),
         ButtonSize::Compact.line_height(),
         Weight::Strong,
-        ds.cs.neutral.text_high(),
         main_w - 30.0,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), lsh, lm, main_r.left() + 28.0, cy + lm.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &lsh,
+        main_r.left() + 28.0,
+        cy + lsh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
+    );
 
     paint_icon_centered(
         ui.painter(),
@@ -618,9 +625,9 @@ fn paint_split_new_button(
         12.0,
         ds.el().icon_style,
         if drop_resp.hovered() || menu_open {
-            ds.cs.neutral.text_high()
+            ds.cs.neutral.text_primary
         } else {
-            ds.cs.neutral.text_low()
+            ds.cs.neutral.text_secondary
         },
     );
 
@@ -994,26 +1001,30 @@ fn paint_single_horizon_header(
     } else {
         (right_edge - tx - 140.0).clamp(60.0, 220.0)
     };
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         title,
         24.0,
         30.0,
         Weight::Strong,
-        ds.cs.neutral.text_high(),
         title_max_w,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        tx,
+        cy + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
+    );
 
     let (search_r, search_w) = if stacked {
         let w = rect.width().max(120.0);
         let r = Rect::from_min_size(pos2(rect.left(), rect.top() + row1_h + 12.0), vec2(w, 30.0));
         (r, w)
     } else {
-        let avail = (right_edge - (tx + m.box_rect.width() + 20.0)).max(96.0);
+        let avail = (right_edge - (tx + sh.width() + 20.0)).max(96.0);
         let w = avail.min(220.0);
         let r = Rect::from_center_size(pos2(right_edge - w * 0.5, cy), vec2(w, 30.0));
         (r, w)
@@ -1453,7 +1464,7 @@ fn show_folder_browse(
         ScrollView::vertical(&ds.cs, ds.el(), Id::unique(("folder_browse_scroll", folder_id)))
             .extent(Extent::Fixed(rect.height()))
             .cross(rect.width())
-            .ground(ds.cs.neutral.app_bg())
+            .ground(ds.cs.neutral.canvas)
             .edges(Edge::ChromeRuled, Edge::Open)
             .keyboard_nav(false)
             .show(ui, |ui, port| {
@@ -1851,11 +1862,11 @@ fn paint_media_gallery(
     let tile_radius = 7.0f32;
     let tile_corners = CornerRadius::same(tile_radius as u8);
     let need_border = ds.cs.mode == workspace_rs::theme::palette_v2::Mode::Light
-        || ds.cs.contrast == ds::kit::color::Contrast::High;
-    let border_stroke = if ds.cs.contrast == ds::kit::color::Contrast::High {
-        Stroke::new(1.0, ds.cs.neutral.border())
+        || ds.cs.contrast == Contrast::High;
+    let border_stroke = if ds.cs.contrast == Contrast::High {
+        Stroke::new(1.0, ds.cs.neutral.border)
     } else {
-        Stroke::new(1.0, ds.cs.neutral.border_subtle())
+        Stroke::new(1.0, ds.cs.neutral.border_subtle)
     };
 
     let mut y = gallery_r.top();
@@ -1900,26 +1911,26 @@ fn paint_media_gallery(
                 }
                 Some(ImageState::Failed(_)) => {
                     ui.painter()
-                        .rect_filled(tile_r, tile_corners, ds.cs.neutral.subtle_bg());
+                        .rect_filled(tile_r, tile_corners, ds.cs.neutral.subtle);
                     paint_icon_centered(
                         ui.painter(),
                         tile_r.center(),
                         phosphor::IMAGE_BROKEN,
                         22.0,
                         el.icon_style,
-                        ds.cs.muted_text,
+                        ds.cs.neutral.text_muted,
                     );
                 }
                 _ => {
                     ui.painter()
-                        .rect_filled(tile_r, tile_corners, ds.cs.neutral.subtle_bg());
+                        .rect_filled(tile_r, tile_corners, ds.cs.neutral.subtle);
                     paint_icon_centered(
                         ui.painter(),
                         tile_r.center(),
                         phosphor::IMAGE,
                         22.0,
                         el.icon_style,
-                        ds.cs.muted_text,
+                        ds.cs.neutral.text_muted,
                     );
                 }
             }
@@ -1937,24 +1948,22 @@ fn paint_media_gallery(
                 paint_bottom_fade(ui.painter(), scrim_r, Color32::from_black_alpha(185));
 
                 let label = display_file_name(&item.name);
-                let (lsh, lm) = prepare_custom(
+                let lsh = prepare_custom(
                     ui.ctx(),
                     label,
                     12.0,
                     16.0,
                     Weight::Strong,
-                    Color32::WHITE,
                     (tile_r.width() - 20.0).max(24.0),
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    lsh,
-                    lm,
+                    &lsh,
                     tile_r.left() + 10.0,
-                    tile_r.bottom() - 14.0 + lm.ascender_h * 0.5,
+                    tile_r.bottom() - 14.0 + lsh.metrics.ascender_h * 0.5,
+                    Color32::WHITE,
                 );
 
                 // Top-right compact floating pills: Quick Look, Pin, •••
@@ -2013,7 +2022,7 @@ fn paint_media_gallery(
                         Sense::click(),
                     );
                     let pfill = if item.pinned {
-                        item_ds.cs.accent().solid()
+                        item_ds.cs.accent().solid
                     } else if pin_resp.hovered() {
                         pill_bg_hot
                     } else {
@@ -2092,7 +2101,7 @@ fn paint_media_gallery(
                 ui.painter().rect_stroke(
                     tile_r,
                     tile_corners,
-                    Stroke::new(2.0, item_ds.cs.accent().solid()),
+                    Stroke::new(2.0, item_ds.cs.accent().solid),
                     egui::StrokeKind::Inside,
                 );
                 ui.painter().rect_stroke(
@@ -2358,19 +2367,17 @@ fn paint_media_lightbox(
                 dismiss = true;
             }
 
-            let (_, open_m) = prepare_custom(
+            let open_sh = prepare_custom(
                 ctx,
                 "Open in tab",
                 12.5,
                 16.0,
                 Weight::Strong,
-                Color32::WHITE,
                 120.0,
                 1,
                 false,
-                false,
             );
-            let open_w = open_m.box_rect.width() + 36.0;
+            let open_w = open_sh.width() + 36.0;
             let open_r = Rect::from_center_size(
                 pos2(close_r.left() - 10.0 - open_w * 0.5, top_cy),
                 vec2(open_w, 30.0),
@@ -2392,24 +2399,12 @@ fn paint_media_lightbox(
                 el.icon_style,
                 Color32::WHITE,
             );
-            let (open_sh, open_m) = prepare_custom(
-                ctx,
-                "Open in tab",
-                12.5,
-                16.0,
-                Weight::Strong,
-                Color32::WHITE,
-                120.0,
-                1,
-                false,
-                false,
-            );
             paint_on_baseline(
                 ui.painter(),
-                open_sh,
-                open_m,
+                &open_sh,
                 open_r.left() + 26.0,
-                top_cy + open_m.ascender_h * 0.5,
+                top_cy + open_sh.metrics.ascender_h * 0.5,
+                Color32::WHITE,
             );
             if open_resp.clicked() {
                 open_tab = true;
@@ -2429,43 +2424,39 @@ fn paint_media_lightbox(
                 }
                 _ => counter,
             };
-            let (fn_sh, fn_m) = prepare_custom(
+            let fn_sh = prepare_custom(
                 ctx,
                 &item.name,
                 14.0,
                 18.0,
                 Weight::Strong,
-                Color32::WHITE,
                 left_max_w,
                 1,
-                false,
                 false,
             );
             paint_on_baseline(
                 ui.painter(),
-                fn_sh,
-                fn_m,
+                &fn_sh,
                 top_left_x,
-                top_r.top() + 11.0 + fn_m.first_baseline_offset,
+                top_r.top() + 11.0 + fn_sh.metrics.first_baseline_offset,
+                Color32::WHITE,
             );
-            let (mt_sh, mt_m) = prepare_custom(
+            let mt_sh = prepare_custom(
                 ctx,
                 &meta_line,
                 12.0,
                 15.0,
                 Weight::Regular,
-                Color32::from_white_alpha(178),
                 left_max_w,
                 1,
-                false,
                 false,
             );
             paint_on_baseline(
                 ui.painter(),
-                mt_sh,
-                mt_m,
+                &mt_sh,
                 top_left_x,
-                top_r.top() + 31.0 + mt_m.first_baseline_offset,
+                top_r.top() + 31.0 + mt_sh.metrics.first_baseline_offset,
+                Color32::from_white_alpha(178),
             );
 
             // Side prev/next chevron buttons when multiple images exist.
@@ -2533,24 +2524,22 @@ fn paint_media_lightbox(
             } else {
                 "Enter Open in tab  ·  Space / Esc Close"
             };
-            let (hsh, hm) = prepare_custom(
+            let hsh = prepare_custom(
                 ctx,
                 hint,
                 11.5,
                 15.0,
                 Weight::Regular,
-                Color32::from_white_alpha(165),
                 full_r.width() - 40.0,
                 1,
-                false,
                 false,
             );
             paint_on_baseline(
                 ui.painter(),
-                hsh,
-                hm,
-                bot_r.center().x - hm.box_rect.width() * 0.5,
-                bot_r.center().y + hm.ascender_h * 0.5,
+                &hsh,
+                bot_r.center().x - hsh.width() * 0.5,
+                bot_r.center().y + hsh.metrics.ascender_h * 0.5,
+                Color32::from_white_alpha(165),
             );
 
             // Clicking dimmed backdrop outside image and controls dismisses cleanly.
@@ -2595,9 +2584,9 @@ fn paint_inline_readme(
         port.reveal(card_r);
         app.folder_view.browse_reveal = None;
     }
-    let body_bg = ds.cs.neutral.app_bg();
+    let body_bg = ds.cs.neutral.canvas;
 
-    let rail_col = if kb_selected { ds.cs.accent().solid() } else { ds.cs.neutral.border() };
+    let rail_col = if kb_selected { ds.cs.accent().solid } else { ds.cs.neutral.border };
     ui.painter().rect_filled(
         Rect::from_min_max(
             pos2(card_r.left(), card_r.top() + 2.0),
@@ -2612,19 +2601,23 @@ fn paint_inline_readme(
         pos2(content_x, card_r.top()),
         vec2((width - 14.0).max(40.0), head_h),
     );
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         "README",
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         120.0,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), sh, m, head_r.left(), head_r.center().y + m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        head_r.left(),
+        head_r.center().y + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
+    );
 
     let open_r = Rect::from_min_size(pos2(head_r.right() - 78.0, head_r.top()), vec2(78.0, head_h));
     let open_resp =
@@ -2632,24 +2625,22 @@ fn paint_inline_readme(
     if open_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let (osh, om) = prepare_custom(
+    let osh = prepare_custom(
         ui.ctx(),
         "Open →",
         11.0,
         14.0,
         Weight::Strong,
-        if open_resp.hovered() { ds.cs.accent().text_high() } else { ds.cs.accent().text_low() },
         78.0,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        osh,
-        om,
-        open_r.right() - om.box_rect.width(),
-        open_r.center().y + om.ascender_h * 0.5,
+        &osh,
+        open_r.right() - osh.width(),
+        open_r.center().y + osh.metrics.ascender_h * 0.5,
+        ds.cs.accent().ink,
     );
     if open_resp.clicked() {
         queue.push(A::OpenFile(readme_id));
@@ -2732,18 +2723,18 @@ fn paint_folder_chips(
         let el = ds.el();
         let chip_r = CornerRadius::same(el.corner.control_radius(tile_h).round() as u8);
         let fill = if kb_selected {
-            item_ds.cs.accent().ui_bg()
+            item_ds.cs.accent().tint_fill
         } else if hovered {
-            ds.cs.neutral.ui_bg_hover()
+            ds.cs.neutral.fill_hover
         } else {
-            ds.cs.neutral.subtle_bg()
+            ds.cs.neutral.subtle
         };
         ui.painter().rect_filled(r, chip_r, fill);
         if kb_selected {
             let sel_stroke = match el.selection_border {
                 SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border_subtle()),
-                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border()),
+                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border),
+                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border_strong),
             };
             if sel_stroke != Stroke::NONE {
                 ui.painter()
@@ -2765,27 +2756,26 @@ fn paint_folder_chips(
 
         let mut right_edge = r.right() - 14.0;
         let count_str = format_item_count(f.child_count);
-        let count_ink = if kb_selected { item_ds.cs.accent().text_low() } else { ds.cs.muted_text };
-        let (csh, cm) = prepare_custom(
+        let count_ink =
+            if kb_selected { item_ds.cs.accent().ink } else { ds.cs.neutral.text_muted };
+        let csh = prepare_custom(
             ui.ctx(),
             &count_str,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
-            count_ink,
             64.0,
             1,
-            false,
             false,
         );
         paint_on_baseline(
             ui.painter(),
-            csh,
-            cm,
-            right_edge - cm.box_rect.width(),
-            cy + cm.ascender_h * 0.5,
+            &csh,
+            right_edge - csh.width(),
+            cy + csh.metrics.ascender_h * 0.5,
+            count_ink,
         );
-        right_edge -= cm.box_rect.width() + 8.0;
+        right_edge -= csh.width() + 8.0;
 
         if f.pinned {
             paint_icon_centered(
@@ -2794,7 +2784,7 @@ fn paint_folder_chips(
                 phosphor::PUSH_PIN,
                 12.5,
                 el.icon_active.resolve(el.icon_style, true),
-                item_ds.cs.accent().text_low(),
+                item_ds.cs.accent().ink,
             );
             right_edge -= 18.0;
         }
@@ -2802,20 +2792,18 @@ fn paint_folder_chips(
         let name_x = r.left() + 42.0;
         let name_w = (right_edge - name_x).max(32.0);
         let name_ink =
-            if kb_selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
-        let (sh, m) = prepare_custom(
+            if kb_selected { item_ds.cs.accent().ink } else { ds.cs.neutral.text_primary };
+        let sh = prepare_custom(
             ui.ctx(),
             &f.name,
             TextRole::Caption.size(),
             TextRole::Caption.line_height(),
             Weight::Strong,
-            name_ink,
             name_w,
             1,
             false,
-            false,
         );
-        paint_on_baseline(ui.painter(), sh, m, name_x, cy + m.ascender_h * 0.5);
+        paint_on_baseline(ui.painter(), &sh, name_x, cy + sh.metrics.ascender_h * 0.5, name_ink);
 
         if resp.clicked() {
             if ui.input(|i| i.modifiers.command) {
@@ -3123,11 +3111,11 @@ fn paint_card_grid(
 
         let vp_bg = el.surface.card_fill(&ds.cs);
         let footer_bg = if selected {
-            item_ds.cs.accent().ui_bg()
+            item_ds.cs.accent().tint_fill
         } else if hovered {
             el.surface.card_hover_fill(&ds.cs)
         } else {
-            ds.cs.neutral.subtle_bg()
+            ds.cs.neutral.subtle
         };
         ui.painter().rect_filled(card_r, card_corners, footer_bg);
 
@@ -3163,7 +3151,7 @@ fn paint_card_grid(
                     ui.ctx().set_lb_theme(s);
                 }
                 if ok && is_visual_media {
-                    paint_top_corner_masks(ui.painter(), vp_r, card_radius, ds.cs.neutral.app_bg());
+                    paint_top_corner_masks(ui.painter(), vp_r, card_radius, ds.cs.neutral.canvas);
                 }
                 ok
             } else {
@@ -3191,24 +3179,22 @@ fn paint_card_grid(
             );
             if item.is_folder {
                 let cnt = format_item_count(item.child_count);
-                let (csh, cm) = prepare_custom(
+                let csh = prepare_custom(
                     ui.ctx(),
                     &cnt,
                     11.5,
                     15.0,
                     Weight::Regular,
-                    ds.cs.muted_text,
                     card_w - 24.0,
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    csh,
-                    cm,
-                    vp_r.center().x - cm.box_rect.width() * 0.5,
-                    vp_r.center().y + 22.0 + cm.ascender_h * 0.5,
+                    &csh,
+                    vp_r.center().x - csh.width() * 0.5,
+                    vp_r.center().y + 22.0 + csh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_muted,
                 );
             }
         }
@@ -3230,14 +3216,14 @@ fn paint_card_grid(
                 );
                 let res_hot = res_resp.hovered() || ds::is_popup_open(ui.ctx(), restore_menu_id);
                 let res_fill = if res_hot {
-                    ds.cs.neutral.ui_bg_hover()
+                    ds.cs.neutral.fill_hover
                 } else {
-                    ds.cs.neutral.ui_bg()
+                    ds.cs.neutral.fill
                 };
                 let res_ink = if res_hot {
-                    ds.cs.neutral.text_high()
+                    ds.cs.neutral.text_primary
                 } else {
-                    ds.cs.neutral.text_low()
+                    ds.cs.neutral.text_secondary
                 };
                 ui.painter().rect_filled(pin_r, chip_rad, res_fill);
                 paint_icon_centered(
@@ -3270,21 +3256,21 @@ fn paint_card_grid(
                 ui.interact(pin_r, ui.scope_id().with(("fcard_pin", item.id)), Sense::click());
             let pin_fill = if item.pinned {
                 if pin_resp.hovered() {
-                    item_ds.cs.accent().ui_bg_hover()
+                    item_ds.cs.accent().tint_hover
                 } else {
-                    item_ds.cs.accent().ui_bg()
+                    item_ds.cs.accent().tint_fill
                 }
             } else if pin_resp.hovered() {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             } else {
-                ds.cs.neutral.ui_bg()
+                ds.cs.neutral.fill
             };
             let pin_ink = if item.pinned {
-                item_ds.cs.accent().text_high()
+                item_ds.cs.accent().ink
             } else if pin_resp.hovered() {
-                ds.cs.neutral.text_high()
+                ds.cs.neutral.text_primary
             } else {
-                ds.cs.neutral.text_low()
+                ds.cs.neutral.text_secondary
             };
             ui.painter().rect_filled(pin_r, chip_rad, pin_fill);
             paint_icon_centered(
@@ -3314,9 +3300,9 @@ fn paint_card_grid(
                 ui.interact(more_r, ui.scope_id().with(("fcard_more", item.id)), Sense::click());
             let more_hot = more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id);
             let more_fill = if more_hot {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             } else {
-                ds.cs.neutral.ui_bg()
+                ds.cs.neutral.fill
             };
             ui.painter().rect_filled(more_r, chip_rad, more_fill);
             paint_icon_centered(
@@ -3326,9 +3312,9 @@ fn paint_card_grid(
                 13.5,
                 el.icon_style,
                 if more_hot {
-                    ds.cs.neutral.text_high()
+                    ds.cs.neutral.text_primary
                 } else {
-                    ds.cs.neutral.text_low()
+                    ds.cs.neutral.text_secondary
                 },
             );
             if more_resp.clicked() {
@@ -3353,7 +3339,7 @@ fn paint_card_grid(
         ui.painter().hline(
             card_r.left()..=card_r.right(),
             vp_r.bottom(),
-            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
         );
 
         // Slim 1-line footer (`icon · filename · right-aligned date / crumb / badge`)
@@ -3415,7 +3401,7 @@ fn paint_card_grid(
         let mut right_edge = cap_r.right() - 14.0;
         if extra.is_some_and(|ex| ex.unseen) {
             ui.painter()
-                .circle_filled(pos2(right_edge - 3.0, cy), 3.0, ds.cs.accent().solid());
+                .circle_filled(pos2(right_edge - 3.0, cy), 3.0, ds.cs.accent().solid);
             right_edge -= 12.0;
         }
         if item.pinned && !is_archived {
@@ -3425,7 +3411,7 @@ fn paint_card_grid(
                 phosphor::PUSH_PIN,
                 12.5,
                 el.icon_active.resolve(el.icon_style, true),
-                item_ds.cs.accent().text_low(),
+                item_ds.cs.accent().ink,
             );
             right_edge -= 18.0;
         }
@@ -3435,53 +3421,36 @@ fn paint_card_grid(
         if !meta_str.is_empty() {
             let meta_is_ro = extra.is_some_and(|ex| ex.read_only);
             let meta_ink = if meta_is_ro {
-                ds.cs.warning().text_low()
+                ds.cs.warning().ink
             } else if selected {
-                item_ds.cs.accent().text_low()
+                item_ds.cs.accent().ink
             } else {
-                ds.cs.muted_text
+                ds.cs.neutral.text_muted
             };
-            let (msh, mm) = prepare_custom(
+            let msh = prepare_custom(
                 ui.ctx(),
                 &meta_str,
-                TextRole::Kicker.size(),
-                TextRole::Kicker.line_height(),
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Regular,
-                meta_ink,
                 max_meta_w,
                 1,
                 false,
-                false,
             );
-            let mw = mm.box_rect.width();
+            let mw = msh.width();
             let mx = right_edge - mw;
             if let Some(cf) = extra.and_then(|ex| ex.crumb_folder) {
                 let cr = Rect::from_min_size(pos2(mx - 2.0, cap_r.top() + 5.0), vec2(mw + 4.0, cap_h - 10.0));
                 let cresp =
                     ui.interact(cr, ui.scope_id().with(("fcard_crumb", item.id)), Sense::click());
-                if cresp.hovered() {
-                    let (hsh, hm) = prepare_custom(
-                        ui.ctx(),
-                        &meta_str,
-                        TextRole::Kicker.size(),
-                        TextRole::Kicker.line_height(),
-                        Weight::Regular,
-                        ds.cs.accent().text_low(),
-                        max_meta_w,
-                        1,
-                        false,
-                        false,
-                    );
-                    paint_on_baseline(ui.painter(), hsh, hm, mx, cy + hm.ascender_h * 0.5);
-                } else {
-                    paint_on_baseline(ui.painter(), msh, mm, mx, cy + mm.ascender_h * 0.5);
-                }
+                let ink = if cresp.hovered() { ds.cs.accent().ink } else { meta_ink };
+                paint_on_baseline(ui.painter(), &msh, mx, cy + msh.metrics.ascender_h * 0.5, ink);
                 if cresp.clicked() {
                     crumb_clicked = true;
                     queue.push(A::OpenFolder(cf));
                 }
             } else {
-                paint_on_baseline(ui.painter(), msh, mm, mx, cy + mm.ascender_h * 0.5);
+                paint_on_baseline(ui.painter(), &msh, mx, cy + msh.metrics.ascender_h * 0.5, meta_ink);
             }
             right_edge = mx - 8.0;
         }
@@ -3494,32 +3463,30 @@ fn paint_card_grid(
             None => std::borrow::Cow::Borrowed(stem),
         };
         let name_ink =
-            if selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
-        let (nsh, nm) = prepare_custom(
+            if selected { item_ds.cs.accent().ink } else { ds.cs.neutral.text_primary };
+        let nsh = prepare_custom(
             ui.ctx(),
             &disp_name,
             TextRole::Caption.size(),
             TextRole::Caption.line_height(),
             Weight::Strong,
-            name_ink,
             name_w,
             1,
             false,
-            false,
         );
-        paint_on_baseline(ui.painter(), nsh, nm, name_x, cy + nm.ascender_h * 0.5);
+        paint_on_baseline(ui.painter(), &nsh, name_x, cy + nsh.metrics.ascender_h * 0.5, name_ink);
 
         let card_stroke = if selected {
             match el.selection_border {
                 SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border_subtle()),
-                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border()),
+                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border),
+                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border_strong),
             }
         } else {
             el.surface.stroke(if hovered {
-                ds.cs.neutral.border_hover()
+                ds.cs.neutral.border_strong
             } else {
-                ds.cs.neutral.border_subtle()
+                ds.cs.neutral.border_subtle
             })
         };
         if card_stroke != Stroke::NONE {
@@ -3666,12 +3633,12 @@ fn paint_file_list(
         // SelectionBorder::None (zero resting stroke); completely clean at rest.
         let row_fill = if selected {
             if hovered {
-                item_ds.cs.accent().ui_bg_hover()
+                item_ds.cs.accent().tint_hover
             } else {
-                item_ds.cs.accent().ui_bg()
+                item_ds.cs.accent().tint_fill
             }
         } else if hovered {
-            ds.cs.neutral.subtle_bg()
+            ds.cs.neutral.subtle
         } else {
             Color32::TRANSPARENT
         };
@@ -3681,8 +3648,8 @@ fn paint_file_list(
         if selected {
             let sel_stroke = match el.selection_border {
                 SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border_subtle()),
-                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border()),
+                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border),
+                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border_strong),
             };
             if sel_stroke != Stroke::NONE {
                 ui.painter()
@@ -3690,7 +3657,7 @@ fn paint_file_list(
             }
         }
         let ground_bg = if row_fill == Color32::TRANSPARENT {
-            ds.cs.neutral.app_bg()
+            ds.cs.neutral.canvas
         } else {
             row_fill
         };
@@ -3735,9 +3702,9 @@ fn paint_file_list(
             );
             let more_hot = more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id);
             let more_fill = if more_hot {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             } else {
-                ds.cs.neutral.ui_bg()
+                ds.cs.neutral.fill
             };
             ui.painter().rect_filled(more_r, act_corners, more_fill);
             paint_icon_centered(
@@ -3746,7 +3713,7 @@ fn paint_file_list(
                 phosphor::DOTS_THREE,
                 14.0,
                 el.icon_style,
-                if more_hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+                if more_hot { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary },
             );
             if more_resp.hovered() {
                 ds::show_tooltip(ui.ctx(), ds, &more_resp, "More actions", None);
@@ -3775,9 +3742,9 @@ fn paint_file_list(
                 let res_hot =
                     res_resp.hovered() || ds::is_popup_open(ui.ctx(), restore_menu_id);
                 let res_fill = if res_hot {
-                    ds.cs.neutral.ui_bg_hover()
+                    ds.cs.neutral.fill_hover
                 } else {
-                    ds.cs.neutral.ui_bg()
+                    ds.cs.neutral.fill
                 };
                 ui.painter().rect_filled(res_r, act_corners, res_fill);
                 paint_icon_centered(
@@ -3786,7 +3753,7 @@ fn paint_file_list(
                     phosphor::ARROW_COUNTER_CLOCKWISE,
                     14.0,
                     el.icon_style,
-                    if res_hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+                    if res_hot { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary },
                 );
                 if res_resp.hovered() {
                     ds::show_tooltip(ui.ctx(), ds, &res_resp, "Restore", None);
@@ -3811,25 +3778,29 @@ fn paint_file_list(
         } else {
             if extra.is_some_and(|ex| ex.unseen) {
                 ui.painter()
-                    .circle_filled(pos2(right_edge - 3.0, y1), 3.0, ds.cs.accent().solid());
+                    .circle_filled(pos2(right_edge - 3.0, y1), 3.0, ds.cs.accent().solid);
                 right_edge -= 12.0;
             }
             let date_str = format_list_date(item.last_modified);
             if !date_str.is_empty() {
-                let (dsh, dm) = prepare_custom(
+                let dsh = prepare_custom(
                     ui.ctx(),
                     &date_str,
                     12.0,
                     16.0,
                     Weight::Regular,
-                    ds.cs.muted_text,
                     96.0,
                     1,
                     false,
-                    false,
                 );
-                let dx = right_edge - dm.box_rect.width();
-                paint_on_baseline(ui.painter(), dsh, dm, dx, y1 + dm.ascender_h * 0.5);
+                let dx = right_edge - dsh.width();
+                paint_on_baseline(
+                    ui.painter(),
+                    &dsh,
+                    dx,
+                    y1 + dsh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_muted,
+                );
                 right_edge = dx - 12.0;
             }
         }
@@ -3860,39 +3831,41 @@ fn paint_file_list(
         let line1_max_w = (right_edge - tx).max(40.0);
         let (stem, ext) = split_display_name(&item.name, item.is_folder, ds.file.extension);
         let title_ink =
-            if selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
+            if selected { item_ds.cs.accent().ink } else { ds.cs.neutral.text_primary };
         let sub_ink =
-            if selected { item_ds.cs.accent().text_low() } else { ds.cs.muted_text };
-        let (tsh, tm) = prepare_custom(
+            if selected { item_ds.cs.accent().ink } else { ds.cs.neutral.text_muted };
+        let tsh = prepare_custom(
             ui.ctx(),
             stem,
             14.0,
             18.0,
             Weight::Strong,
-            title_ink,
             line1_max_w,
             1,
             false,
-            false,
         );
-        paint_on_baseline(ui.painter(), tsh, tm, tx, y1 + tm.ascender_h * 0.5);
+        paint_on_baseline(ui.painter(), &tsh, tx, y1 + tsh.metrics.ascender_h * 0.5, title_ink);
         if let Some(ext_s) = ext {
-            let ext_x = tx + tm.box_rect.width();
+            let ext_x = tx + tsh.width();
             let ext_rem = (right_edge - ext_x).max(0.0);
             if ext_rem > 12.0 {
-                let (esh, em) = prepare_custom(
+                let esh = prepare_custom(
                     ui.ctx(),
                     ext_s,
                     14.0,
                     18.0,
                     Weight::Strong,
-                    title_ink,
                     ext_rem,
                     1,
                     false,
-                    false,
                 );
-                paint_on_baseline(ui.painter(), esh, em, ext_x, y1 + em.ascender_h * 0.5);
+                paint_on_baseline(
+                    ui.painter(),
+                    &esh,
+                    ext_x,
+                    y1 + esh.metrics.ascender_h * 0.5,
+                    title_ink,
+                );
             }
         }
 
@@ -3900,19 +3873,17 @@ fn paint_file_list(
         if !line2.is_empty() {
             let line2_right = if hovered { right_edge } else { r.right() - pad_x };
             let line2_w = (line2_right - tx).max(40.0);
-            let (ssh, sm) = prepare_custom(
+            let ssh = prepare_custom(
                 ui.ctx(),
                 &line2,
                 12.0,
                 16.0,
                 Weight::Regular,
-                sub_ink,
                 line2_w,
                 1,
                 false,
-                false,
             );
-            paint_on_baseline(ui.painter(), ssh, sm, tx, y2 + sm.ascender_h * 0.5);
+            paint_on_baseline(ui.painter(), &ssh, tx, y2 + ssh.metrics.ascender_h * 0.5, sub_ink);
         }
 
         if !action_clicked && resp.clicked() {
@@ -4155,7 +4126,7 @@ fn paint_empty_folder(
         ui.set_width(width);
         paint_role(ui, &ds.cs, TextRole::Heading, Ink::Primary, None, title, width, 1);
         ui.add_space(4.0);
-        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, &sub, width, 2);
+        paint_role(ui, &ds.cs, TextRole::Body, Ink::Tertiary, None, &sub, width, 2);
         ui.add_space(14.0);
         let resp = Button::secondary(&ds.cs, "+ New Note")
             .style(ds.btn)
@@ -4308,7 +4279,7 @@ fn show_recents_browse(
         ScrollView::vertical(&ds.cs, ds.el(), Id::unique("recents_browse_scroll"))
             .extent(Extent::Fixed(rect.height()))
             .cross(rect.width())
-            .ground(ds.cs.neutral.app_bg())
+            .ground(ds.cs.neutral.canvas)
             .edges(Edge::ChromeRuled, Edge::Open)
             .keyboard_nav(false)
             .show(ui, |ui, port| {
@@ -4325,7 +4296,7 @@ fn show_recents_browse(
                             paint_role(
                                 ui,
                                 &ds.cs,
-                                TextRole::Ui,
+                                TextRole::Body,
                                 Ink::Tertiary,
                                 None,
                                 "No recent documents yet.",
@@ -4658,7 +4629,7 @@ fn show_shared_browse(
         )
         .extent(Extent::Fixed(rect.height()))
         .cross(rect.width())
-        .ground(ds.cs.neutral.app_bg())
+        .ground(ds.cs.neutral.canvas)
         .edges(Edge::ChromeRuled, Edge::Open)
         .keyboard_nav(false)
         .show(ui, |ui, port| {
@@ -4676,7 +4647,7 @@ fn show_shared_browse(
                             SharedDirection::WithMe => "Nothing shared with you yet.",
                             SharedDirection::ByMe => "You haven’t shared any files yet.",
                         };
-                        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, msg, inner_w, 1);
+                        paint_role(ui, &ds.cs, TextRole::Body, Ink::Tertiary, None, msg, inner_w, 1);
                         return;
                     }
 
@@ -5183,7 +5154,7 @@ fn show_archive_browse(
         )
         .extent(Extent::Fixed(rect.height()))
         .cross(rect.width())
-        .ground(ds.cs.neutral.app_bg())
+        .ground(ds.cs.neutral.canvas)
         .edges(Edge::ChromeRuled, Edge::Open)
         .show(ui, |ui, port| {
             ui.set_width(rect.width());
@@ -5272,7 +5243,7 @@ fn paint_empty_archive(
             phosphor::ARCHIVE,
             26.0,
             ds.el().icon_style,
-            ds.cs.muted_text,
+            ds.cs.neutral.text_muted,
         );
         ui.add_space(10.0);
         let title = if !query.is_empty() {
@@ -5288,7 +5259,7 @@ fn paint_empty_archive(
             paint_role(
                 ui,
                 &ds.cs,
-                TextRole::Ui,
+                TextRole::Body,
                 Ink::Tertiary,
                 None,
                 "Archived files and folders stay out of your way until you restore or permanently delete them.",
@@ -5315,16 +5286,14 @@ fn paint_archive_triage_pill(
     }
 
     let count_lbl = format!("{} selected", selected_ids.len());
-    let (_, cm) = prepare_custom(
+    let csh = prepare_custom(
         ui.ctx(),
         &count_lbl,
         12.5,
         16.0,
         Weight::Strong,
-        ds.cs.neutral.text_high(),
         120.0,
         1,
-        false,
         false,
     );
     let restore_btn = Button::ghost(&ds.cs, "Restore")
@@ -5354,7 +5323,7 @@ fn paint_archive_triage_pill(
     let pad_x = 14.0;
     let sep_space = 16.0;
     let gap = 4.0;
-    let pill_w = (pad_x + cm.box_rect.width() + sep_space + r_sz.x + gap + d_sz.x + gap + c_sz.x + 8.0)
+    let pill_w = (pad_x + csh.width() + sep_space + r_sz.x + gap + d_sz.x + gap + c_sz.x + 8.0)
         .min((bounds.width() - 24.0).max(200.0));
 
     let pill_left =
@@ -5378,24 +5347,18 @@ fn paint_archive_triage_pill(
 
     let cy = pill_r.center().y;
     let mut x = pill_r.left() + pad_x;
-    let (csh, cm2) = prepare_custom(
-        ui.ctx(),
-        &count_lbl,
-        12.5,
-        16.0,
-        Weight::Strong,
-        ds.cs.neutral.text_high(),
-        120.0,
-        1,
-        false,
-        false,
+    paint_on_baseline(
+        ui.painter(),
+        &csh,
+        x,
+        cy + csh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
     );
-    paint_on_baseline(ui.painter(), csh, cm2, x, cy + cm2.ascender_h * 0.5);
-    x += cm2.box_rect.width() + sep_space * 0.5;
+    x += csh.width() + sep_space * 0.5;
     ui.painter().vline(
         x,
         (cy - 8.0)..=(cy + 8.0),
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
     );
     x += sep_space * 0.5;
 
@@ -5445,7 +5408,7 @@ fn paint_journal_group_header(
         ui.painter().hline(
             (hr.left() + 12.0)..=(hr.right() - 12.0),
             hr.center().y,
-            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
         );
         ui.add_space(16.0);
     } else {
@@ -5453,19 +5416,23 @@ fn paint_journal_group_header(
     }
     let (r, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
     let upper = label.to_ascii_uppercase();
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &upper,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         (width - 24.0).max(40.0),
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), sh, m, r.left() + 12.0, r.center().y + m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        r.left() + 12.0,
+        r.center().y + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
+    );
     ui.add_space(4.0);
 }
 
@@ -5510,21 +5477,19 @@ fn paint_scope_divider(ui: &mut Ui, ds: &DesktopDs, width: f32, label: &str) {
     ui.add_space(6.0);
     let (r, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
     let cy = r.center().y;
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         label,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         (width - 48.0).max(60.0),
         1,
         false,
-        false,
     );
-    let pill_w = m.box_rect.width() + 18.0;
+    let pill_w = sh.width() + 18.0;
     let pill_r = Rect::from_center_size(pos2(r.center().x, cy), vec2(pill_w, 20.0));
-    let line_col = ds.cs.neutral.border_subtle();
+    let line_col = ds.cs.neutral.border_subtle;
     if pill_r.left() > r.left() + 8.0 {
         ui.painter().hline(r.left()..=(pill_r.left() - 8.0), cy, Stroke::new(1.0, line_col));
     }
@@ -5532,7 +5497,7 @@ fn paint_scope_divider(ui: &mut Ui, ds: &DesktopDs, width: f32, label: &str) {
         ui.painter().hline((pill_r.right() + 8.0)..=r.right(), cy, Stroke::new(1.0, line_col));
     }
     ui.painter()
-        .rect_filled(pill_r, CornerRadius::same(10), ds.cs.neutral.subtle_bg());
+        .rect_filled(pill_r, CornerRadius::same(10), ds.cs.neutral.subtle);
     ui.painter().rect_stroke(
         pill_r,
         CornerRadius::same(10),
@@ -5541,10 +5506,10 @@ fn paint_scope_divider(ui: &mut Ui, ds: &DesktopDs, width: f32, label: &str) {
     );
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
-        pill_r.center().x - m.box_rect.width() * 0.5,
-        cy + m.ascender_h * 0.5,
+        &sh,
+        pill_r.center().x - sh.width() * 0.5,
+        cy + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
     );
     ui.add_space(2.0);
 }
@@ -5806,7 +5771,7 @@ fn show_mixed_search_stage(
         ScrollView::vertical(&ds.cs, ds.el(), Id::unique("mixed_search_results_scroll"))
             .extent(Extent::Fixed(list_rect.height()))
             .cross(list_rect.width())
-            .ground(ds.cs.neutral.app_bg())
+            .ground(ds.cs.neutral.canvas)
             .edges(Edge::ChromeRuled, Edge::Open)
             .keyboard_nav(false)
             .show(ui, |ui, port| {
@@ -5878,19 +5843,23 @@ fn show_mixed_search_stage(
                         } else if is_scoped && any_out {
                             let (mr, _) = ui.allocate_exact_size(vec2(inner_w, 26.0), Sense::hover());
                             let msg = format!("No matches in {folder_title}");
-                            let (sh, m) = prepare_custom(
+                            let sh = prepare_custom(
                                 ui.ctx(),
                                 &msg,
                                 12.0,
                                 16.0,
                                 Weight::Regular,
-                                ds.cs.muted_text,
                                 inner_w,
                                 1,
                                 false,
-                                false,
                             );
-                            paint_on_baseline(ui.painter(), sh, m, mr.left() + 2.0, mr.center().y + m.ascender_h * 0.5);
+                            paint_on_baseline(
+                                ui.painter(),
+                                &sh,
+                                mr.left() + 2.0,
+                                mr.center().y + sh.metrics.ascender_h * 0.5,
+                                ds.cs.neutral.text_muted,
+                            );
                         }
 
                         if is_scoped && any_out {
@@ -5947,10 +5916,10 @@ fn show_mixed_search_stage(
         ui.painter().vline(
             prev_r.left(),
             prev_r.top()..=prev_r.bottom(),
-            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
         );
         ui.painter()
-            .rect_filled(prev_r, 0.0, ds.cs.neutral.subtle_bg());
+            .rect_filled(prev_r, 0.0, ds.cs.neutral.subtle);
 
         if let Some(target) = flat.get(app.folder_view.selected_idx).cloned() {
             match target {
@@ -5977,24 +5946,22 @@ fn show_mixed_search_stage(
                             (c, col)
                         })
                         .unwrap_or_default();
-                    let (sh, m) = prepare_custom(
+                    let sh = prepare_custom(
                         ui.ctx(),
                         &crumb,
                         11.5,
                         15.0,
                         Weight::Regular,
-                        ds.cs.muted_text,
                         (head_r.width() - 96.0).max(40.0),
                         1,
-                        false,
                         false,
                     );
                     paint_on_baseline(
                         ui.painter(),
-                        sh,
-                        m,
+                        &sh,
                         head_r.left() + 14.0,
-                        head_r.center().y + m.ascender_h * 0.5,
+                        head_r.center().y + sh.metrics.ascender_h * 0.5,
+                        ds.cs.neutral.text_muted,
                     );
                     let open_btn = Button::secondary(&ds.cs, "Open ⏎")
                         .style(ds.btn)
@@ -6015,7 +5982,7 @@ fn show_mixed_search_stage(
                     ui.painter().hline(
                         head_r.left()..=head_r.right(),
                         head_r.bottom() - 0.5,
-                        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
                     );
                     if let Some(r) = app.session.ready_mut() {
                         let saved = preview_color.map(|c| {
@@ -6114,7 +6081,7 @@ fn paint_folder_mini_preview(
         );
         ui.add_space(4.0);
         if kids.is_empty() {
-            paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, "Empty folder", inner.width(), 1);
+            paint_role(ui, &ds.cs, TextRole::Body, Ink::Tertiary, None, "Empty folder", inner.width(), 1);
         } else {
             for (kid, kname, kfolder, kcolor) in kids {
                 let (rr, _) = ui.allocate_exact_size(vec2(inner.width(), 24.0), Sense::hover());
@@ -6142,24 +6109,28 @@ fn paint_folder_mini_preview(
                             icon_center,
                             14.5,
                             badge,
-                            ds.cs.neutral.app_bg(),
+                            ds.cs.neutral.canvas,
                             &ds.cs,
                         );
                     }
                 }
-                let (sh, m) = prepare_custom(
+                let sh = prepare_custom(
                     ui.ctx(),
                     if kfolder { &kname } else { display_file_name(&kname) },
                     12.0,
                     16.0,
                     Weight::Regular,
-                    ds.cs.neutral.text_high(),
                     inner.width() - 28.0,
                     1,
                     false,
-                    false,
                 );
-                paint_on_baseline(ui.painter(), sh, m, rr.left() + 24.0, rr.center().y + m.ascender_h * 0.5);
+                paint_on_baseline(
+                    ui.painter(),
+                    &sh,
+                    rr.left() + 24.0,
+                    rr.center().y + sh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_primary,
+                );
             }
         }
     });
@@ -6241,19 +6212,17 @@ fn paint_search_result_group(
             *flat_cursor += 1;
             let selected = show_split && app.folder_view.selected_idx == my_idx;
 
-            let (_, nm) = prepare_custom(
+            let nsh = prepare_custom(
                 ui.ctx(),
                 &fh.name,
                 12.0,
                 16.0,
                 Weight::Strong,
-                ds.cs.neutral.text_high(),
                 180.0,
                 1,
                 false,
-                false,
             );
-            let w = (36.0 + nm.box_rect.width() + 12.0).min(inner_w);
+            let w = (36.0 + nsh.width() + 12.0).min(inner_w);
             if x > row_left && x + w > row_left + inner_w {
                 x = row_left;
                 y += chip_h + gap;
@@ -6265,16 +6234,16 @@ fn paint_search_result_group(
             }
             let resp = ui.interact(r, ui.scope_id().with(("sfchip", salt, fh.id)), Sense::click());
             let fill = if selected {
-                ds.cs.accent().subtle_bg()
+                ds.cs.accent().tint_bg
             } else if resp.hovered() {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             } else {
-                ds.cs.neutral.subtle_bg()
+                ds.cs.neutral.subtle
             };
             let stroke = if selected {
-                ds.cs.accent().border()
+                ds.cs.accent().border
             } else {
-                ds.cs.neutral.border_subtle()
+                ds.cs.neutral.border_subtle
             };
             ui.painter().rect_filled(r, CornerRadius::same(8), fill);
             ui.painter().rect_stroke(
@@ -6301,7 +6270,7 @@ fn paint_search_result_group(
                 query,
                 12.0,
                 Weight::Strong,
-                ds.cs.neutral.text_high(),
+                ds.cs.neutral.text_primary,
                 pos2(r.left() + 30.0, r.center().y),
                 w - 38.0,
             );
@@ -6357,9 +6326,9 @@ fn paint_search_result_group(
             }
             let resp = ui.interact(r, ui.scope_id().with(("sfile", salt, f.id)), Sense::click());
             let fill = if selected {
-                ds.cs.accent().subtle_bg()
+                ds.cs.accent().tint_bg
             } else if resp.hovered() {
-                ds.cs.neutral.subtle_bg()
+                ds.cs.neutral.subtle
             } else {
                 Color32::TRANSPARENT
             };
@@ -6370,7 +6339,7 @@ fn paint_search_result_group(
                 ui.painter().rect_stroke(
                     r,
                     CornerRadius::same(7),
-                    Stroke::new(1.0, ds.cs.accent().border()),
+                    Stroke::new(1.0, ds.cs.accent().border),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -6396,7 +6365,7 @@ fn paint_search_result_group(
                 .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(f.id));
             if thread_badge != ThreadBadge::None {
                 let row_ground =
-                    if fill == Color32::TRANSPARENT { ds.cs.neutral.app_bg() } else { fill };
+                    if fill == Color32::TRANSPARENT { ds.cs.neutral.canvas } else { fill };
                 paint_thread_badge_dot(ui, icon_center, icon_sz, thread_badge, row_ground, &ds.cs);
             }
 
@@ -6404,26 +6373,24 @@ fn paint_search_result_group(
             let mut right_edge = r.right() - 12.0;
             let mod_s = relative_modified(f.last_modified);
             if !mod_s.is_empty() {
-                let (msh, mm) = prepare_custom(
+                let msh = prepare_custom(
                     ui.ctx(),
                     &mod_s,
                     11.0,
                     14.0,
                     Weight::Regular,
-                    ds.cs.muted_text,
                     72.0,
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    msh,
-                    mm,
-                    right_edge - mm.box_rect.width(),
+                    &msh,
+                    right_edge - msh.width(),
                     r.top() + 20.0,
+                    ds.cs.neutral.text_muted,
                 );
-                right_edge -= mm.box_rect.width() + 8.0;
+                right_edge -= msh.width() + 8.0;
             }
 
             let mut toggle_expand = false;
@@ -6433,23 +6400,17 @@ fn paint_search_result_group(
                 } else {
                     format!("+{extra_count} more")
                 };
-                let (psh, pm) = prepare_custom(
+                let psh = prepare_custom(
                     ui.ctx(),
                     &lbl,
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Strong,
-                    if is_expanded {
-                        ds.cs.accent().text_low()
-                    } else {
-                        ds.cs.neutral.text_low()
-                    },
                     78.0,
                     1,
                     false,
-                    false,
                 );
-                let pw = pm.box_rect.width() + 12.0;
+                let pw = psh.width() + 12.0;
                 let pr = Rect::from_center_size(
                     pos2(right_edge - pw * 0.5, r.top() + 16.0),
                     vec2(pw, 20.0),
@@ -6461,17 +6422,21 @@ fn paint_search_result_group(
                     pr,
                     CornerRadius::same(10),
                     if is_expanded {
-                        ds.cs.accent().subtle_bg()
+                        ds.cs.accent().tint_bg
                     } else {
-                        ds.cs.neutral.ui_bg_hover()
+                        ds.cs.neutral.fill_hover
                     },
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    psh,
-                    pm,
+                    &psh,
                     pr.left() + 6.0,
-                    pr.center().y + pm.ascender_h * 0.5,
+                    pr.center().y + psh.metrics.ascender_h * 0.5,
+                    if is_expanded {
+                        ds.cs.accent().ink
+                    } else {
+                        ds.cs.neutral.text_secondary
+                    },
                 );
                 if presp.clicked() {
                     toggle_expand = true;
@@ -6481,26 +6446,24 @@ fn paint_search_result_group(
 
             let parent_crumb = f.parent_path.trim_matches('/');
             if !parent_crumb.is_empty() && right_edge - tx > 160.0 {
-                let (cm_sh, cm) = prepare_custom(
+                let cm_sh = prepare_custom(
                     ui.ctx(),
                     parent_crumb,
                     11.0,
                     14.0,
                     Weight::Regular,
-                    ds.cs.muted_text,
                     124.0,
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    cm_sh,
-                    cm,
-                    right_edge - cm.box_rect.width(),
+                    &cm_sh,
+                    right_edge - cm_sh.width(),
                     r.top() + 20.0,
+                    ds.cs.neutral.text_muted,
                 );
-                right_edge -= cm.box_rect.width() + 8.0;
+                right_edge -= cm_sh.width() + 8.0;
             }
 
             let max_name_w = (right_edge - tx).max(40.0);
@@ -6511,7 +6474,7 @@ fn paint_search_result_group(
                 query,
                 12.5,
                 Weight::Strong,
-                ds.cs.neutral.text_high(),
+                ds.cs.neutral.text_primary,
                 pos2(tx, r.top() + 17.0),
                 max_name_w,
             );
@@ -6571,13 +6534,13 @@ fn paint_search_result_group(
                         ui.painter().rect_filled(
                             sr,
                             CornerRadius::same(6),
-                            ds.cs.accent().subtle_bg(),
+                            ds.cs.accent().tint_bg,
                         );
                     } else if sresp.hovered() {
                         ui.painter().rect_filled(
                             sr,
                             CornerRadius::same(6),
-                            ds.cs.neutral.subtle_bg(),
+                            ds.cs.neutral.subtle,
                         );
                     }
                     ui.painter().vline(
@@ -6586,9 +6549,9 @@ fn paint_search_result_group(
                         Stroke::new(
                             1.5,
                             if s_sel {
-                                ds.cs.accent().solid()
+                                ds.cs.accent().solid
                             } else {
-                                ds.cs.neutral.border_subtle()
+                                ds.cs.neutral.border_subtle
                             },
                         ),
                     );
@@ -6645,15 +6608,15 @@ fn paint_search_archived_escape_hatch(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let bg = if resp.hovered() {
-        ds.cs.neutral.ui_bg()
+        ds.cs.neutral.fill
     } else {
-        ds.cs.neutral.subtle_bg()
+        ds.cs.neutral.subtle
     };
     ui.painter().rect_filled(r, CornerRadius::same(8), bg);
     ui.painter().rect_stroke(
         r,
         CornerRadius::same(8),
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
         egui::StrokeKind::Inside,
     );
 
@@ -6664,41 +6627,49 @@ fn paint_search_archived_escape_hatch(
         phosphor::ARCHIVE,
         14.0,
         ds.el().icon_style,
-        ds.cs.muted_text,
+        ds.cs.neutral.text_muted,
     );
 
     let toggle_lbl = if expanded { "Hide archived" } else { "Show archived" };
-    let (tsh, tm) = prepare_custom(
+    let tsh = prepare_custom(
         ui.ctx(),
         toggle_lbl,
         12.0,
         16.0,
         Weight::Strong,
-        ds.cs.accent().text_low(),
         120.0,
         1,
         false,
-        false,
     );
-    let tx_right = r.right() - 12.0 - tm.box_rect.width();
-    paint_on_baseline(ui.painter(), tsh, tm, tx_right, cy + tm.ascender_h * 0.5);
+    let tx_right = r.right() - 12.0 - tsh.width();
+    paint_on_baseline(
+        ui.painter(),
+        &tsh,
+        tx_right,
+        cy + tsh.metrics.ascender_h * 0.5,
+        ds.cs.accent().ink,
+    );
 
     let left_x = r.left() + 34.0;
     let max_left_w = (tx_right - left_x - 12.0).max(40.0);
     let summary = format!("{n} archived {noun} for “{query}”");
-    let (ssh, sm) = prepare_custom(
+    let ssh = prepare_custom(
         ui.ctx(),
         &summary,
         12.0,
         16.0,
         Weight::Regular,
-        ds.cs.muted_text,
         max_left_w,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), ssh, sm, left_x, cy + sm.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &ssh,
+        left_x,
+        cy + ssh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
+    );
 
     if resp.clicked() {
         app.folder_view.show_archived_in_search = !expanded;
@@ -7052,38 +7023,46 @@ fn paint_bucket_heading(
 ) {
     let (r, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
     let upper = left.to_ascii_uppercase();
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &upper,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         width * 0.6,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), sh, m, r.left() + 2.0, r.bottom() - 5.0);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        r.left() + 2.0,
+        r.bottom() - 5.0,
+        ds.cs.neutral.text_muted,
+    );
     if let Some(rt) = right {
-        let (rsh, rm) = prepare_custom(
+        let rsh = prepare_custom(
             ui.ctx(),
             rt,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
-            ds.cs.muted_text,
             width * 0.45,
             1,
             false,
-            false,
         );
-        paint_on_baseline(ui.painter(), rsh, rm, r.right() - 2.0 - rm.box_rect.width(), r.bottom() - 5.0);
+        paint_on_baseline(
+            ui.painter(),
+            &rsh,
+            r.right() - 2.0 - rsh.width(),
+            r.bottom() - 5.0,
+            ds.cs.neutral.text_muted,
+        );
     }
     ui.painter().hline(
         r.left()..=r.right(),
         r.bottom() - 0.5,
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
     );
 }
 
@@ -7185,26 +7164,37 @@ fn paint_highlighted_text(
                     continue;
                 }
                 let rem = (right - x).max(4.0);
-                let ink = if is_hit { ds.cs.warning().text_low() } else { base_ink };
+                let ink = if is_hit { ds.cs.warning().ink } else { base_ink };
                 let w = if is_hit { Weight::Strong } else { weight };
-                let (sh, m) = prepare_custom(ui.ctx(), seg, size, size + 4.0, w, ink, rem, 1, false, false);
+                let sh = prepare_custom(ui.ctx(), seg, size, size + 4.0, w, rem, 1, false);
                 if is_hit {
                     let pill = Rect::from_center_size(
-                        pos2(x + m.box_rect.width() * 0.5, left_center.y),
-                        vec2(m.box_rect.width() + 4.0, size + 4.0),
+                        pos2(x + sh.width() * 0.5, left_center.y),
+                        vec2(sh.width() + 4.0, size + 4.0),
                     );
                     ui.painter()
-                        .rect_filled(pill, CornerRadius::same(3), ds.cs.warning().subtle_bg());
+                        .rect_filled(pill, CornerRadius::same(3), ds.cs.warning().tint_bg);
                 }
-                paint_on_baseline(ui.painter(), sh, m, x, left_center.y + m.ascender_h * 0.5);
-                x += m.box_rect.width();
+                paint_on_baseline(
+                    ui.painter(),
+                    &sh,
+                    x,
+                    left_center.y + sh.metrics.ascender_h * 0.5,
+                    ink,
+                );
+                x += sh.width();
             }
             return;
         }
     }
-    let (sh, m) =
-        prepare_custom(ui.ctx(), text, size, size + 4.0, weight, base_ink, max_w, 1, false, false);
-    paint_on_baseline(ui.painter(), sh, m, left_center.x, left_center.y + m.ascender_h * 0.5);
+    let sh = prepare_custom(ui.ctx(), text, size, size + 4.0, weight, max_w, 1, false);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        left_center.x,
+        left_center.y + sh.metrics.ascender_h * 0.5,
+        base_ink,
+    );
 }
 
 fn paint_snippet_line(
@@ -7217,19 +7207,25 @@ fn paint_snippet_line(
             continue;
         }
         let rem = (right - x).max(4.0);
-        let ink = if is_hit { ds.cs.warning().text_low() } else { ds.cs.muted_text };
+        let ink = if is_hit { ds.cs.warning().ink } else { ds.cs.neutral.text_muted };
         let w = if is_hit { Weight::Strong } else { Weight::Regular };
-        let (sh, m) = prepare_custom(ui.ctx(), seg, 11.0, 15.0, w, ink, rem, 1, false, false);
+        let sh = prepare_custom(ui.ctx(), seg, 11.0, 15.0, w, rem, 1, false);
         if is_hit {
             let pill = Rect::from_center_size(
-                pos2(x + m.box_rect.width() * 0.5, left_center.y),
-                vec2(m.box_rect.width() + 4.0, 14.0),
+                pos2(x + sh.width() * 0.5, left_center.y),
+                vec2(sh.width() + 4.0, 14.0),
             );
             ui.painter()
-                .rect_filled(pill, CornerRadius::same(3), ds.cs.warning().subtle_bg());
+                .rect_filled(pill, CornerRadius::same(3), ds.cs.warning().tint_bg);
         }
-        paint_on_baseline(ui.painter(), sh, m, x, left_center.y + m.ascender_h * 0.5);
-        x += m.box_rect.width();
+        paint_on_baseline(
+            ui.painter(),
+            &sh,
+            x,
+            left_center.y + sh.metrics.ascender_h * 0.5,
+            ink,
+        );
+        x += sh.width();
     }
 }
 
@@ -8085,7 +8081,7 @@ mod tests {
             if let (Some(fname), Some(final_out)) = (filename, last_out) {
                 let size_px = [(pts.x * ppp).round() as u32, (pts.y * ppp).round() as u32];
                 let ds = DesktopDs::resolve(ctx);
-                let clear = ds.cs.neutral.app_bg().to_normalized_gamma_f32();
+                let clear = ds.cs.neutral.canvas.to_normalized_gamma_f32();
                 let frame = OffscreenFrame {
                     paint_jobs: ctx.tessellate(final_out.shapes, final_out.pixels_per_point),
                     textures: final_out.textures_delta,
@@ -8182,14 +8178,14 @@ mod tests {
             }
             let mut out = ctx.run_pass(input, |ctx| {
                 let dark_ds = DesktopDs::from_color_system(
-                    crate::components::kit::color::ColorSystem::derive(
-                        crate::components::kit::color::ThemeSeed::mnemonic(),
+                    lb_ui::tokens::ColorSystem::derive(
+                        lb_ui::tokens::ThemeSeed::mnemonic(),
                         Mode::Dark,
                     ),
                 );
                 let light_ds = DesktopDs::from_color_system(
-                    crate::components::kit::color::ColorSystem::derive(
-                        crate::components::kit::color::ThemeSeed::mnemonic(),
+                    lb_ui::tokens::ColorSystem::derive(
+                        lb_ui::tokens::ThemeSeed::mnemonic(),
                         Mode::Light,
                     ),
                 );
@@ -8204,35 +8200,39 @@ mod tests {
                                 pos2(full.left(), full.top() + mi as f32 * half_h),
                                 vec2(full.width(), half_h),
                             );
-                            ui.painter().rect_filled(band, 0.0, ds_m.cs.neutral.app_bg());
+                            ui.painter().rect_filled(band, 0.0, ds_m.cs.neutral.canvas);
                             if mi == 1 {
                                 ui.painter().hline(
                                     band.left()..=band.right(),
                                     band.top(),
-                                    Stroke::new(1.0, ds_m.cs.neutral.border_subtle()),
+                                    Stroke::new(1.0, ds_m.cs.neutral.border_subtle),
                                 );
                             }
-                            let (hsh, hm) = prepare_custom(
+                            let hsh = prepare_custom(
                                 ui.ctx(),
                                 title,
                                 11.0,
                                 14.0,
                                 Weight::Strong,
-                                ds_m.cs.muted_text,
                                 200.0,
                                 1,
                                 false,
-                                false,
                             );
-                            paint_on_baseline(ui.painter(), hsh, hm, band.left() + 24.0, band.top() + 28.0);
+                            paint_on_baseline(
+                                ui.painter(),
+                                &hsh,
+                                band.left() + 24.0,
+                                band.top() + 28.0,
+                                ds_m.cs.neutral.text_muted,
+                            );
 
                             // Simulated realistic tab strip preview row (first tab active, rest inactive neutral)
                             let strip = Rect::from_min_size(
                                 pos2(band.left() + 24.0, band.top() + 42.0),
                                 vec2(band.width() - 48.0, 36.0),
                             );
-                            ui.painter().rect_filled(strip, CornerRadius::same(8), ds_m.cs.neutral.subtle_bg());
-                            ui.painter().rect_stroke(strip, CornerRadius::same(8), Stroke::new(1.0, ds_m.cs.neutral.border_subtle()), egui::StrokeKind::Inside);
+                            ui.painter().rect_filled(strip, CornerRadius::same(8), ds_m.cs.neutral.subtle);
+                            ui.painter().rect_stroke(strip, CornerRadius::same(8), Stroke::new(1.0, ds_m.cs.neutral.border_subtle), egui::StrokeKind::Inside);
                             let tab_w = (strip.width() - 8.0) / icons_all.len() as f32;
                             for (ti, icon) in icons_all.iter().enumerate() {
                                 let tr = Rect::from_min_size(
@@ -8241,8 +8241,8 @@ mod tests {
                                 );
                                 let is_act = ti == 0 || ti == 4;
                                 if is_act {
-                                    ui.painter().rect_filled(tr, CornerRadius::same(6), ds_m.cs.neutral.app_bg());
-                                    ui.painter().rect_stroke(tr, CornerRadius::same(6), Stroke::new(1.0, ds_m.cs.neutral.border_subtle()), egui::StrokeKind::Inside);
+                                    ui.painter().rect_filled(tr, CornerRadius::same(6), ds_m.cs.neutral.canvas);
+                                    ui.painter().rect_stroke(tr, CornerRadius::same(6), Stroke::new(1.0, ds_m.cs.neutral.border_subtle), egui::StrokeKind::Inside);
                                 }
                                 let variant = if is_act {
                                     crate::components::kit::file_icons::FileIconVariant::LayeredSvg
@@ -8258,19 +8258,27 @@ mod tests {
                                     ds_m.el().file_icon_palette,
                                     &ds_m.cs,
                                 );
-                                let (tsh, tm) = prepare_custom(
+                                let tsh = prepare_custom(
                                     ui.ctx(),
                                     icon.label(),
                                     11.5,
                                     14.0,
                                     if is_act { Weight::Strong } else { Weight::Regular },
-                                    if is_act { ds_m.cs.neutral.text_high() } else { ds_m.cs.neutral.text_low() },
                                     tab_w - 30.0,
                                     1,
                                     false,
-                                    false,
                                 );
-                                paint_on_baseline(ui.painter(), tsh, tm, tr.left() + 27.0, tr.center().y + tm.ascender_h * 0.5);
+                                paint_on_baseline(
+                                    ui.painter(),
+                                    &tsh,
+                                    tr.left() + 27.0,
+                                    tr.center().y + tsh.metrics.ascender_h * 0.5,
+                                    if is_act {
+                                        ds_m.cs.neutral.text_primary
+                                    } else {
+                                        ds_m.cs.neutral.text_secondary
+                                    },
+                                );
                             }
 
                             // 8-column detail cards comparing Active (top) vs Inactive Neutral (bottom) at 28pt + 16pt
@@ -8280,8 +8288,8 @@ mod tests {
                                     pos2(band.left() + 24.0 + ci as f32 * (col_w + 10.0), band.top() + 92.0),
                                     vec2(col_w, 162.0),
                                 );
-                                ui.painter().rect_filled(cr, CornerRadius::same(10), ds_m.cs.neutral.subtle_bg());
-                                ui.painter().rect_stroke(cr, CornerRadius::same(10), Stroke::new(1.0, ds_m.cs.neutral.border_subtle()), egui::StrokeKind::Inside);
+                                ui.painter().rect_filled(cr, CornerRadius::same(10), ds_m.cs.neutral.subtle);
+                                ui.painter().rect_stroke(cr, CornerRadius::same(10), Stroke::new(1.0, ds_m.cs.neutral.border_subtle), egui::StrokeKind::Inside);
 
                                 // Active (color)
                                 crate::components::kit::file_icons::paint_file_icon(
@@ -8303,7 +8311,7 @@ mod tests {
                                     &ds_m.cs,
                                 );
 
-                                ui.painter().hline((cr.left() + 10.0)..=(cr.right() - 10.0), cr.top() + 68.0, Stroke::new(1.0, ds_m.cs.neutral.border_subtle()));
+                                ui.painter().hline((cr.left() + 10.0)..=(cr.right() - 10.0), cr.top() + 68.0, Stroke::new(1.0, ds_m.cs.neutral.border_subtle));
 
                                 // Inactive (neutral)
                                 crate::components::kit::file_icons::paint_file_icon(
@@ -8325,19 +8333,23 @@ mod tests {
                                     &ds_m.cs,
                                 );
 
-                                let (lsh, lm) = prepare_custom(
+                                let lsh = prepare_custom(
                                     ui.ctx(),
                                     icon.label(),
                                     11.0,
                                     14.0,
                                     Weight::Strong,
-                                    ds_m.cs.neutral.text_high(),
                                     col_w - 8.0,
                                     1,
                                     false,
-                                    false,
                                 );
-                                paint_on_baseline(ui.painter(), lsh, lm, cr.center().x - lm.box_rect.width() * 0.5, cr.bottom() - 14.0);
+                                paint_on_baseline(
+                                    ui.painter(),
+                                    &lsh,
+                                    cr.center().x - lsh.width() * 0.5,
+                                    cr.bottom() - 14.0,
+                                    ds_m.cs.neutral.text_primary,
+                                );
                             }
                         }
                     });

@@ -9,6 +9,8 @@
 use egui::{Align, Color32, CursorIcon, Id, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
 use workspace_rs::style::phosphor;
 
+use lb_ui::tokens::{Space, Weight};
+
 use super::controls::{
     Ctl, LABEL_LH, LABEL_SIZE, MenuCheck, MenuRow, OVERLAY_PAD, ROW_CHECK_W, ROW_LEAD_W, ROW_PAD_X,
     RowLead, RowTrail, SECTION_H, SEPARATOR_H, measure, menu_section_label, menu_separator,
@@ -16,8 +18,6 @@ use super::controls::{
 };
 use super::input::{InputSize, TextInput};
 use super::scroll::{Extent, RevealPlacement, ScrollView};
-use super::space::Space;
-use super::text::Weight;
 
 /// Gap between the trigger and its popover.
 const POPOVER_GAP: f32 = 6.0;

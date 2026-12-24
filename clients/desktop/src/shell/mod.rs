@@ -627,7 +627,7 @@ impl ShellApp {
                 // Opening local account — empty chrome, no plate / no spinner.
                 ctx.root_ui(|ui| {
                     CentralPanel::default()
-                        .frame(Frame::new().fill(ds.cs.neutral.app_bg()).inner_margin(0.0))
+                        .frame(Frame::new().fill(ds.cs.neutral.canvas).inner_margin(0.0))
                         .show(ui, |_| {});
                 });
                 titlebar::show(self, ctx, &t, &ds, &mut queue);
@@ -760,7 +760,7 @@ impl ShellApp {
 
         ctx.root_ui(|root| {
             CentralPanel::default()
-                .frame(Frame::new().fill(ds.cs.neutral.app_bg()).inner_margin(0.0))
+                .frame(Frame::new().fill(ds.cs.neutral.canvas).inner_margin(0.0))
                 .show(root, |ui| {
                     if self.product_open() {
                         editor::show(self, ui, &t, &ds, &mut queue);

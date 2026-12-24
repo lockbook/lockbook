@@ -189,7 +189,7 @@ pub(super) fn centered_column_with_height(
             ScrollView::vertical(&ds.cs, ds.el(), Id::unique("onboard_scroll"))
                 .extent(Extent::Fixed(scroll_rect.height()))
                 .cross(scroll_rect.width())
-                .ground(ds.cs.neutral.app_bg())
+                .ground(ds.cs.neutral.canvas)
                 .edges(Edge::Open, Edge::Open)
                 .tail(false)
                 .show(ui, |ui, _| {

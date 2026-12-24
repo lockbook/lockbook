@@ -28,9 +28,11 @@ pub use metrics::set_macos_fullscreen;
 use egui::Sense;
 use egui::{Area, Id, Order, Rect, pos2, vec2};
 
+use lb_ui::tokens::SurfaceGround;
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, activated},
 };
 use crate::components::{Theme, claim, phosphor, place_at};
 use egui::Layout;

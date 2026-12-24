@@ -26,13 +26,17 @@ use egui::{
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
+use lb_ui::tokens::{
+    ColorSystem, Ink, Space, SurfaceGround, TextRole, Weight, lerp_color, shortcut_tokens,
+};
+
+use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
+
 use super::button::{
     AnimChannel, ButtonSize, ButtonStyle, DangerRest, ElevationStyle, Emphasis, SecondaryStyle,
-    SurfaceGround, Tone, button_chrome, keyboard_focus_visible, lerp_color, shortcut_tokens,
-    tactile_shadow,
+    Tone, button_chrome, keyboard_focus_visible, tactile_shadow,
 };
 use super::chrome::{SelectionChrome, step_hover_press};
-use super::color::ColorSystem;
 use super::elements::{
     DesignElements, IconStyle, IconTone, MotionAttack, SelectionSurface, paint_icon_centered,
     viewport_reveal_sample,
@@ -41,9 +45,6 @@ use super::input::{
     InputFrameState, InputSize, InputStyle, KbdCaps, measure_kbd, paint_input_frame,
     paint_kbd_right_on,
 };
-use super::space::{Space, vgap};
-use super::surface::surface_box;
-use super::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom};
 
 /// Phosphor `plus` (not yet in the curated `phosphor` constant set).
 const PLUS: &str = "\u{e3d4}";
@@ -554,7 +555,7 @@ impl<'a> Ctl<'a> {
 
     /// The ground a `SurfaceStyle::card_fill` card presents to its children.
     pub fn on_card(self) -> Self {
-        let ground = if self.el().surface.card_fill(self.cs) == self.cs.neutral.app_bg() {
+        let ground = if self.el().surface.card_fill(self.cs) == self.cs.neutral.canvas {
             SurfaceGround::Canvas
         } else {
             SurfaceGround::Chrome
@@ -564,7 +565,7 @@ impl<'a> Ctl<'a> {
 
     /// Ground for controls sitting on a surface painted `fill`.
     pub fn on_fill(self, fill: Color32) -> Self {
-        let ground = if fill == self.cs.neutral.app_bg() {
+        let ground = if fill == self.cs.neutral.canvas {
             SurfaceGround::Canvas
         } else {
             SurfaceGround::Chrome
@@ -614,11 +615,11 @@ pub fn value_chrome(c: &Ctl, hover_t: f32, press_t: f32) -> ValueChrome {
     let neu = cs.neutral;
     if c.disabled {
         return ValueChrome {
-            fill: neu.border_subtle(),
+            fill: neu.border_subtle,
             stroke: Stroke::NONE,
-            glyph: neu.subtle_bg(),
-            knob: neu.subtle_bg(),
-            indicator: neu.border(),
+            glyph: neu.subtle,
+            knob: neu.subtle,
+            indicator: neu.border,
         };
     }
     let solid = |tone: Tone| {
@@ -648,9 +649,11 @@ pub fn value_chrome(c: &Ctl, hover_t: f32, press_t: f32) -> ValueChrome {
             let acc = cs.accent();
             let sc = SelectionChrome::resolve(cs, c.el(), c.ground, acc, hover_t, press_t);
             let (glyph, knob, indicator) = match c.el().selection_surface {
-                SelectionSurface::AccentTint => (acc.text_low(), acc.solid(), acc.solid()),
-                SelectionSurface::NeutralStep => (neu.text_high(), neu.text_high(), neu.text_low()),
-                SelectionSurface::AccentSolid => (acc.on_solid, acc.on_solid, acc.solid()),
+                SelectionSurface::AccentTint => (acc.ink, acc.solid, acc.solid),
+                SelectionSurface::NeutralStep => {
+                    (neu.text_primary, neu.text_primary, neu.text_secondary)
+                }
+                SelectionSurface::AccentSolid => (acc.on_solid, acc.on_solid, acc.solid),
             };
             ValueChrome { fill: sc.fill, stroke: sc.stroke, glyph, knob, indicator }
         }
@@ -683,29 +686,29 @@ pub fn channel_chrome(c: &Ctl, hover_t: f32) -> PlateChrome {
         return match c.btn.secondary {
             SecondaryStyle::Outline => PlateChrome {
                 fill: Color32::TRANSPARENT,
-                stroke: Stroke::new(1.0, neu.border_subtle()),
+                stroke: Stroke::new(1.0, neu.border_subtle),
             },
             SecondaryStyle::Plate | SecondaryStyle::Bordered => {
-                PlateChrome { fill: neu.ui_bg(), stroke: Stroke::NONE }
+                PlateChrome { fill: neu.fill, stroke: Stroke::NONE }
             }
         };
     }
     match c.btn.secondary {
         SecondaryStyle::Plate => PlateChrome {
-            fill: lerp_color(neu.ui_bg_active(), neu.border_subtle(), hover_t),
+            fill: lerp_color(neu.fill_active, neu.border_subtle, hover_t),
             stroke: Stroke::NONE,
         },
         SecondaryStyle::Bordered => PlateChrome {
-            fill: lerp_color(neu.ui_bg_hover(), neu.ui_bg_active(), hover_t),
-            stroke: Stroke::new(1.0, lerp_color(neu.border(), neu.border_hover(), hover_t)),
+            fill: lerp_color(neu.fill_hover, neu.fill_active, hover_t),
+            stroke: Stroke::new(1.0, lerp_color(neu.border, neu.border_strong, hover_t)),
         },
         SecondaryStyle::Outline => PlateChrome {
             fill: if hover_t > 0.001 {
-                neu.ui_bg().gamma_multiply(hover_t)
+                neu.fill.gamma_multiply(hover_t)
             } else {
                 Color32::TRANSPARENT
             },
-            stroke: Stroke::new(1.0, lerp_color(neu.border(), neu.border_hover(), hover_t)),
+            stroke: Stroke::new(1.0, lerp_color(neu.border, neu.border_strong, hover_t)),
         },
     }
 }
@@ -732,16 +735,16 @@ fn knob_rest(c: &Ctl) -> Color32 {
     let neu = c.cs.neutral;
     if c.disabled {
         return match c.cs.mode {
-            Mode::Light => neu.app_bg(),
-            Mode::Dark => neu.border_hover(),
+            Mode::Light => neu.canvas,
+            Mode::Dark => neu.border_strong,
         };
     }
     if c.btn.secondary == SecondaryStyle::Outline {
-        return c.cs.muted_text;
+        return neu.text_muted;
     }
     match c.cs.mode {
-        Mode::Light => neu.app_bg(),
-        Mode::Dark => neu.text_high(),
+        Mode::Light => neu.canvas,
+        Mode::Dark => neu.text_primary,
     }
 }
 
@@ -808,22 +811,19 @@ pub(crate) fn line(
     ui: &Ui, text: &str, size: f32, lh: f32, weight: Weight, color: Color32, x: f32, cy: f32,
     max_w: f32, mono: bool, align: HAlign,
 ) -> f32 {
-    let (sh, m) =
-        prepare_custom(ui.ctx(), text, size, lh, weight, color, max_w.max(16.0), 1, mono, false);
-    let w = m.box_rect.width();
+    let sh = prepare_custom(ui.ctx(), text, size, lh, weight, max_w.max(16.0), 1, mono);
+    let w = sh.width();
     let left = match align {
         HAlign::Left => x,
         HAlign::Center => x - w * 0.5,
         HAlign::Right => x - w,
     };
-    paint_on_baseline(ui.painter(), sh, m, left, cy + m.ascender_h * 0.5);
+    paint_on_baseline(ui.painter(), &sh, left, cy + sh.metrics.ascender_h * 0.5, color);
     w
 }
 
 pub(crate) fn measure(ui: &Ui, text: &str, size: f32, lh: f32, weight: Weight, mono: bool) -> f32 {
-    let (_, m) =
-        prepare_custom(ui.ctx(), text, size, lh, weight, Color32::WHITE, 480.0, 1, mono, false);
-    m.box_rect.width()
+    prepare_custom(ui.ctx(), text, size, lh, weight, 480.0, 1, mono).width()
 }
 
 // ---------------------------------------------------------------------------
@@ -911,7 +911,7 @@ pub fn switch(ui: &mut Ui, c: &Ctl, id: Id, on: &mut bool) -> bool {
             painter.circle_stroke(
                 pos2(x, cy),
                 2.75,
-                Stroke::new(1.25, c.cs.neutral.text_low().gamma_multiply(1.0 - t)),
+                Stroke::new(1.25, c.cs.neutral.text_secondary.gamma_multiply(1.0 - t)),
             );
         }
     }
@@ -964,7 +964,7 @@ fn choice_row(ui: &mut Ui, c: &Ctl, id: Id, label: &str) -> (Rect, Response) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if !label.is_empty() {
-        let col = if c.disabled { c.cs.muted_text } else { c.cs.neutral.text_high() };
+        let col = if c.disabled { c.cs.neutral.text_muted } else { c.cs.neutral.text_primary };
         line(
             ui,
             label,
@@ -990,15 +990,15 @@ fn mark_rect(row: Rect) -> Rect {
 fn unchecked_chrome(c: &Ctl, hover_t: f32) -> PlateChrome {
     let neu = c.cs.neutral;
     if c.disabled {
-        return PlateChrome { fill: neu.ui_bg(), stroke: Stroke::new(1.0, neu.border_subtle()) };
+        return PlateChrome { fill: neu.fill, stroke: Stroke::new(1.0, neu.border_subtle) };
     }
     PlateChrome {
         fill: if hover_t > 0.001 {
-            neu.ui_bg().gamma_multiply(hover_t)
+            neu.fill.gamma_multiply(hover_t)
         } else {
             Color32::TRANSPARENT
         },
-        stroke: Stroke::new(1.0, lerp_color(neu.border(), neu.border_hover(), hover_t)),
+        stroke: Stroke::new(1.0, lerp_color(neu.border, neu.border_strong, hover_t)),
     }
 }
 
@@ -1153,11 +1153,11 @@ pub fn checkbox(ui: &mut Ui, c: &Ctl, id: Id, state: CheckState, label: &str) ->
 
     if look.fill < 1.0 {
         let outline = if c.disabled {
-            c.cs.neutral.border_subtle()
+            c.cs.neutral.border_subtle
         } else if hovered {
             v.indicator
         } else {
-            c.cs.neutral.border_hover()
+            c.cs.neutral.border_strong
         };
         painter.rect_stroke(box_rect, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
     }
@@ -1297,7 +1297,7 @@ pub fn segmented_with(ui: &mut Ui, c: &Ctl, id: Id, items: &[Seg], selected: &mu
             ui.painter().hline(
                 track.left()..=track.right(),
                 track.bottom() - 0.5,
-                Stroke::new(1.0, neu.border_subtle()),
+                Stroke::new(1.0, neu.border_subtle),
             );
         }
     }
@@ -1311,14 +1311,14 @@ pub fn segmented_with(ui: &mut Ui, c: &Ctl, id: Id, items: &[Seg], selected: &mu
     let active_ink = match style {
         SegmentedStyle::RaisedThumb => {
             let (fill, stroke) = if plate.fill == Color32::TRANSPARENT {
-                (neu.ui_bg_hover(), Stroke::new(1.0, neu.border()))
+                (neu.fill_hover, Stroke::new(1.0, neu.border))
             } else {
                 let fill = match cs.mode {
-                    Mode::Light => neu.app_bg(),
-                    Mode::Dark => neu.ui_bg_active(),
+                    Mode::Light => neu.canvas,
+                    Mode::Dark => neu.fill_active,
                 };
                 let stroke =
-                    if lifts(c) { Stroke::NONE } else { Stroke::new(1.0, neu.border_subtle()) };
+                    if lifts(c) { Stroke::NONE } else { Stroke::new(1.0, neu.border_subtle) };
                 (fill, stroke)
             };
             paint_knob(ui.painter(), c, thumb, inner_r, fill);
@@ -1326,7 +1326,7 @@ pub fn segmented_with(ui: &mut Ui, c: &Ctl, id: Id, items: &[Seg], selected: &mu
                 ui.painter()
                     .rect_stroke(thumb, inner_r, stroke, StrokeKind::Inside);
             }
-            neu.text_high()
+            neu.text_primary
         }
         SegmentedStyle::SelectionFill => {
             sel.paint(ui.painter(), thumb, inner_r);
@@ -1339,7 +1339,7 @@ pub fn segmented_with(ui: &mut Ui, c: &Ctl, id: Id, items: &[Seg], selected: &mu
                 track.bottom() - 1.0,
                 Stroke::new(2.0, ink),
             );
-            neu.text_high()
+            neu.text_primary
         }
     };
 
@@ -1357,13 +1357,13 @@ pub fn segmented_with(ui: &mut Ui, c: &Ctl, id: Id, items: &[Seg], selected: &mu
         }
         let active = *selected == idx;
         let ink = if c.disabled {
-            cs.muted_text
+            neu.text_muted
         } else if active {
             active_ink
         } else if resp.hovered() {
-            neu.text_high()
+            neu.text_primary
         } else {
-            neu.text_low()
+            neu.text_secondary
         };
         let label_w = if it.label.is_empty() {
             0.0
@@ -1498,7 +1498,7 @@ pub fn stepper(
         ui.painter().vline(
             x,
             (rect.top() + 6.0)..=(rect.bottom() - 6.0),
-            Stroke::new(1.0, cs.neutral.border_subtle()),
+            Stroke::new(1.0, cs.neutral.border_subtle),
         );
     }
     let txt = format!("{}{}", *value, suffix);
@@ -1508,7 +1508,7 @@ pub fn stepper(
         13.0,
         18.0,
         Weight::Strong,
-        if c.disabled { cs.muted_text } else { cs.neutral.text_high() },
+        if c.disabled { cs.neutral.text_muted } else { cs.neutral.text_primary },
         val.center().x,
         val.center().y,
         val_w,
@@ -1602,7 +1602,7 @@ pub fn slider(
     for i in (active + 1)..=n {
         let tx = x0 + span * (i as f32 / n as f32);
         ui.painter()
-            .circle_filled(pos2(tx, cy), 1.5, cs.neutral.border_hover());
+            .circle_filled(pos2(tx, cy), 1.5, cs.neutral.border_strong);
     }
 
     let grow = hp.hover_t.max(hp.press_t);
@@ -1620,14 +1620,14 @@ pub fn slider(
         }
     };
     let knob = match cs.mode {
-        Mode::Light => cs.neutral.app_bg(),
-        Mode::Dark => cs.neutral.text_high(),
+        Mode::Light => cs.neutral.canvas,
+        Mode::Dark => cs.neutral.text_primary,
     };
     paint_knob(ui.painter(), c, thumb, thumb_r, if c.disabled { knob_rest(c) } else { knob });
     ui.painter().rect_stroke(
         thumb,
         thumb_r,
-        Stroke::new(1.0, lerp_color(cs.neutral.border(), cs.neutral.border_hover(), grow)),
+        Stroke::new(1.0, lerp_color(cs.neutral.border, cs.neutral.border_strong, grow)),
         StrokeKind::Inside,
     );
     if c.shows_focus(ui, &resp) {
@@ -1641,7 +1641,7 @@ pub fn slider(
         12.0,
         16.0,
         Weight::Strong,
-        if c.disabled { cs.muted_text } else { cs.neutral.text_high() },
+        if c.disabled { cs.neutral.text_muted } else { cs.neutral.text_primary },
         rect.right(),
         cy,
         val_w,
@@ -1728,7 +1728,7 @@ pub fn swatch_group(
                 ui.painter().rect_filled(
                     cell,
                     cell_r,
-                    cs.neutral.ui_bg_hover().gamma_multiply(hover_t),
+                    cs.neutral.fill_hover.gamma_multiply(hover_t),
                 );
             }
 
@@ -1827,7 +1827,7 @@ fn paint_swatch(painter: &Painter, cs: &ColorSystem, center: Pos2, pair: (Color3
         CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 },
         pair.1,
     );
-    painter.rect_stroke(sr, 3.0, Stroke::new(1.0, cs.neutral.border()), StrokeKind::Inside);
+    painter.rect_stroke(sr, 3.0, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
 }
 
 /// `(leading pad, caret column, minimum width)` per trigger kind.
@@ -1924,7 +1924,7 @@ pub fn picker_trigger(
             .paint(ui.painter(), hp.paint_rect, hp.paint_radius);
             // Inline values read as content, so they keep full ink at rest.
             let label_ink = if kind == PickerTrigger::Inline && !c.disabled && !is_open {
-                cs.neutral.text_high()
+                cs.neutral.text_primary
             } else {
                 b.label
             };
@@ -1956,7 +1956,10 @@ pub fn picker_trigger(
                     ..Default::default()
                 },
             );
-            (if c.disabled { cs.muted_text } else { cs.neutral.text_high() }, cs.muted_text)
+            (
+                if c.disabled { cs.neutral.text_muted } else { cs.neutral.text_primary },
+                cs.neutral.text_muted,
+            )
         }
     };
 
@@ -2158,10 +2161,10 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
         check: Color32,
         caps: KbdCaps,
     }
-    let rest_caps = KbdCaps { fill: neu.ui_bg(), border: Some(neu.border_subtle()) };
+    let rest_caps = KbdCaps { fill: neu.fill, border: Some(neu.border_subtle) };
     let rest_icon = match el.icon_tone {
-        IconTone::Muted => neu.text_low(),
-        IconTone::Matched => neu.text_high(),
+        IconTone::Muted => neu.text_secondary,
+        IconTone::Matched => neu.text_primary,
     };
     let from_selection = |scale| {
         let sc = SelectionChrome::resolve_static(cs, el, SurfaceGround::Chrome, scale);
@@ -2204,27 +2207,27 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
             match c.ctrl.menu_highlight {
                 MenuHighlight::Solid => from_primary(Tone::Danger),
                 MenuHighlight::Neutral | MenuHighlight::Selection => RowInk {
-                    fill: red.ui_bg(),
+                    fill: red.tint_fill,
                     stroke: Stroke::NONE,
-                    text: red.text_high(),
-                    icon: red.text_high(),
-                    meta: red.text_low(),
-                    check: red.text_high(),
+                    text: red.ink,
+                    icon: red.ink,
+                    meta: red.ink,
+                    check: red.ink,
                     caps: rest_caps,
                 },
             }
         } else {
             // Menus have no plate to tint, so `Tinted` and `RedInk` both rest in red ink.
             let (text, icon) = match c.btn.danger_rest {
-                DangerRest::Tinted | DangerRest::RedInk => (red.text_low(), red.text_low()),
-                DangerRest::HoverRed => (neu.text_high(), rest_icon),
+                DangerRest::Tinted | DangerRest::RedInk => (red.ink, red.ink),
+                DangerRest::HoverRed => (neu.text_primary, rest_icon),
             };
             RowInk {
                 fill: Color32::TRANSPARENT,
                 stroke: Stroke::NONE,
                 text,
                 icon,
-                meta: cs.muted_text,
+                meta: neu.text_muted,
                 check: text,
                 caps: rest_caps,
             }
@@ -2233,13 +2236,13 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
         match c.ctrl.menu_highlight {
             MenuHighlight::Neutral if selected_row => from_selection(acc),
             MenuHighlight::Neutral => RowInk {
-                fill: neu.ui_bg_hover(),
+                fill: neu.fill_hover,
                 stroke: Stroke::NONE,
-                text: neu.text_high(),
-                icon: neu.text_high(),
-                meta: cs.muted_text,
-                check: acc.text_low(),
-                caps: KbdCaps { fill: neu.ui_bg_active(), border: Some(neu.border_subtle()) },
+                text: neu.text_primary,
+                icon: neu.text_primary,
+                meta: neu.text_muted,
+                check: acc.ink,
+                caps: KbdCaps { fill: neu.fill_active, border: Some(neu.border_subtle) },
             },
             MenuHighlight::Selection => from_selection(acc),
             MenuHighlight::Solid => from_primary(c.btn.primary.tone()),
@@ -2250,10 +2253,10 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
         RowInk {
             fill: Color32::TRANSPARENT,
             stroke: Stroke::NONE,
-            text: neu.text_high(),
+            text: neu.text_primary,
             icon: rest_icon,
-            meta: cs.muted_text,
-            check: acc.text_low(),
+            meta: neu.text_muted,
+            check: acc.ink,
             caps: rest_caps,
         }
     };
@@ -2374,10 +2377,10 @@ fn paint_section_label(ui: &Ui, c: &Ctl, rect: Rect, title: &str) {
     line(
         ui,
         title,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        c.cs.muted_text,
+        c.cs.neutral.text_muted,
         rect.left() + ROW_PAD_X,
         rect.center().y + 1.0,
         rect.width() - ROW_PAD_X * 2.0,
@@ -2396,7 +2399,7 @@ fn paint_separator(painter: &Painter, c: &Ctl, rect: Rect) {
     painter.hline(
         (rect.left() + 2.0)..=(rect.right() - 2.0),
         rect.center().y,
-        Stroke::new(1.0, c.cs.neutral.border_subtle()),
+        Stroke::new(1.0, c.cs.neutral.border_subtle),
     );
 }
 
@@ -2857,10 +2860,9 @@ fn paint_menu_swatch_row(
         }
         if hovered {
             ui.painter()
-                .rect_filled(cell, cell_r, cs.neutral.ui_bg_hover());
+                .rect_filled(cell, cell_r, cs.neutral.fill_hover);
         } else if sw.selected {
-            ui.painter()
-                .rect_filled(cell, cell_r, cs.neutral.ui_bg());
+            ui.painter().rect_filled(cell, cell_r, cs.neutral.fill);
         }
         let center = cell.center();
         let dot_r = if hovered { 6.25 } else { 5.5 };
@@ -2883,7 +2885,7 @@ fn paint_menu_swatch_row(
         ui.painter().vline(
             div_x,
             (cy - 6.0)..=(cy + 6.0),
-            Stroke::new(1.0, cs.neutral.border_subtle()),
+            Stroke::new(1.0, cs.neutral.border_subtle),
         );
         x += MENU_SWATCH_RESET_GAP;
 
@@ -2913,14 +2915,14 @@ fn paint_menu_swatch_row(
         }
         if *enabled && hovered {
             ui.painter()
-                .rect_filled(cell, cell_r, cs.neutral.ui_bg_hover());
+                .rect_filled(cell, cell_r, cs.neutral.fill_hover);
         }
         let ink = if !*enabled {
-            cs.muted_text.gamma_multiply(0.45)
+            cs.neutral.text_muted.gamma_multiply(0.45)
         } else if hovered {
-            cs.neutral.text_high()
+            cs.neutral.text_primary
         } else {
-            cs.neutral.text_low()
+            cs.neutral.text_secondary
         };
         let c_pos = cell.center();
         let r = 5.5;
@@ -2967,28 +2969,35 @@ impl SettingsList<'_, '_> {
                     ui.painter().hline(
                         r.left()..=r.right(),
                         r.center().y,
-                        Stroke::new(1.0, cs.neutral.border_subtle()),
+                        Stroke::new(1.0, cs.neutral.border_subtle),
                     );
                 }
                 paint_settings_row(ui, &self.c, self.w, label, detail, trailing);
             }
             SettingsGroup::Tiles => {
                 if !first {
-                    vgap(ui, Space::S8);
+                    ui.add_space(Space::S8.pts());
                 }
                 let el = self.c.el();
                 let c = self.c;
-                surface_box(
-                    ui,
-                    cs,
-                    el.surface,
-                    self.w,
-                    Space::S12.pts(),
-                    el.corner.surface_radius(),
-                    el.surface.card_fill(cs),
-                    cs.neutral.border_subtle(),
-                    |ui, w_in| paint_settings_row(ui, &c, w_in, label, detail, trailing),
-                );
+                let pad = Space::S12.pts();
+                let radius = el.corner.surface_radius();
+                let inner_w = (self.w - pad * 2.0).max(160.0);
+                let bg_idx = ui.painter().add(Shape::Noop);
+                let resp = Frame::new()
+                    .fill(el.surface.card_fill(cs))
+                    .stroke(el.surface.stroke(cs.neutral.border_subtle))
+                    .corner_radius(radius)
+                    .inner_margin(egui::Margin::same(pad as i8))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            paint_settings_row(ui, &c, inner_w, label, detail, trailing);
+                        });
+                    });
+                ui.painter()
+                    .set(bg_idx, el.surface.shadow_shape(resp.response.rect, radius, cs));
             }
         }
     }
@@ -3023,7 +3032,7 @@ fn paint_settings_row(
         row_ui.multiply_opacity(alpha);
     }
     let label_w = (w * 0.56).max(160.0);
-    let role = TextRole::Ui;
+    let role = TextRole::Body;
     let cy = rect.center().y;
     let label_cy = if detail.is_some() { cy - 9.0 } else { cy };
     line(
@@ -3032,7 +3041,7 @@ fn paint_settings_row(
         role.size(),
         role.line_height(),
         Weight::Regular,
-        cs.neutral.text_high(),
+        cs.neutral.text_primary,
         rect.left(),
         label_cy,
         label_w,
@@ -3046,7 +3055,7 @@ fn paint_settings_row(
             TextRole::Caption.size(),
             TextRole::Caption.line_height(),
             Weight::Regular,
-            cs.neutral.text_low(),
+            cs.neutral.text_secondary,
             rect.left(),
             cy + 10.0,
             label_w,
@@ -3073,7 +3082,7 @@ pub fn settings_section(
     paint_role(ui, cs, TextRole::Caption, Ink::Tertiary, Some(Weight::Strong), title, w, 1);
     match c.ctrl.settings_group {
         SettingsGroup::Card => {
-            vgap(ui, Space::S8);
+            ui.add_space(Space::S8.pts());
             let inner = c.on_card();
             // Rows carry their own vertical padding, so the card pads only
             // enough to keep the first and last rows off its corners.
@@ -3082,7 +3091,7 @@ pub fn settings_section(
             let bg = ui.painter().add(egui::Shape::Noop);
             let resp = Frame::new()
                 .fill(el.surface.card_fill(cs))
-                .stroke(el.surface.stroke(cs.neutral.border_subtle()))
+                .stroke(el.surface.stroke(cs.neutral.border_subtle))
                 .corner_radius(radius)
                 .inner_margin(egui::Margin::symmetric(pad_x as i8, Space::S4.pts() as i8))
                 .show(ui, |ui| {
@@ -3098,18 +3107,18 @@ pub fn settings_section(
                 .set(bg, el.surface.shadow_shape(resp.response.rect, radius, cs));
         }
         SettingsGroup::Open => {
-            vgap(ui, Space::S4);
+            ui.add_space(Space::S4.pts());
             let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
             ui.painter().hline(
                 r.left()..=r.right(),
                 r.center().y,
-                Stroke::new(1.0, cs.neutral.border()),
+                Stroke::new(1.0, cs.neutral.border),
             );
             let mut list = SettingsList { c: *c, outer: c, w, rows: 0 };
             body(ui, &mut list);
         }
         SettingsGroup::Tiles => {
-            vgap(ui, Space::S8);
+            ui.add_space(Space::S8.pts());
             let mut list = SettingsList { c: c.on_card(), outer: c, w, rows: 0 };
             body(ui, &mut list);
         }
@@ -3120,7 +3129,7 @@ pub fn settings_section(
 mod tests {
     use super::*;
     use crate::components::kit::button::PrimaryFill;
-    use crate::components::kit::color::ThemeSeed;
+    use lb_ui::tokens::ThemeSeed;
 
     #[test]
     fn normalize_menu_entries_strips_leading_trailing_and_duplicate_separators() {
@@ -3154,12 +3163,12 @@ mod tests {
         let restrained = fill(btn, ctrl);
         btn.primary = PrimaryFill::Accent;
         let accent_primary = fill(btn, ctrl);
-        assert_eq!(restrained, cs.neutral.text_high());
-        assert_eq!(accent_primary, cs.accent().solid());
+        assert_eq!(restrained, cs.neutral.text_primary);
+        assert_eq!(accent_primary, cs.accent().solid);
 
         btn.primary = PrimaryFill::Restrained;
         ctrl.value_ink = ValueInk::Accent;
-        assert_eq!(fill(btn, ctrl), cs.accent().solid());
+        assert_eq!(fill(btn, ctrl), cs.accent().solid);
 
         ctrl.value_ink = ValueInk::Selection;
         btn.elements.selection_surface = SelectionSurface::AccentTint;

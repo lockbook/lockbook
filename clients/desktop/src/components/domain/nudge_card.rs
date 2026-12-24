@@ -2,14 +2,15 @@
 //! backed by Lockbook's Design System (`DesktopDs` + `kit::feedback::paint_progress_bar`).
 
 use egui::{Color32, CornerRadius, CursorIcon, Id, Rect, Stroke, StrokeKind, Ui, pos2};
+use lb_ui::tokens::{TextRole, Weight};
 use workspace_rs::style::layout::PadContent;
 
 use crate::components::ds::{
     DesktopDs,
     kit::elements::paint_icon_centered,
     kit::feedback::{StatusTone, paint_progress_bar},
-    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{Theme, phosphor, sense_click};
 use crate::shell::action::Action as A;
 
@@ -48,7 +49,7 @@ impl PadContent for NudgeCard<'_> {
 
         el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
         ui.painter().rect_filled(rect, corners, card_fill);
-        let card_stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+        let card_stroke = el.surface.stroke(ds.cs.neutral.border_subtle);
         if card_stroke != Stroke::NONE {
             ui.painter()
                 .rect_stroke(rect, corners, card_stroke, StrokeKind::Inside);
@@ -61,39 +62,41 @@ impl PadContent for NudgeCard<'_> {
 
         // Header: GETTING STARTED · 1 / 3 (or 2 / 3 once a file exists)
         let header_cy = y0 + HEADER_H * 0.5;
-        let (h_sh, h_m) = prepare_custom(
+        let h_sh = prepare_custom(
             ui.ctx(),
             "GETTING STARTED",
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Strong,
-            ds.cs.muted_text,
             inner_w - 36.0,
             1,
-            false,
-            false,
-        );
-        paint_on_baseline(ui.painter(), h_sh, h_m, x0, header_cy + h_m.ascender_h * 0.5);
-
-        let count_str = if self.has_files { "2 / 3" } else { "1 / 3" };
-        let (c_sh, c_m) = prepare_custom(
-            ui.ctx(),
-            count_str,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            40.0,
-            1,
-            true,
             false,
         );
         paint_on_baseline(
             ui.painter(),
-            c_sh,
-            c_m,
-            x1 - c_m.box_rect.width(),
-            header_cy + c_m.ascender_h * 0.5,
+            &h_sh,
+            x0,
+            header_cy + h_sh.metrics.ascender_h * 0.5,
+            ds.cs.neutral.text_muted,
+        );
+
+        let count_str = if self.has_files { "2 / 3" } else { "1 / 3" };
+        let c_sh = prepare_custom(
+            ui.ctx(),
+            count_str,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
+            Weight::Regular,
+            40.0,
+            1,
+            true,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            &c_sh,
+            x1 - c_sh.width(),
+            header_cy + c_sh.metrics.ascender_h * 0.5,
+            ds.cs.neutral.text_muted,
         );
 
         // DS progress bar: neutral at 1/3 so canvas leads; accent at 2/3.
@@ -126,11 +129,11 @@ impl PadContent for NudgeCard<'_> {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let fill = if resp.is_pointer_button_down_on() {
-                ds.cs.neutral.ui_bg_active()
+                ds.cs.neutral.fill_active
             } else if resp.hovered() {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             } else {
-                ds.cs.neutral.subtle_bg()
+                ds.cs.neutral.subtle
             };
             ui.painter().rect_filled(r2_rect, row_r, fill);
 
@@ -138,7 +141,7 @@ impl PadContent for NudgeCard<'_> {
             ui.painter().circle_stroke(
                 pos2(x0 + 8.0, r2_cy),
                 6.2,
-                Stroke::new(1.5, ds.cs.neutral.text_high()),
+                Stroke::new(1.5, ds.cs.neutral.text_primary),
             );
             paint_row_label(
                 ui,
@@ -147,7 +150,7 @@ impl PadContent for NudgeCard<'_> {
                 r2_cy,
                 "Create or import a file",
                 Weight::Strong,
-                ds.cs.neutral.text_high(),
+                ds.cs.neutral.text_primary,
             );
             paint_icon_centered(
                 ui.painter(),
@@ -155,7 +158,7 @@ impl PadContent for NudgeCard<'_> {
                 phosphor::CARET_RIGHT,
                 11.5,
                 el.icon_style,
-                ds.cs.muted_text,
+                ds.cs.neutral.text_muted,
             );
             if resp.clicked() {
                 self.queue.push(A::Create);
@@ -174,15 +177,15 @@ impl PadContent for NudgeCard<'_> {
         if self.has_files {
             let acc = ds.cs.accent();
             let fill = if resp.is_pointer_button_down_on() {
-                acc.ui_bg_active()
+                acc.tint_active
             } else if resp.hovered() {
-                acc.ui_bg_hover()
+                acc.tint_hover
             } else {
-                acc.ui_bg()
+                acc.tint_fill
             };
             ui.painter().rect_filled(r3_rect, row_r, fill);
             ui.painter()
-                .circle_stroke(pos2(x0 + 8.0, r3_cy), 6.2, Stroke::new(1.5, acc.solid()));
+                .circle_stroke(pos2(x0 + 8.0, r3_cy), 6.2, Stroke::new(1.5, acc.solid));
             paint_row_label(
                 ui,
                 x0,
@@ -190,7 +193,7 @@ impl PadContent for NudgeCard<'_> {
                 r3_cy,
                 "Back up secret key",
                 Weight::Strong,
-                acc.text_high(),
+                acc.ink,
             );
             paint_icon_centered(
                 ui.painter(),
@@ -198,13 +201,13 @@ impl PadContent for NudgeCard<'_> {
                 phosphor::CARET_RIGHT,
                 11.5,
                 el.icon_style,
-                acc.text_low(),
+                acc.ink,
             );
         } else {
             let fill = if resp.is_pointer_button_down_on() {
-                ds.cs.neutral.ui_bg_active()
+                ds.cs.neutral.fill_active
             } else if resp.hovered() {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             } else {
                 Color32::TRANSPARENT
             };
@@ -214,7 +217,7 @@ impl PadContent for NudgeCard<'_> {
             ui.painter().circle_stroke(
                 pos2(x0 + 8.0, r3_cy),
                 6.2,
-                Stroke::new(1.2, ds.cs.neutral.border()),
+                Stroke::new(1.2, ds.cs.neutral.border),
             );
             paint_row_label(
                 ui,
@@ -223,7 +226,7 @@ impl PadContent for NudgeCard<'_> {
                 r3_cy,
                 "Back up secret key",
                 Weight::Regular,
-                ds.cs.neutral.text_low(),
+                ds.cs.neutral.text_secondary,
             );
         }
 
@@ -237,22 +240,22 @@ fn paint_done_row(ui: &Ui, ds: &DesktopDs, x0: f32, x1: f32, y: f32, label: &str
     let cy = y + ROW_H * 0.5;
     let ok = ds.cs.success();
     ui.painter()
-        .circle_filled(pos2(x0 + 8.0, cy), 6.5, ok.ui_bg());
+        .circle_filled(pos2(x0 + 8.0, cy), 6.5, ok.tint_fill);
     paint_icon_centered(
         ui.painter(),
         pos2(x0 + 8.0, cy),
         phosphor::CHECK,
         9.0,
         ds.el().icon_style,
-        ok.text_low(),
+        ok.ink,
     );
-    paint_row_label(ui, x0, x1, cy, label, Weight::Regular, ds.cs.muted_text);
+    paint_row_label(ui, x0, x1, cy, label, Weight::Regular, ds.cs.neutral.text_muted);
 }
 
 fn paint_row_label(
     ui: &Ui, x0: f32, x1: f32, cy: f32, text: &str, weight: Weight, color: Color32,
 ) {
     let max_w = (x1 - 14.0 - (x0 + 22.0)).max(24.0);
-    let (sh, m) = prepare_custom(ui.ctx(), text, 12.5, 16.0, weight, color, max_w, 1, false, false);
-    paint_on_baseline(ui.painter(), sh, m, x0 + 22.0, cy + m.ascender_h * 0.5);
+    let sh = prepare_custom(ui.ctx(), text, 12.5, 16.0, weight, max_w, 1, false);
+    paint_on_baseline(ui.painter(), &sh, x0 + 22.0, cy + sh.metrics.ascender_h * 0.5, color);
 }

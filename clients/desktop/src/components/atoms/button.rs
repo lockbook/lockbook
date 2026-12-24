@@ -7,12 +7,13 @@
 //! overflow-safe slot clamping).
 
 use egui::{Color32, Id, Rect, Response, Ui, pos2, vec2};
+use lb_ui::tokens::SurfaceGround;
 use workspace_rs::style::chrome::{KbdPart, Shortcut, control_height, phosphor};
 use workspace_rs::style::color::Theme;
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, Emphasis, SurfaceGround},
+    kit::button::{Button as DsButton, ButtonSize, Emphasis},
 };
 
 #[derive(Clone, Copy)]
@@ -213,7 +214,7 @@ pub fn icon_button_hit(
     ui: &mut Ui, _t: &Theme, glyph: &'static str, active: bool, surface: Color32, hit: f32,
 ) -> Response {
     let ds = DesktopDs::resolve(ui.ctx());
-    let ground = if surface == ds.cs.neutral.app_bg() {
+    let ground = if surface == ds.cs.neutral.canvas {
         SurfaceGround::Canvas
     } else {
         SurfaceGround::Chrome

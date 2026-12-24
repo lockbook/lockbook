@@ -16,9 +16,9 @@
 //!   with smooth hover easing across every tree widget.
 
 use egui::{Color32, Context, Id, Painter, Rect, Stroke, StrokeKind};
+use lb_ui::tokens::{ColorSystem, HuePalette, SurfaceGround, lerp_color};
 
-use super::button::{AnimChannel, PressFeel, SurfaceGround, lerp_color, solid_press_fill};
-use super::color::{ColorSystem, Scale12};
+use super::button::{AnimChannel, PressFeel};
 use super::elements::{DesignElements, IconTone, SelectionBorder, SelectionSurface};
 use super::file_row::{FileStyle, IndentGuides, chevron_center_x};
 use super::sidebar::SidebarGround;
@@ -54,9 +54,10 @@ impl SurfaceCtx {
     /// Resolved background fill for this surface level.
     pub fn bg_fill(self, cs: &ColorSystem) -> Color32 {
         match self.ground {
-            SurfaceGround::Canvas => cs.neutral.app_bg(),
+            SurfaceGround::Canvas => cs.neutral.canvas,
             SurfaceGround::Chrome => self.sidebar_ground.sidebar_fill(cs),
-            SurfaceGround::Tinted => cs.accent().subtle_bg(),
+            SurfaceGround::Elevated => SurfaceGround::Elevated.fill(cs),
+            SurfaceGround::Tinted => cs.accent().tint_bg,
         }
     }
 }
@@ -82,61 +83,70 @@ impl SelectionChrome {
     /// Resolve selection chrome for an interactive control with live `hover_t`
     /// and `press_t` channels in `0.0..=1.0`.
     pub fn resolve(
-        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: Scale12,
+        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: HuePalette,
         hover_t: f32, press_t: f32,
     ) -> Self {
         let eng = hover_t.max(press_t);
         match el.selection_surface {
             SelectionSurface::AccentTint => {
-                let base = lerp_color(sel_scale.ui_bg(), sel_scale.ui_bg_hover(), hover_t);
-                let fill = lerp_color(base, sel_scale.ui_bg_active(), press_t);
+                let base = lerp_color(sel_scale.tint_fill, sel_scale.tint_hover, hover_t);
+                let fill = lerp_color(base, sel_scale.tint_active, press_t);
                 let stroke = match el.selection_border {
                     SelectionBorder::None => Stroke::NONE,
-                    SelectionBorder::Subtle => Stroke::new(
-                        1.0,
-                        lerp_color(sel_scale.border_subtle(), sel_scale.border(), eng),
-                    ),
+                    SelectionBorder::Subtle => Stroke::new(1.0, sel_scale.border),
                     SelectionBorder::Crisp => Stroke::new(
                         1.0,
-                        lerp_color(sel_scale.border(), sel_scale.border_hover(), eng),
+                        lerp_color(sel_scale.border, sel_scale.border_strong, eng),
                     ),
                 };
-                let text = sel_scale.text_high();
-                let icon = match el.icon_tone {
-                    IconTone::Muted => lerp_color(sel_scale.text_low(), text, eng),
-                    IconTone::Matched => text,
-                };
+                let text = sel_scale.ink;
+                let icon = text;
                 Self {
                     fill,
                     stroke,
                     text,
                     icon,
-                    meta: sel_scale.text_low(),
-                    kbd_bg: sel_scale.ui_bg_active(),
-                    kbd_border: Some(sel_scale.border_subtle()),
+                    meta: sel_scale.ink,
+                    kbd_bg: sel_scale.tint_active,
+                    kbd_border: Some(sel_scale.border),
                 }
             }
             SelectionSurface::NeutralStep => {
-                let b_scale = match ground {
-                    SurfaceGround::Tinted => cs.accent(),
-                    SurfaceGround::Canvas | SurfaceGround::Chrome => cs.neutral,
+                let (rest_bg, act_bg, bdr_sub, bdr, bdr_hi, text, text_lo) = match ground {
+                    SurfaceGround::Tinted => {
+                        let a = cs.accent();
+                        (
+                            a.tint_hover,
+                            a.tint_active,
+                            a.border,
+                            a.border,
+                            a.border_strong,
+                            a.ink,
+                            a.ink,
+                        )
+                    }
+                    SurfaceGround::Canvas | SurfaceGround::Chrome | SurfaceGround::Elevated => {
+                        let n = cs.neutral;
+                        (
+                            n.fill_hover,
+                            n.fill_active,
+                            n.border_subtle,
+                            n.border,
+                            n.border_strong,
+                            n.text_primary,
+                            n.text_secondary,
+                        )
+                    }
                 };
-                let rest_bg = b_scale.ui_bg_hover();
-                let act_bg = b_scale.ui_bg_active();
                 let base = lerp_color(rest_bg, act_bg, hover_t * 0.6);
                 let fill = lerp_color(base, act_bg, press_t);
                 let stroke = match el.selection_border {
                     SelectionBorder::None => Stroke::NONE,
-                    SelectionBorder::Subtle => {
-                        Stroke::new(1.0, lerp_color(b_scale.border_subtle(), b_scale.border(), eng))
-                    }
-                    SelectionBorder::Crisp => {
-                        Stroke::new(1.0, lerp_color(b_scale.border(), b_scale.border_hover(), eng))
-                    }
+                    SelectionBorder::Subtle => Stroke::new(1.0, lerp_color(bdr_sub, bdr, eng)),
+                    SelectionBorder::Crisp => Stroke::new(1.0, lerp_color(bdr, bdr_hi, eng)),
                 };
-                let text = b_scale.text_high();
                 let icon = match el.icon_tone {
-                    IconTone::Muted => lerp_color(b_scale.text_low(), text, eng),
+                    IconTone::Muted => lerp_color(text_lo, text, eng),
                     IconTone::Matched => text,
                 };
                 Self {
@@ -144,16 +154,15 @@ impl SelectionChrome {
                     stroke,
                     text,
                     icon,
-                    meta: b_scale.text_low(),
+                    meta: text_lo,
                     kbd_bg: act_bg,
-                    kbd_border: Some(b_scale.border_subtle()),
+                    kbd_border: Some(bdr_sub),
                 }
             }
             SelectionSurface::AccentSolid => {
-                let base = sel_scale.solid();
-                let hov = sel_scale.solid_hover();
-                let act =
-                    solid_press_fill(base, hov, sel_scale.border_hover(), sel_scale.text_low());
+                let base = sel_scale.solid;
+                let hov = sel_scale.solid_hover;
+                let act = sel_scale.solid_active;
                 let fill = lerp_color(lerp_color(base, hov, hover_t), act, press_t);
                 let on_fill = sel_scale.on_solid;
                 Self {
@@ -171,7 +180,7 @@ impl SelectionChrome {
 
     /// Resolve resting (unhovered, unpressed) selection chrome.
     pub fn resolve_static(
-        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: Scale12,
+        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: HuePalette,
     ) -> Self {
         Self::resolve(cs, el, ground, sel_scale, 0.0, 0.0)
     }
@@ -311,7 +320,7 @@ pub fn paint_indent_guides(
     match file_style.indent_guides {
         IndentGuides::None => {}
         IndentGuides::Hover => {
-            let col = cs.neutral.border_subtle().gamma_multiply(hover_alpha);
+            let col = cs.neutral.border_subtle.gamma_multiply(hover_alpha);
             for d in 0..depth {
                 let gx = chevron_center_x(spine_left, d as f32 * indent_step);
                 painter.vline(gx, y_top..=y_bot, Stroke::new(1.0, col));
@@ -328,15 +337,15 @@ pub fn paint_indent_guides(
                 }
                 let gx = chevron_center_x(spine_left, d as f32 * indent_step);
                 let (w, col) = if d == deepest {
-                    (1.5, cs.accent().border_hover())
+                    (1.5, cs.accent().border_strong)
                 } else {
-                    (1.0, cs.neutral.border_subtle())
+                    (1.0, cs.neutral.border_subtle)
                 };
                 painter.vline(gx, y_top..=y_bot, Stroke::new(w, col));
             }
         }
         IndentGuides::Always => {
-            let col = cs.neutral.border_subtle();
+            let col = cs.neutral.border_subtle;
             for d in 0..depth {
                 let gx = chevron_center_x(spine_left, d as f32 * indent_step);
                 painter.vline(gx, y_top..=y_bot, Stroke::new(1.0, col));
@@ -355,7 +364,7 @@ pub fn rect_hovered(ctx: &Context, rect: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::kit::color::ThemeSeed;
+    use lb_ui::tokens::ThemeSeed;
     use workspace_rs::theme::palette_v2::Mode;
 
     #[test]

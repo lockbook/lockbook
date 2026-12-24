@@ -17,8 +17,11 @@ use workspace_rs::theme::palette_v2::{Mode, Palette};
 
 pub use crate::components::kit;
 
-use kit::button::{ButtonStyle, CornerStyle, KbdStyle, PrimaryFill, SecondaryStyle, SurfaceGround};
-use kit::color::{Accent, ColorSystem, Contrast, Hue, ThemeSeed};
+use lb_ui::tokens::{
+    Accent, ColorSystem, Contrast, Hue, Space, SurfaceGround, TextRole, ThemeSeed, Weight,
+};
+
+use kit::button::{ButtonStyle, CornerStyle, KbdStyle, PrimaryFill, SecondaryStyle};
 use kit::controls::{
     ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, MenuSwatch, SettingsGroup, SwatchCue,
     SwatchLayout, SwatchShape, ValueInk, measure_menu_height, menu_width, normalize_menu_entries,
@@ -44,13 +47,12 @@ use kit::overlays::{
 };
 use kit::scroll::{ScrollStyle, Scrollbar};
 use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
-use kit::space::Space;
-use kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
 use super::style::{
     ThemeFamily, resolved_mode, system_accent_colors, theme_accent, theme_contrast, theme_family,
     use_system_accent,
 };
+use super::text_paint::{paint_on_baseline, prepare_custom};
 
 /// Resolved Lockbook Design System snapshot for one frame.
 ///
@@ -426,7 +428,7 @@ pub fn file_color_menu_entry(
         .into_iter()
         .map(|c| MenuSwatch {
             id: menu_color_id(c),
-            color: cs.accent_scale(accent_from_file_color(c)).solid(),
+            color: cs.accent_palette(accent_from_file_color(c)).solid,
             label: file_color_name(c).to_string(),
             selected: explicit == Some(c),
         })
@@ -532,21 +534,19 @@ pub fn paint_section_kicker(ui: &mut Ui, ds: &DesktopDs, h_pad: f32, title: &str
     let h = 22.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let upper = title.to_ascii_uppercase();
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &upper,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         (w - h_pad * 2.0).max(16.0),
         1,
         false,
-        false,
     );
     let x = rect.left() + h_pad + Space::S8.pts();
-    let baseline_y = rect.center().y + m.ascender_h * 0.5;
-    paint_on_baseline(ui.painter(), sh, m, x, baseline_y);
+    let baseline_y = rect.center().y + sh.metrics.ascender_h * 0.5;
+    paint_on_baseline(ui.painter(), &sh, x, baseline_y, ds.cs.neutral.text_muted);
 }
 
 /// Platform-appropriate primary command shortcut label (`"⌘N"` on macOS, `"Ctrl+N"` elsewhere).
@@ -1432,7 +1432,7 @@ mod tests {
             Mode::Dark,
             Contrast::High,
         ));
-        assert_eq!(hc_dark.cs.neutral.app_bg(), Color32::BLACK);
+        assert_eq!(hc_dark.cs.neutral.canvas, Color32::BLACK);
         assert_eq!(hc_dark.btn.secondary, SecondaryStyle::Bordered);
         assert_eq!(hc_dark.el().surface.border, SurfaceBorder::Hairline);
 
@@ -1441,7 +1441,7 @@ mod tests {
             Mode::Light,
             Contrast::High,
         ));
-        assert_eq!(hc_light.cs.neutral.app_bg(), Color32::WHITE);
+        assert_eq!(hc_light.cs.neutral.canvas, Color32::WHITE);
         assert_eq!(hc_light.btn.secondary, SecondaryStyle::Bordered);
         assert_eq!(hc_light.el().surface.border, SurfaceBorder::Hairline);
     }

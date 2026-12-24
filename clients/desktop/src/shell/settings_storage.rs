@@ -50,10 +50,10 @@ struct Inks {
 impl Inks {
     fn new(ds: &DesktopDs) -> Self {
         Self {
-            synced: ds.cs.accent().solid(),
-            added: ds.cs.warning().solid(),
-            freed: ds.cs.accent().solid().gamma_multiply(0.35),
-            over: ds.cs.danger().solid(),
+            synced: ds.cs.accent().solid,
+            added: ds.cs.warning().solid,
+            freed: ds.cs.accent().solid.gamma_multiply(0.35),
+            over: ds.cs.danger().solid,
         }
     }
 }
@@ -111,11 +111,11 @@ fn summary(ui: &mut Ui, t: &Theme, ds: &DesktopDs, inks: &Inks, usage: &UsageMet
             ui,
             &usage.local.readable,
             TypeRole::Title.font_id(),
-            ds.cs.neutral.text_high(),
+            ds.cs.neutral.text_primary,
         );
         let big_w = big.size().x;
         let big_pos = pos2(head.left() + pad, head.center().y - big.size().y / 2.0);
-        ui.painter().galley(big_pos, big, ds.cs.neutral.text_high());
+        ui.painter().galley(big_pos, big, ds.cs.neutral.text_primary);
         let (of, side, side_ink) = match &usage.data_cap {
             Some(cap) => {
                 let side = if usage.over_cap() {
@@ -123,17 +123,17 @@ fn summary(ui: &mut Ui, t: &Theme, ds: &DesktopDs, inks: &Inks, usage: &UsageMet
                 } else {
                     format!("{} free", bytes_to_human(cap.exact - usage.local.exact))
                 };
-                let ink = if usage.over_cap() { inks.over } else { ds.cs.muted_text };
+                let ink = if usage.over_cap() { inks.over } else { ds.cs.neutral.text_muted };
                 (format!("of {}", cap.readable), side, ink)
             }
-            None => ("used".into(), "Cap not loaded".into(), ds.cs.muted_text),
+            None => ("used".into(), "Cap not loaded".into(), ds.cs.neutral.text_muted),
         };
-        let of = text(ui, &of, TypeRole::Body.font_id(), ds.cs.muted_text);
+        let of = text(ui, &of, TypeRole::Body.font_id(), ds.cs.neutral.text_muted);
         let of_pos = pos2(
             big_pos.x + big_w + Space::Xs.pts(),
             big_pos.y + TypeRole::Title.size() - TypeRole::Body.size() - 1.0,
         );
-        ui.painter().galley(of_pos, of, ds.cs.muted_text);
+        ui.painter().galley(of_pos, of, ds.cs.neutral.text_muted);
         let side = text(ui, &side, TypeRole::Body.font_id(), side_ink);
         let side_pos = pos2(head.right() - pad - side.size().x, of_pos.y);
         ui.painter().galley(side_pos, side, side_ink);

@@ -2,11 +2,12 @@
 //! (`design_lab::kit::controls::segmented` via [`DesktopDs`]).
 
 use egui::{Response, Sense, Ui, vec2};
+use lb_ui::tokens::SurfaceGround;
 use workspace_rs::style::color::Theme;
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{ButtonSize, SurfaceGround},
+    kit::button::ButtonSize,
     kit::controls::{Ctl, segmented as ds_segmented},
 };
 

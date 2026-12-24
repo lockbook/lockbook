@@ -178,13 +178,13 @@ fn show_fuzzy_destination_palette(
 ) {
     use crate::components::ds::{
         self, DesktopDs,
-        kit::button::SurfaceGround,
         kit::elements::paint_icon_centered,
         kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
         kit::input::{InputSize, TextInput},
         kit::scroll::{Edge, Extent, ScrollView},
-        kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
     };
+    use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+    use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
     use crate::components::phosphor;
     use egui::{Color32, CornerRadius, Key, Modifiers, Sense, Stroke, StrokeKind, pos2, vec2};
 
@@ -440,24 +440,22 @@ fn show_fuzzy_destination_palette(
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                             if total_rows == 0 {
                                 let (r, _) = ui.allocate_exact_size(vec2(list_w, row_h), Sense::hover());
-                                let (sh, m) = prepare_custom(
+                                let sh = prepare_custom(
                                     ui.ctx(),
                                     "No matching folders",
-                                    TextRole::Ui.size(),
-                                    TextRole::Ui.line_height(),
+                                    TextRole::Body.size(),
+                                    TextRole::Body.line_height(),
                                     Weight::Regular,
-                                    ds.cs.muted_text,
                                     list_w - 16.0,
                                     1,
-                                    false,
                                     false,
                                 );
                                 paint_on_baseline(
                                     ui.painter(),
-                                    sh,
-                                    m,
+                                    &sh,
                                     r.left() + 8.0,
-                                    r.center().y + m.ascender_h * 0.5,
+                                    r.center().y + sh.metrics.ascender_h * 0.5,
+                                    ds.cs.neutral.text_muted,
                                 );
                             }
                             for (i, cand) in matched.iter().enumerate() {
@@ -474,7 +472,7 @@ fn show_fuzzy_destination_palette(
                                     ui.painter().rect_filled(
                                         r,
                                         CornerRadius::same(6),
-                                        ds.cs.accent().ui_bg(),
+                                        ds.cs.accent().tint_fill,
                                     );
                                 }
                                 let icon_center = pos2(r.left() + 16.0, r.center().y);
@@ -503,39 +501,37 @@ fn show_fuzzy_destination_palette(
                                     current_parent_id.is_some_and(|pref| pref == cand.id);
                                 let mut right_edge = r.right() - 10.0;
                                 if is_current_parent {
-                                    let (csh, cm) = prepare_custom(
+                                    let csh = prepare_custom(
                                         ui.ctx(),
                                         "Current",
-                                        TextRole::Kicker.size(),
-                                        TextRole::Kicker.line_height(),
+                                        TextRole::Caption.size(),
+                                        TextRole::Caption.line_height(),
                                         Weight::Strong,
-                                        if is_sel {
-                                            ds.cs.accent().text_low()
-                                        } else {
-                                            ds.cs.muted_text
-                                        },
                                         72.0,
                                         1,
                                         false,
-                                        false,
                                     );
-                                    let cw = cm.box_rect.width() + 10.0;
+                                    let cw = csh.width() + 10.0;
                                     let pill_r = egui::Rect::from_min_size(
                                         pos2(right_edge - cw, r.center().y - 9.0),
                                         vec2(cw, 18.0),
                                     );
                                     let pill_bg = if is_sel {
-                                        ds.cs.accent().ui_bg_hover()
+                                        ds.cs.accent().tint_hover
                                     } else {
-                                        ds.cs.neutral.ui_bg()
+                                        ds.cs.neutral.fill
                                     };
                                     ui.painter().rect_filled(pill_r, CornerRadius::same(4), pill_bg);
                                     paint_on_baseline(
                                         ui.painter(),
-                                        csh,
-                                        cm,
+                                        &csh,
                                         pill_r.left() + 5.0,
-                                        pill_r.center().y + cm.ascender_h * 0.5,
+                                        pill_r.center().y + csh.metrics.ascender_h * 0.5,
+                                        if is_sel {
+                                            ds.cs.accent().ink
+                                        } else {
+                                            ds.cs.neutral.text_muted
+                                        },
                                     );
                                     right_edge = pill_r.left() - 8.0;
                                 }
@@ -543,49 +539,45 @@ fn show_fuzzy_destination_palette(
                                     let max_trail = ((right_edge - r.left() - 96.0).min(list_w * 0.42))
                                         .max(0.0);
                                     if max_trail >= 40.0 {
-                                        let (t_sh, t_m) = prepare_custom(
+                                        let t_sh = prepare_custom(
                                             ui.ctx(),
                                             &cand.parent_trail,
                                             TextRole::Caption.size(),
                                             TextRole::Caption.line_height(),
                                             Weight::Regular,
-                                            ds.cs.muted_text,
                                             max_trail,
                                             1,
                                             false,
-                                            false,
                                         );
-                                        let tw = t_m.box_rect.width();
+                                        let tw = t_sh.width();
                                         paint_on_baseline(
                                             ui.painter(),
-                                            t_sh,
-                                            t_m,
+                                            &t_sh,
                                             right_edge - tw,
-                                            r.center().y + t_m.ascender_h * 0.5,
+                                            r.center().y + t_sh.metrics.ascender_h * 0.5,
+                                            ds.cs.neutral.text_muted,
                                         );
                                         right_edge -= tw + 8.0;
                                     }
                                 }
 
                                 let text_w = (right_edge - (r.left() + 30.0)).max(40.0);
-                                let (sh, m) = prepare_custom(
+                                let sh = prepare_custom(
                                     ui.ctx(),
                                     &cand.label,
-                                    TextRole::Ui.size(),
-                                    TextRole::Ui.line_height(),
+                                    TextRole::Body.size(),
+                                    TextRole::Body.line_height(),
                                     if is_sel { Weight::Strong } else { Weight::Regular },
-                                    ds.cs.neutral.text_high(),
                                     text_w,
                                     1,
-                                    false,
                                     false,
                                 );
                                 paint_on_baseline(
                                     ui.painter(),
-                                    sh,
-                                    m,
+                                    &sh,
                                     r.left() + 30.0,
-                                    r.center().y + m.ascender_h * 0.5,
+                                    r.center().y + sh.metrics.ascender_h * 0.5,
+                                    ds.cs.neutral.text_primary,
                                 );
 
                                 if resp.clicked() {
@@ -610,7 +602,7 @@ fn show_fuzzy_destination_palette(
                                     ui.painter().rect_filled(
                                         r,
                                         CornerRadius::same(6),
-                                        ds.cs.accent().ui_bg(),
+                                        ds.cs.accent().tint_fill,
                                     );
                                 }
                                 paint_icon_centered(
@@ -619,27 +611,25 @@ fn show_fuzzy_destination_palette(
                                     phosphor::FOLDER_PLUS,
                                     14.5,
                                     el.icon_style,
-                                    ds.cs.accent().solid(),
+                                    ds.cs.accent().solid,
                                 );
                                 let label = format!("New folder \"{new_name}\"");
-                                let (sh, m) = prepare_custom(
+                                let sh = prepare_custom(
                                     ui.ctx(),
                                     &label,
-                                    TextRole::Ui.size(),
-                                    TextRole::Ui.line_height(),
+                                    TextRole::Body.size(),
+                                    TextRole::Body.line_height(),
                                     Weight::Strong,
-                                    ds.cs.accent().text_low(),
                                     (list_w - 40.0).max(40.0),
                                     1,
-                                    false,
                                     false,
                                 );
                                 paint_on_baseline(
                                     ui.painter(),
-                                    sh,
-                                    m,
+                                    &sh,
                                     r.left() + 30.0,
-                                    r.center().y + m.ascender_h * 0.5,
+                                    r.center().y + sh.metrics.ascender_h * 0.5,
+                                    ds.cs.accent().ink,
                                 );
                                 if resp.clicked() {
                                     commit_new_folder = Some((parent, new_name.clone()));
@@ -662,7 +652,7 @@ fn show_fuzzy_destination_palette(
                     ui.painter().hline(
                         fsep.left()..=fsep.right(),
                         fsep.top() + 0.5,
-                        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                        Stroke::new(1.0, ds.cs.neutral.border_subtle),
                     );
                     let (foot_r, _) = ui.allocate_exact_size(vec2(foot_w, 28.0), Sense::hover());
                     let verb = if is_move { "Move" } else { "Save" };
@@ -671,24 +661,22 @@ fn show_fuzzy_destination_palette(
                         matched.len(),
                         if matched.len() == 1 { "" } else { "s" }
                     );
-                    let (fsh, fm) = prepare_custom(
+                    let fsh = prepare_custom(
                         ui.ctx(),
                         &footer_txt,
-                        TextRole::Kicker.size(),
-                        TextRole::Kicker.line_height(),
+                        TextRole::Caption.size(),
+                        TextRole::Caption.line_height(),
                         Weight::Regular,
-                        ds.cs.muted_text,
                         (foot_w - 4.0).max(60.0),
                         1,
-                        false,
                         false,
                     );
                     paint_on_baseline(
                         ui.painter(),
-                        fsh,
-                        fm,
+                        &fsh,
                         foot_r.left() + 2.0,
-                        foot_r.center().y + fm.ascender_h * 0.5,
+                        foot_r.center().y + fsh.metrics.ascender_h * 0.5,
+                        ds.cs.neutral.text_muted,
                     );
                 })
                 .response;

@@ -251,22 +251,22 @@ fn is_achromatic(c: Color32) -> bool {
 }
 
 /// Active visual contrast tier (`Standard` vs `High`).
-pub fn theme_contrast(ctx: &Context) -> crate::components::kit::color::Contrast {
+pub fn theme_contrast(ctx: &Context) -> lb_ui::tokens::Contrast {
     ctx.data(|d| {
-        d.get_temp::<crate::components::kit::color::Contrast>(Id::unique(THEME_CONTRAST_ID))
+        d.get_temp::<lb_ui::tokens::Contrast>(Id::unique(THEME_CONTRAST_ID))
             .unwrap_or_default()
     })
 }
 
 /// Persist active contrast preference in `ctx` so `DesktopDs::resolve` and
 /// `workspace_rs::Theme` derive Standard vs High-Contrast tokens immediately.
-pub fn set_theme_contrast(ctx: &Context, contrast: crate::components::kit::color::Contrast) {
+pub fn set_theme_contrast(ctx: &Context, contrast: lb_ui::tokens::Contrast) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(THEME_CONTRAST_ID), contrast));
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
 }
 
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
-    let high = theme_contrast(ctx) == crate::components::kit::color::Contrast::High;
+    let high = theme_contrast(ctx) == lb_ui::tokens::Contrast::High;
     let theme = theme_family(ctx).build(mode).with_high_contrast(high);
     if use_system_accent(ctx) {
         if let Some((light, dark)) = system_accent_colors(ctx) {

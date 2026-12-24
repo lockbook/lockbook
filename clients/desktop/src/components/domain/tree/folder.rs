@@ -63,7 +63,7 @@ pub fn show_delete_tree(
     let rad = el.corner.control_radius(32.0);
     let pin_top_r = rad.round() as u8;
     let corners = CornerRadius::same(pin_top_r);
-    let fill = ds.cs.neutral.app_bg();
+    let fill = ds.cs.neutral.canvas;
     let scroll_id = Id::unique("shell_delete_tree_scroll");
 
     ui.allocate_ui_with_layout(vec2(w, list_h), Layout::top_down(egui::Align::Min), |ui| {
@@ -102,7 +102,7 @@ pub fn show_delete_tree(
         ui.painter().rect_stroke(
             slot,
             corners,
-            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            Stroke::new(1.0, ds.cs.neutral.border_subtle),
             StrokeKind::Inside,
         );
     });

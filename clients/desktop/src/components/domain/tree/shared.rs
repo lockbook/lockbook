@@ -6,16 +6,16 @@ use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 
+use lb_ui::tokens::{Space, SurfaceGround, TextRole, Weight};
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::SurfaceGround,
     kit::controls::MenuEntry,
     kit::file_row::{FileRow, FileRowState},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::space::Space,
     kit::sticky::RowGeom,
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{LIST_PAD, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;
 use crate::shell::action::Action;
@@ -101,7 +101,7 @@ pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut 
     ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
         .extent(Extent::Fixed(view_h))
         .cross(full_w)
-        .ground(ds.cs.neutral.app_bg())
+        .ground(ds.cs.neutral.canvas)
         .edges(Edge::Open, Edge::Open)
         .tail(true)
         .row(single_h)
@@ -144,20 +144,24 @@ fn paint_sharer_heading(
     ui: &Ui, ds: &DesktopDs, title: &str, left: f32, top: f32, h: f32, max_w: f32,
 ) {
     let label = format!("FROM @{title}");
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &label,
-        crate::components::ds::kit::text::TextRole::Kicker.size(),
-        crate::components::ds::kit::text::TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         max_w,
         1,
         false,
-        false,
     );
     let baseline_y = top + h - Space::S8.pts();
-    paint_on_baseline(ui.painter(), sh, m, left + Space::S8.pts(), baseline_y);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        left + Space::S8.pts(),
+        baseline_y,
+        ds.cs.neutral.text_muted,
+    );
 }
 
 fn paint_shared_row(

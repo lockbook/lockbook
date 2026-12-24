@@ -9,14 +9,15 @@
 use egui::{CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lb::Uuid;
 use crate::shell::ws_compat::BrowseMode;
+use lb_ui::tokens::{Contrast, TextRole, Weight};
 use workspace_rs::tab::Destination;
 
 use crate::components::ds::{
     self, DesktopDs,
     kit::button::{ButtonSize, keyboard_focus_visible},
     kit::elements::{SelectionBorder, paint_icon_centered},
-    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
@@ -112,7 +113,7 @@ pub fn show_in_bar(
     ui.painter().vline(
         *right_x,
         (cy - 7.0)..=(cy + 7.0),
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
     );
     *right_x -= 6.0;
 
@@ -128,23 +129,20 @@ pub fn show_in_bar(
         let ease_t = ease_out_cubic(raw_t);
         seg_ease[i] = ease_t;
 
-        let (sh, m) = prepare_custom(
+        let sh = prepare_custom(
             ctx,
             mode.label(),
             TextRole::Caption.size(),
             TextRole::Caption.line_height(),
             Weight::Strong,
-            ds.cs.accent().text_high(),
             120.0,
             1,
             false,
-            false,
         );
         let expanded_w =
-            (EXPANDED_PAD_L + ICON_SIZE + ICON_LABEL_GAP + m.box_rect.width() + EXPANDED_PAD_R)
-                .ceil();
+            (EXPANDED_PAD_L + ICON_SIZE + ICON_LABEL_GAP + sh.width() + EXPANDED_PAD_R).ceil();
         seg_widths[i] = COLLAPSED_SEG_W + (expanded_w - COLLAPSED_SEG_W) * ease_t;
-        shaped_labels.push((sh, m));
+        shaped_labels.push(sh);
     }
 
     let inner_w: f32 = seg_widths.iter().sum();
@@ -156,12 +154,12 @@ pub fn show_in_bar(
     // Outer segmented track capsule (borderless surface fill in Standard; 1pt hairline in High Contrast).
     let track_corners = CornerRadius::same(outer_radius.round() as u8);
     ui.painter()
-        .rect_filled(track_r, track_corners, ds.cs.neutral.subtle_bg());
-    if ds.cs.contrast == crate::components::kit::color::Contrast::High {
+        .rect_filled(track_r, track_corners, ds.cs.neutral.subtle);
+    if ds.cs.contrast == Contrast::High {
         ui.painter().rect_stroke(
             track_r,
             track_corners,
-            Stroke::new(1.0, ds.cs.neutral.border()),
+            Stroke::new(1.0, ds.cs.neutral.border),
             StrokeKind::Inside,
         );
     }
@@ -191,11 +189,11 @@ pub fn show_in_bar(
 
     let cap_corners = CornerRadius::same(inner_radius.round() as u8);
     ui.painter()
-        .rect_filled(cap_rect, cap_corners, ds.cs.accent().ui_bg());
+        .rect_filled(cap_rect, cap_corners, ds.cs.accent().tint_fill);
     let cap_stroke = match el.selection_border {
         SelectionBorder::None => Stroke::NONE,
-        SelectionBorder::Subtle => Stroke::new(1.0, ds.cs.accent().border_subtle()),
-        SelectionBorder::Crisp => Stroke::new(1.0, ds.cs.accent().border()),
+        SelectionBorder::Subtle => Stroke::new(1.0, ds.cs.accent().border),
+        SelectionBorder::Crisp => Stroke::new(1.0, ds.cs.accent().border_strong),
     };
     if cap_stroke != Stroke::NONE {
         ui.painter()
@@ -203,7 +201,7 @@ pub fn show_in_bar(
     }
 
     // Interact & paint each segment's icon + smoothly fading label.
-    for (i, (mode, (sh, m))) in FolderViewMode::ALL
+    for (i, (mode, sh)) in FolderViewMode::ALL
         .into_iter()
         .zip(shaped_labels)
         .enumerate()
@@ -221,18 +219,18 @@ pub fn show_in_bar(
         }
         if !is_active && resp.hovered() {
             ui.painter()
-                .rect_filled(seg_r, cap_corners, ds.cs.neutral.ui_bg_hover());
+                .rect_filled(seg_r, cap_corners, ds.cs.neutral.fill_hover);
         }
         if resp.has_focus() && keyboard_focus_visible(ctx) {
             el.focus_ring.paint(ui.painter(), seg_r, inner_radius, &ds.cs);
         }
 
         let icon_ink = if is_active {
-            ds.cs.accent().text_high()
+            ds.cs.accent().ink
         } else if resp.hovered() {
-            ds.cs.neutral.text_high()
+            ds.cs.neutral.text_primary
         } else {
-            ds.cs.neutral.text_low()
+            ds.cs.neutral.text_secondary
         };
 
         // Smoothly interpolate icon center from centered (collapsed) to leading (expanded).
@@ -253,29 +251,13 @@ pub fn show_in_bar(
         if label_alpha > 0.01 {
             let label_x = expanded_cx + ICON_SIZE * 0.5 + ICON_LABEL_GAP;
             let clip_painter = ui.painter().with_clip_rect(seg_r);
-            if label_alpha > 0.99 {
-                paint_on_baseline(&clip_painter, sh, m, label_x, seg_r.center().y + m.ascender_h * 0.5);
-            } else {
-                let (faded_sh, faded_m) = prepare_custom(
-                    ctx,
-                    mode.label(),
-                    TextRole::Caption.size(),
-                    TextRole::Caption.line_height(),
-                    Weight::Strong,
-                    ds.cs.accent().text_high().gamma_multiply(label_alpha),
-                    120.0,
-                    1,
-                    false,
-                    false,
-                );
-                paint_on_baseline(
-                    &clip_painter,
-                    faded_sh,
-                    faded_m,
-                    label_x,
-                    seg_r.center().y + faded_m.ascender_h * 0.5,
-                );
-            }
+            paint_on_baseline(
+                &clip_painter,
+                &sh,
+                label_x,
+                seg_r.center().y + sh.metrics.ascender_h * 0.5,
+                ds.cs.accent().ink.gamma_multiply(label_alpha),
+            );
         }
 
         if !is_active {

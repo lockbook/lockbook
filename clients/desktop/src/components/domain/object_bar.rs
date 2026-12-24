@@ -21,13 +21,14 @@ use lb::model::meta::FileColor;
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::show::DocType;
 
+use lb_ui::tokens::{Contrast, Space as DsSpace, SurfaceGround, Weight};
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::file_icons::{FileIconVariant, paint_file_icon},
-    kit::space::Space as DsSpace,
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
@@ -118,11 +119,11 @@ pub fn show(
     };
 
     // Background + quiet bottom hairline separating chrome from canvas.
-    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.app_bg());
+    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.canvas);
     ui.painter().hline(
         rect.left()..=rect.right(),
         rect.bottom() - 0.5,
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
     );
 
     // Read document-level view state (Source / Outline) when viewing a file tab.
@@ -288,7 +289,7 @@ pub fn show(
         ui.painter().vline(
             right_x,
             (cy - 7.0)..=(cy + 7.0),
-            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
         );
         right_x -= 6.0;
     }
@@ -402,11 +403,11 @@ pub fn show(
 pub fn show_local_file(
     ui: &mut Ui, ds: &DesktopDs, rect: Rect, path: &std::path::Path, queue: &mut Vec<Action>,
 ) {
-    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.app_bg());
+    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.canvas);
     ui.painter().hline(
         rect.left()..=rect.right(),
         rect.bottom() - 0.5,
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
     );
 
     let h_pad = DsSpace::S12.pts();
@@ -468,40 +469,41 @@ pub fn show_local_file(
     let max_right = (right_x - 4.0).max(x + 40.0);
     let el = ds.el();
 
-    let (leaf_sh, leaf_m) = prepare_custom(
+    let leaf_sh = prepare_custom(
         ui.ctx(),
         &file_name,
         13.0,
         18.0,
         Weight::Strong,
-        ds.cs.neutral.text_high(),
         (max_right - x).max(40.0),
         1,
         false,
-        false,
     );
-    let leaf_w = leaf_m.box_rect.width();
+    let leaf_w = leaf_sh.width();
 
     if let Some(parent_str) = parent_display {
         let sep_w = 15.0;
         let avail_parent_w = (max_right - x - leaf_w - sep_w - 8.0).max(0.0);
         if avail_parent_w >= 48.0 {
-            let fitted_parent =
-                fit_local_parent_path(ui.ctx(), &parent_str, avail_parent_w, ds.cs.neutral.text_low());
-            let (par_sh, par_m) = prepare_custom(
+            let fitted_parent = fit_local_parent_path(ui.ctx(), &parent_str, avail_parent_w);
+            let par_sh = prepare_custom(
                 ui.ctx(),
                 &fitted_parent,
                 12.5,
                 18.0,
                 Weight::Regular,
-                ds.cs.neutral.text_low(),
                 avail_parent_w,
                 1,
                 false,
-                false,
             );
-            let par_w = par_m.box_rect.width().min(avail_parent_w);
-            paint_on_baseline(ui.painter(), par_sh, par_m, x, cy + par_m.ascender_h * 0.5);
+            let par_w = par_sh.width().min(avail_parent_w);
+            paint_on_baseline(
+                ui.painter(),
+                &par_sh,
+                x,
+                cy + par_sh.metrics.ascender_h * 0.5,
+                ds.cs.neutral.text_secondary,
+            );
             x += par_w;
 
             ds::kit::elements::paint_icon_centered(
@@ -510,35 +512,33 @@ pub fn show_local_file(
                 phosphor::CARET_RIGHT,
                 11.0,
                 el.icon_style,
-                ds.cs.muted_text,
+                ds.cs.neutral.text_muted,
             );
             x += sep_w;
         }
     }
 
     let rem_leaf_w = (max_right - x).max(24.0);
-    let (final_leaf_sh, final_leaf_m) = if leaf_w > rem_leaf_w {
+    let final_leaf_sh = if leaf_w > rem_leaf_w {
         prepare_custom(
             ui.ctx(),
             &file_name,
             13.0,
             18.0,
             Weight::Strong,
-            ds.cs.neutral.text_high(),
             rem_leaf_w,
             1,
             false,
-            false,
         )
     } else {
-        (leaf_sh, leaf_m)
+        leaf_sh
     };
     paint_on_baseline(
         ui.painter(),
-        final_leaf_sh,
-        final_leaf_m,
+        &final_leaf_sh,
         x,
-        cy + final_leaf_m.ascender_h * 0.5,
+        cy + final_leaf_sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
     );
 
     claim(ui, rect);
@@ -561,11 +561,9 @@ fn shorten_local_parent_path(parent: &std::path::Path, home: Option<&std::path::
 
 /// Start/middle-elide a local parent path so the immediate parent folder(s)
 /// remain legible when the Object Bar is narrow (e.g. `…/crates/lockbook-desktop/src`).
-fn fit_local_parent_path(ctx: &egui::Context, path: &str, max_w: f32, color: Color32) -> String {
+fn fit_local_parent_path(ctx: &egui::Context, path: &str, max_w: f32) -> String {
     let measure = |s: &str| -> f32 {
-        let (_, m) =
-            prepare_custom(ctx, s, 12.5, 18.0, Weight::Regular, color, f32::MAX, 1, false, false);
-        m.box_rect.width()
+        prepare_custom(ctx, s, 12.5, 18.0, Weight::Regular, f32::MAX, 1, false).width()
     };
     if measure(path) <= max_w {
         return path.to_owned();
@@ -623,19 +621,17 @@ fn paint_breadcrumbs(
                 BAR_BTN_H
             } else {
                 let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 22.0 } else { 0.0 };
-                let (_, m) = prepare_custom(
+                let sh = prepare_custom(
                     ui.ctx(),
                     &seg.label,
                     13.0,
                     18.0,
                     if seg.is_leaf { Weight::Strong } else { Weight::Regular },
-                    ds.cs.neutral.text_high(),
                     320.0,
                     1,
                     false,
-                    false,
                 );
-                icon_reserve + m.box_rect.width() + 12.0
+                icon_reserve + sh.width() + 12.0
             }
         };
         let total_w = |list: &[CrumbSeg]| -> f32 {
@@ -684,7 +680,7 @@ fn paint_breadcrumbs(
                 phosphor::CARET_RIGHT,
                 11.0,
                 el.icon_style,
-                ds.cs.muted_text,
+                ds.cs.neutral.text_muted,
             );
             x += sep_w;
         }
@@ -713,7 +709,7 @@ fn paint_breadcrumbs(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 let r = el.corner.control_radius(BAR_BTN_H).round() as u8;
                 ui.painter()
-                    .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
+                    .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.fill_hover);
             }
             ds::paint_lockbook_mark(ui, global_ds, pos2(pill_r.center().x, cy - 0.5), 18.0, false);
             ds::show_tooltip_below(ui.ctx(), ds, &resp, "Home", None);
@@ -804,20 +800,19 @@ fn paint_breadcrumbs(
         let pad_x = 6.0;
         let max_text_w = (rem - pad_x * 2.0 - icon_reserve).max(12.0);
         let weight = if seg.is_leaf { Weight::Strong } else { Weight::Regular };
-        let ink = if seg.is_leaf { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
-        let (sh, m) = prepare_custom(
+        let ink =
+            if seg.is_leaf { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary };
+        let sh = prepare_custom(
             ui.ctx(),
             &seg.label,
             13.0,
             18.0,
             weight,
-            ink,
             max_text_w,
             1,
             false,
-            false,
         );
-        let pill_w = (icon_reserve + m.box_rect.width() + pad_x * 2.0).min(rem);
+        let pill_w = (icon_reserve + sh.width() + pad_x * 2.0).min(rem);
         let pill_r = Rect::from_center_size(pos2(x + pill_w * 0.5, cy), vec2(pill_w, BAR_BTN_H));
         let resp = if clickable {
             ui.interact(pill_r, ui.scope_id().with(("obj_crumb", i, seg.id)), Sense::click())
@@ -828,7 +823,7 @@ fn paint_breadcrumbs(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             let r = el.corner.control_radius(BAR_BTN_H).round() as u8;
             ui.painter()
-                .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
+                .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.fill_hover);
         }
 
         let mut tx = pill_r.left() + pad_x;
@@ -842,11 +837,11 @@ fn paint_breadcrumbs(
                 glyph,
                 14.0,
                 el.icon_style,
-                ds.cs.neutral.text_low(),
+                ds.cs.neutral.text_secondary,
             );
             tx += icon_reserve;
         }
-        paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+        paint_on_baseline(ui.painter(), &sh, tx, cy + sh.metrics.ascender_h * 0.5, ink);
 
         if clickable {
             if seg.nav_archive {
@@ -925,8 +920,8 @@ fn resolve_share_trigger(live_peer_count: usize, collaborator_count: usize) -> S
 
 #[allow(dead_code)]
 fn avatar_colors(ds: &DesktopDs, name: &str) -> (Color32, Color32) {
-    let scale = ds.cs.scale(ds::peer_hue(name));
-    (scale.solid(), scale.on_solid)
+    let pal = ds.cs.hue(ds::peer_hue(name));
+    (pal.solid, pal.on_solid)
 }
 
 #[cfg(test)]
@@ -1450,19 +1445,17 @@ fn paint_popover_identity(
         display_file_name(&meta.name)
     };
 
-    let (title_sh, title_m) = prepare_custom(
+    let title_sh = prepare_custom(
         ui.ctx(),
         title_str,
         15.0,
         20.0,
         Weight::Strong,
-        ds.cs.neutral.text_high(),
         text_w,
         2,
         false,
-        false,
     );
-    let title_h = title_m.box_rect.height().max(20.0);
+    let title_h = title_sh.height().max(20.0);
 
     let subtitle = format_kind_privacy_subtitle(
         &meta.name,
@@ -1470,16 +1463,14 @@ fn paint_popover_identity(
         meta.is_root,
         !meta.people.is_empty(),
     );
-    let (sub_sh, sub_m) = prepare_custom(
+    let sub_sh = prepare_custom(
         ui.ctx(),
         &subtitle,
         12.0,
         16.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
         text_w,
         1,
-        false,
         false,
     );
 
@@ -1508,17 +1499,17 @@ fn paint_popover_identity(
     let tx = rect.left() + icon_col_w + icon_gap;
     paint_on_baseline(
         ui.painter(),
-        title_sh,
-        title_m,
+        &title_sh,
         tx,
-        rect.top() + title_m.first_baseline_offset,
+        rect.top() + title_sh.metrics.first_baseline_offset,
+        ds.cs.neutral.text_primary,
     );
     paint_on_baseline(
         ui.painter(),
-        sub_sh,
-        sub_m,
+        &sub_sh,
         tx,
-        rect.top() + title_h + 2.0 + sub_m.first_baseline_offset,
+        rect.top() + title_h + 2.0 + sub_sh.metrics.first_baseline_offset,
+        ds.cs.neutral.text_secondary,
     );
 
     // Quiet trailing `Copy link` icon button (`phosphor::LINK_SIMPLE`, copies `lb://<id>`).
@@ -1532,7 +1523,7 @@ fn paint_popover_identity(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let rad = el.corner.control_radius(copy_btn_sz).round() as u8;
         ui.painter()
-            .rect_filled(copy_r, CornerRadius::same(rad), ds.cs.neutral.ui_bg_hover());
+            .rect_filled(copy_r, CornerRadius::same(rad), ds.cs.neutral.fill_hover);
     }
     ds::kit::elements::paint_icon_centered(
         ui.painter(),
@@ -1540,7 +1531,11 @@ fn paint_popover_identity(
         phosphor::LINK_SIMPLE,
         15.0,
         el.icon_style,
-        if copy_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+        if copy_resp.hovered() {
+            ds.cs.neutral.text_primary
+        } else {
+            ds.cs.neutral.text_secondary
+        },
     );
     ds::show_tooltip(ui.ctx(), ds, &copy_resp, "Copy link", None);
     if copy_resp.clicked() {
@@ -1692,10 +1687,10 @@ fn build_stat_cells(meta: &ObjectMeta, stats: Option<&InfoStats>) -> (Vec<StatCe
 /// and Dark (`ui_bg` on `subtle_bg`) modes.
 fn popover_stat_bar_fill(ds: &DesktopDs) -> Color32 {
     let card_fill = ds.el().surface.card_fill(&ds.cs);
-    if card_fill == ds.cs.neutral.subtle_bg() {
-        ds.cs.neutral.ui_bg()
+    if card_fill == ds.cs.neutral.subtle {
+        ds.cs.neutral.fill
     } else {
-        ds.cs.neutral.subtle_bg()
+        ds.cs.neutral.subtle
     }
 }
 
@@ -1710,11 +1705,11 @@ fn paint_popover_stat_bar(
 
     ui.painter()
         .rect_filled(rect, corners, popover_stat_bar_fill(ds));
-    if ds.cs.contrast == ds::kit::color::Contrast::High {
+    if ds.cs.contrast == Contrast::High {
         ui.painter().rect_stroke(
             rect,
             corners,
-            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            Stroke::new(1.0, ds.cs.neutral.border_subtle),
             egui::StrokeKind::Inside,
         );
     }
@@ -1727,51 +1722,47 @@ fn paint_popover_stat_bar(
             ui.painter().vline(
                 col_left,
                 (rect.top() + 9.0)..=(rect.bottom() - 9.0),
-                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
             );
         }
         let pad_x = 8.0;
         let max_w = (col_w - pad_x * 2.0).max(24.0);
         let val_size = if cell.value.len() >= 9 { 12.5 } else { 14.0 };
-        let (vsh, vm) = prepare_custom(
+        let vsh = prepare_custom(
             ui.ctx(),
             &cell.value,
             val_size,
             18.0,
             Weight::Strong,
-            ds.cs.neutral.text_high(),
             max_w,
             1,
-            false,
             false,
         );
         let cx = col_left + col_w * 0.5;
         paint_on_baseline(
             ui.painter(),
-            vsh,
-            vm,
-            cx - vm.box_rect.width() * 0.5,
-            rect.top() + 8.0 + vm.first_baseline_offset,
+            &vsh,
+            cx - vsh.width() * 0.5,
+            rect.top() + 8.0 + vsh.metrics.first_baseline_offset,
+            ds.cs.neutral.text_primary,
         );
 
-        let (lsh, lm) = prepare_custom(
+        let lsh = prepare_custom(
             ui.ctx(),
             &cell.label,
             11.0,
             14.0,
             Weight::Regular,
-            ds.cs.neutral.text_low(),
             max_w,
             1,
-            false,
             false,
         );
         paint_on_baseline(
             ui.painter(),
-            lsh,
-            lm,
-            cx - lm.box_rect.width() * 0.5,
-            rect.top() + 28.0 + lm.first_baseline_offset,
+            &lsh,
+            cx - lsh.width() * 0.5,
+            rect.top() + 28.0 + lsh.metrics.first_baseline_offset,
+            ds.cs.neutral.text_secondary,
         );
     }
 
@@ -1787,19 +1778,23 @@ const KV_KEY_W: f32 = 74.0;
 fn allocate_kv_row(ui: &mut Ui, ds: &DesktopDs, inner_w: f32, key: &str) -> (Rect, Rect) {
     let (row, _) = ui.allocate_exact_size(vec2(inner_w, KV_ROW_H), Sense::hover());
     let cy = row.center().y;
-    let (ksh, km) = prepare_custom(
+    let ksh = prepare_custom(
         ui.ctx(),
         key,
         12.0,
         16.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
         KV_KEY_W - 6.0,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), ksh, km, row.left(), cy + km.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &ksh,
+        row.left(),
+        cy + ksh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_secondary,
+    );
     let val_rect = Rect::from_min_max(pos2(row.left() + KV_KEY_W, row.top()), row.max);
     (row, val_rect)
 }
@@ -1809,21 +1804,19 @@ fn paint_kv_trailing_action(
 ) -> (Rect, egui::Response) {
     let cy = val_rect.center().y;
     let el = ds.el();
-    let (_, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         label,
         12.5,
         16.0,
         Weight::Strong,
-        ds.cs.accent().text_low(),
         100.0,
         1,
-        false,
         false,
     );
     let chevron_w = 12.0;
     let pad_x = 4.0;
-    let btn_w = m.box_rect.width() + chevron_w + pad_x * 2.0;
+    let btn_w = sh.width() + chevron_w + pad_x * 2.0;
     let btn_rect = Rect::from_min_max(
         pos2(val_rect.right() - btn_w + pad_x, val_rect.top() + 2.0),
         pos2(val_rect.right() + pad_x, val_rect.bottom() - 2.0),
@@ -1832,31 +1825,15 @@ fn paint_kv_trailing_action(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
-            .rect_filled(btn_rect, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+            .rect_filled(btn_rect, CornerRadius::same(5), ds.cs.neutral.fill_hover);
     }
-    let ink = if resp.hovered() {
-        ds.cs.accent().text_high()
-    } else {
-        ds.cs.accent().text_low()
-    };
-    let (sh, m) = prepare_custom(
-        ui.ctx(),
-        label,
-        12.5,
-        16.0,
-        Weight::Strong,
-        ink,
-        100.0,
-        1,
-        false,
-        false,
-    );
+    let ink = ds.cs.accent().ink;
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
+        &sh,
         btn_rect.left() + pad_x,
-        cy + m.ascender_h * 0.5,
+        cy + sh.metrics.ascender_h * 0.5,
+        ink,
     );
     ds::kit::elements::paint_icon_centered(
         ui.painter(),
@@ -1917,19 +1894,17 @@ fn paint_popover_location_row(
 
     let (trail_display, copy_path) = format_location_trail(meta);
     let max_trail_w = (trail_right - val_rect.left()).max(24.0);
-    let (_, probe_m) = prepare_custom(
+    let tsh = prepare_custom(
         ui.ctx(),
         &trail_display,
         12.5,
         16.0,
         Weight::Regular,
-        ds.cs.neutral.text_high(),
         max_trail_w,
         1,
         false,
-        false,
     );
-    let pill_w = (probe_m.box_rect.width() + 8.0).min(max_trail_w + 4.0);
+    let pill_w = (tsh.width() + 8.0).min(max_trail_w + 4.0);
     let pill_r = Rect::from_min_max(
         pos2(val_rect.left() - 4.0, val_rect.top() + 2.0),
         pos2(val_rect.left() - 4.0 + pill_w, val_rect.bottom() - 2.0),
@@ -1938,21 +1913,15 @@ fn paint_popover_location_row(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
-            .rect_filled(pill_r, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+            .rect_filled(pill_r, CornerRadius::same(5), ds.cs.neutral.fill_hover);
     }
-    let (tsh, tm) = prepare_custom(
-        ui.ctx(),
-        &trail_display,
-        12.5,
-        16.0,
-        Weight::Regular,
-        ds.cs.neutral.text_high(),
-        max_trail_w,
-        1,
-        false,
-        false,
+    paint_on_baseline(
+        ui.painter(),
+        &tsh,
+        val_rect.left(),
+        cy + tsh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
     );
-    paint_on_baseline(ui.painter(), tsh, tm, val_rect.left(), cy + tm.ascender_h * 0.5);
     ds::show_tooltip(ui.ctx(), ds, &resp, &format!("Copy path · {copy_path}"), None);
     if resp.clicked() {
         queue.push(A::CopyText { text: copy_path, toast: "Path copied" });
@@ -1964,33 +1933,31 @@ fn paint_offline_avatar_circle(
 ) {
     ui.painter().circle_filled(center, radius + 1.5, ground);
     ui.painter()
-        .circle_filled(center, radius, ds.cs.neutral.ui_bg_hover());
+        .circle_filled(center, radius, ds.cs.neutral.fill_hover);
     ui.painter()
-        .circle_stroke(center, radius, Stroke::new(1.25, ds.cs.neutral.border()));
+        .circle_stroke(center, radius, Stroke::new(1.25, ds.cs.neutral.border));
     let initial: String = username
         .chars()
         .next()
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into());
     let font_sz = (radius * 1.15).max(8.5);
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &initial,
         font_sz,
         font_sz * 1.2,
         Weight::Strong,
-        ds.cs.neutral.text_low(),
         radius * 2.0,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
-        center.x - m.box_rect.width() * 0.5,
-        center.y + m.ascender_h * 0.5,
+        &sh,
+        center.x - sh.width() * 0.5,
+        center.y + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_secondary,
     );
 }
 
@@ -1999,29 +1966,27 @@ fn paint_overflow_avatar_circle(
 ) {
     ui.painter().circle_filled(center, radius + 1.5, ground);
     ui.painter()
-        .circle_filled(center, radius, ds.cs.neutral.ui_bg_hover());
+        .circle_filled(center, radius, ds.cs.neutral.fill_hover);
     ui.painter()
-        .circle_stroke(center, radius, Stroke::new(1.25, ds.cs.neutral.border()));
+        .circle_stroke(center, radius, Stroke::new(1.25, ds.cs.neutral.border));
     let label = format!("+{extra}");
     let font_sz = (radius * 0.92).max(8.0);
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &label,
         font_sz,
         font_sz * 1.2,
         Weight::Strong,
-        ds.cs.neutral.text_low(),
         radius * 2.4,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
-        center.x - m.box_rect.width() * 0.5,
-        center.y + m.ascender_h * 0.5,
+        &sh,
+        center.x - sh.width() * 0.5,
+        center.y + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_secondary,
     );
 }
 
@@ -2073,20 +2038,28 @@ fn paint_popover_sharing_row(
 
     let summary = format_collaborator_summary(&live_names, &offline_names);
     let summary_max_w = (left_max_x - text_x).max(20.0);
-    let summary_ink = if total > 0 { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
-    let (sum_sh, sum_m) = prepare_custom(
+    let summary_ink = if total > 0 {
+        ds.cs.neutral.text_primary
+    } else {
+        ds.cs.neutral.text_secondary
+    };
+    let sum_sh = prepare_custom(
         ui.ctx(),
         &summary,
         12.5,
         16.0,
         Weight::Regular,
-        summary_ink,
         summary_max_w,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), sum_sh, sum_m, text_x, cy + sum_m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &sum_sh,
+        text_x,
+        cy + sum_sh.metrics.ascender_h * 0.5,
+        summary_ink,
+    );
 
     if total > 0 {
         let left_rect = Rect::from_min_max(val_rect.min, pos2(left_max_x, val_rect.bottom()));
@@ -2129,7 +2102,7 @@ fn paint_popover_color_row(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let col = ds.cs.accent_scale(ds::accent_from_file_color(c)).solid();
+        let col = ds.cs.accent_palette(ds::accent_from_file_color(c)).solid;
         let is_explicit = meta.explicit_color == Some(c);
         let is_inherited =
             meta.explicit_color.is_none() && meta.resolved_color.is_some_and(|r| r.color == c);
@@ -2145,7 +2118,7 @@ fn paint_popover_color_row(
                 .circle_stroke(center, ring_r, Stroke::new(1.35, col.gamma_multiply(0.55)));
         } else if hovered {
             ui.painter()
-                .circle_stroke(center, ring_r, Stroke::new(1.2, ds.cs.neutral.border_hover()));
+                .circle_stroke(center, ring_r, Stroke::new(1.2, ds.cs.neutral.border_strong));
         }
 
         ds::show_tooltip(ui.ctx(), ds, &resp, ds::file_color_name(c), None);
@@ -2159,20 +2132,18 @@ fn paint_popover_color_row(
     let avail_right = (val_rect.right() - right_left).max(36.0);
 
     if meta.explicit_color.is_some() {
-        let (_, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             "Reset",
             12.0,
             16.0,
             Weight::Strong,
-            ds.cs.accent().text_low(),
             avail_right,
             1,
             false,
-            false,
         );
         let pad_x = 4.0;
-        let reset_w = m.box_rect.width() + pad_x * 2.0;
+        let reset_w = sh.width() + pad_x * 2.0;
         let reset_rect = Rect::from_min_max(
             pos2(val_rect.right() - reset_w + pad_x, val_rect.top() + 2.0),
             pos2(val_rect.right() + pad_x, val_rect.bottom() - 2.0),
@@ -2182,31 +2153,14 @@ fn paint_popover_color_row(
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter()
-                .rect_filled(reset_rect, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+                .rect_filled(reset_rect, CornerRadius::same(5), ds.cs.neutral.fill_hover);
         }
-        let ink = if resp.hovered() {
-            ds.cs.accent().text_high()
-        } else {
-            ds.cs.accent().text_low()
-        };
-        let (sh, m) = prepare_custom(
-            ui.ctx(),
-            "Reset",
-            12.0,
-            16.0,
-            Weight::Strong,
-            ink,
-            avail_right,
-            1,
-            false,
-            false,
-        );
         paint_on_baseline(
             ui.painter(),
-            sh,
-            m,
+            &sh,
             reset_rect.left() + pad_x,
-            cy + m.ascender_h * 0.5,
+            cy + sh.metrics.ascender_h * 0.5,
+            ds.cs.accent().ink,
         );
         let tip = match meta.color_source_name.as_deref() {
             Some(src) => format!("Inherit from {src}"),
@@ -2218,20 +2172,24 @@ fn paint_popover_color_row(
         }
     } else if let (Some(_), Some(src)) = (meta.resolved_color, meta.color_source_name.as_deref()) {
         let label = format!("From {src}");
-        let (sh, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             &label,
             11.5,
             15.0,
             Weight::Regular,
-            ds.cs.neutral.text_low(),
             avail_right,
             1,
             false,
-            false,
         );
-        let tx = (val_rect.right() - m.box_rect.width()).max(right_left);
-        paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+        let tx = (val_rect.right() - sh.width()).max(right_left);
+        paint_on_baseline(
+            ui.painter(),
+            &sh,
+            tx,
+            cy + sh.metrics.ascender_h * 0.5,
+            ds.cs.neutral.text_secondary,
+        );
         let prov_rect =
             Rect::from_min_max(pos2(tx, val_rect.top()), pos2(val_rect.right(), val_rect.bottom()));
         let resp = ui.interact(
@@ -2241,20 +2199,24 @@ fn paint_popover_color_row(
         );
         ds::show_tooltip(ui.ctx(), ds, &resp, &format!("Inherited from {src}"), None);
     } else {
-        let (sh, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             "Default",
             11.5,
             15.0,
             Weight::Regular,
-            ds.cs.muted_text,
             avail_right,
             1,
             false,
-            false,
         );
-        let tx = (val_rect.right() - m.box_rect.width()).max(right_left);
-        paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+        let tx = (val_rect.right() - sh.width()).max(right_left);
+        paint_on_baseline(
+            ui.painter(),
+            &sh,
+            tx,
+            cy + sh.metrics.ascender_h * 0.5,
+            ds.cs.neutral.text_muted,
+        );
     }
 }
 
@@ -2264,19 +2226,23 @@ fn paint_popover_updated_row(
     let (_, val_rect) = allocate_kv_row(ui, ds, inner_w, "Updated");
     let cy = val_rect.center().y;
     let value = format_updated_row_value(&meta.updated_relative, &meta.last_modified_by);
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &value,
         12.5,
         16.0,
         Weight::Regular,
-        ds.cs.neutral.text_high(),
         val_rect.width(),
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), sh, m, val_rect.left(), cy + m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        val_rect.left(),
+        cy + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_primary,
+    );
     if let Some(exact) = format_exact_local_timestamp(meta.last_modified_ms) {
         let resp = ui.interact(
             val_rect,
@@ -3125,19 +3091,19 @@ mod tests {
 
     #[test]
     fn avatar_color_uses_canonical_username_color_hue() {
-        use crate::components::ds::kit::color::{ColorSystem, Hue, ThemeSeed};
+        use lb_ui::tokens::{ColorSystem, Hue, ThemeSeed};
         use workspace_rs::theme::palette_v2::{Mode, username_color};
 
         let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
         for name in ["travis", "parth", "smail", "adam", "alice", "bob"] {
-            let expected = ds.cs.scale(Hue::from_palette(username_color(name))).solid();
+            let expected = ds.cs.hue(Hue::from_palette(username_color(name))).solid;
             assert_eq!(avatar_color(&ds, name), expected);
         }
     }
 
     #[test]
     fn avatar_initial_ink_uses_on_solid_for_high_contrast_on_yellow() {
-        use crate::components::ds::kit::color::{ColorSystem, Hue, ThemeSeed};
+        use lb_ui::tokens::{ColorSystem, Hue, ThemeSeed};
         use workspace_rs::theme::palette_v2::Mode;
 
         // Find a username that hashes to `Hue::Yellow` so we test the exact S2 failure case.
@@ -3149,10 +3115,10 @@ mod tests {
         for mode in [Mode::Dark, Mode::Light] {
             let ds =
                 DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), mode));
-            let scale = ds.cs.scale(Hue::Yellow);
+            let pal = ds.cs.hue(Hue::Yellow);
             let (bg, fg) = avatar_colors(&ds, &yellow_user);
-            assert_eq!(bg, scale.solid());
-            assert_eq!(fg, scale.on_solid);
+            assert_eq!(bg, pal.solid);
+            assert_eq!(fg, pal.on_solid);
             assert_ne!(
                 fg,
                 Color32::WHITE,
@@ -3194,8 +3160,8 @@ mod tests {
 
     #[test]
     fn inline_rename_click_away_and_escape_surrender_focus_immediately() {
-        use crate::components::ds::kit::color::{ColorSystem, ThemeSeed};
         use crate::shell::InlineRenameState;
+        use lb_ui::tokens::{ColorSystem, ThemeSeed};
         use workspace_rs::theme::palette_v2::{Mode, Theme, ThemeExt};
 
         let ctx = egui::Context::default();
@@ -3322,7 +3288,7 @@ mod tests {
         let shortened = shorten_local_parent_path(deep, Some(home));
         assert_eq!(shortened, "~/Code/lockbook/clients/desktop/src");
 
-        let fitted = fit_local_parent_path(&ctx, &shortened, 150.0, Color32::WHITE);
+        let fitted = fit_local_parent_path(&ctx, &shortened, 150.0);
         assert!(
             fitted.ends_with("/src") && fitted.contains('…'),
             "narrow local path must start/middle-elide while keeping leaf folder, got {fitted:?}"
@@ -3331,7 +3297,7 @@ mod tests {
 
     #[test]
     fn popover_stat_bar_fill_steps_off_card_fill_in_light_dark_and_high_contrast() {
-        use crate::components::kit::color::{ColorSystem, Contrast, ThemeSeed};
+        use lb_ui::tokens::{ColorSystem, Contrast, ThemeSeed};
         use workspace_rs::theme::palette_v2::Mode;
 
         for (mode, mode_name) in [(Mode::Dark, "Dark"), (Mode::Light, "Light")] {

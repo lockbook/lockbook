@@ -89,7 +89,7 @@ pub struct Settings {
     pub use_system_accent: bool,
     /// Visual contrast tier (`Standard` = borderless tonal plates; `High` = OLED poles + `1pt` borders).
     #[serde(default)]
-    pub contrast: crate::components::kit::color::Contrast,
+    pub contrast: lb_ui::tokens::Contrast,
     pub sidebar_usage: bool,
     pub collapsed_sidebar: CollapsedSidebarStyle,
     /// Open local file links in threads inside Lockbook tabs instead of handing off to the OS.
@@ -179,7 +179,7 @@ impl Default for Settings {
             theme_family: ThemeFamily::default(),
             theme_accent: None,
             use_system_accent: false,
-            contrast: crate::components::kit::color::Contrast::Standard,
+            contrast: lb_ui::tokens::Contrast::Standard,
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
             prefer_in_app_local_files: false,

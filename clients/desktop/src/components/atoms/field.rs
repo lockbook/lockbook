@@ -6,11 +6,11 @@
 //! centering, `InputFrame` × `InputFocus` rings, and DS clear/password/completion slots.
 
 use egui::{Color32, Id, Response, Ui};
+use lb_ui::tokens::SurfaceGround;
 use workspace_rs::style::color::Theme;
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::SurfaceGround,
     kit::input::{InputSize, TextInput},
 };
 

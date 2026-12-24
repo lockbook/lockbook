@@ -1,6 +1,6 @@
 //! Sidebar sync footer (`F1 · QuietAtRest`) & anchored Sync Popover built on
 //! Lockbook's Design System (`kit::feedback`, `kit::button`, `kit::overlays`,
-//! `kit::text`, `kit::surface`).
+//! `lb_ui::tokens`).
 //!
 //! Usage bar stays inside the popover while healthy and surfaces above the
 //! footer automatically when capacity passes [`BAR_WARN_FRAC`] (70%).
@@ -8,6 +8,7 @@
 use egui::{Align2, Area, Color32, Id, Key, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
 use lb::model::api::FREE_TIER_USAGE_SIZE;
 use lb::subscribers::status::Status;
+use lb_ui::tokens::{Ink, Space, SurfaceGround, TextRole, Weight};
 
 use crate::components::ds::{
     self, DesktopDs,
@@ -15,9 +16,9 @@ use crate::components::ds::{
     kit::feedback::{
         Badge, StatusTone, paint_progress_bar, paint_spinner, paint_status_dot, progress_bar,
     },
-    kit::space::{Space, vgap},
-    kit::surface::hairline,
-    kit::text::{Ink, TextRole, Weight, paint_custom, paint_on_baseline, paint_role, prepare_custom},
+};
+use crate::components::foundation::text_paint::{
+    paint_custom, paint_on_baseline, paint_role, prepare_custom,
 };
 use crate::components::{phosphor, ui_width};
 
@@ -401,7 +402,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     ui.painter().hline(
         footer_rect.left()..=footer_rect.right(),
         footer_rect.top() + 0.5,
-        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+        Stroke::new(1.0, ds.cs.neutral.border_subtle),
     );
 
     // Inline capacity bar only surfaces above 70% or out-of-space.
@@ -445,9 +446,9 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         SyncIndicator::Synced | SyncIndicator::Pending | SyncIndicator::Syncing => {
             if hov_t > 0.01 {
                 let hover_base = match ds.sidebar_ground() {
-                    ds::kit::button::SurfaceGround::Canvas => ds.cs.neutral.subtle_bg(),
-                    ds::kit::button::SurfaceGround::Chrome => ds.cs.neutral.ui_bg(),
-                    ds::kit::button::SurfaceGround::Tinted => ds.cs.accent().ui_bg(),
+                    SurfaceGround::Canvas => ds.cs.neutral.subtle,
+                    SurfaceGround::Chrome | SurfaceGround::Elevated => ds.cs.neutral.fill,
+                    SurfaceGround::Tinted => ds.cs.accent().tint_fill,
                 };
                 hover_base.gamma_multiply(hov_t)
             } else {
@@ -468,8 +469,8 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             pos2(x + 5.0, cy),
             4.75,
             now,
-            ds.cs.success().solid(),
-            ds.cs.neutral.border_subtle(),
+            ds.cs.success().solid,
+            ds.cs.neutral.border_subtle,
         );
         x += 17.0;
     } else {
@@ -481,7 +482,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         let dot_center = pos2(x + 3.5, cy);
         if raw == SyncIndicator::Synced {
             ui.painter()
-                .circle_filled(dot_center, 3.25, ds.cs.muted_text);
+                .circle_filled(dot_center, 3.25, ds.cs.neutral.text_muted);
         } else {
             paint_status_dot(ui.painter(), dot_center, 3.25, &ds.cs, dot_tone, ring, None);
         }
@@ -494,24 +495,22 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             StatusTone::Danger.ink(&ds.cs)
         }
         SyncIndicator::Synced | SyncIndicator::Pending | SyncIndicator::Syncing => {
-            if hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() }
+            if hot { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_secondary }
         }
     };
     let msg_max = (status_rect.right() - 6.0 - x).max(0.0);
     if msg_max > 8.0 {
-        let (sh, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             &message,
             ButtonSize::Compact.font_size(),
             ButtonSize::Compact.line_height(),
             Weight::Regular,
-            msg_ink,
             msg_max,
             1,
             false,
-            false,
         );
-        paint_on_baseline(ui.painter(), sh, m, x, cy + m.ascender_h * 0.5);
+        paint_on_baseline(ui.painter(), &sh, x, cy + sh.metrics.ascender_h * 0.5, msg_ink);
     }
 
     if !app.sync_footer.popover_open {
@@ -627,8 +626,8 @@ fn show_sync_popover(
                                 mr.center(),
                                 5.5,
                                 now,
-                                ds.cs.success().solid(),
-                                ds.cs.neutral.border_subtle(),
+                                ds.cs.success().solid,
+                                ds.cs.neutral.border_subtle,
                             );
                         } else {
                             let ring = matches!(
@@ -653,7 +652,7 @@ fn show_sync_popover(
                             paint_role(
                                 ui,
                                 &ds.cs,
-                                TextRole::Ui,
+                                TextRole::Body,
                                 Ink::Primary,
                                 Some(Weight::Strong),
                                 message,
@@ -671,34 +670,35 @@ fn show_sync_popover(
                                 tw,
                                 2,
                                 false,
-                                false,
-                                false,
                             );
                         });
                     });
 
-                    vgap(ui, Space::S12);
-                    hairline(ui, &ds.cs, w_in);
-                    vgap(ui, Space::S12);
+                    ui.add_space(Space::S12.pts());
+                    let (hr, _) = ui.allocate_exact_size(vec2(w_in, 1.0), Sense::hover());
+                    ui.painter().hline(
+                        hr.left()..=hr.right(),
+                        hr.center().y,
+                        lb_ui::tokens::hairline(&ds.cs),
+                    );
+                    ui.add_space(Space::S12.pts());
 
                     // Storage bar (always shown inside popover).
                     if let Some((used, cap, frac)) = usage_info {
                         let pct = (*frac * 100.0).round().clamp(0.0, 100.0) as i32;
                         let usage_label = format!("{used} / {cap} ({pct}%)");
-                        let (_, usage_m) = prepare_custom(
+                        let usage_sh = prepare_custom(
                             ui.ctx(),
                             &usage_label,
-                            TextRole::Code.size(),
-                            TextRole::Code.line_height(),
+                            TextRole::Mono.size(),
+                            TextRole::Mono.line_height(),
                             Weight::Regular,
-                            Ink::Primary.resolve(&ds.cs),
                             w_in,
                             1,
                             true,
-                            false,
                         );
                         let inline_max = (w_in - 64.0).max(0.0);
-                        if usage_m.box_rect.width() <= inline_max {
+                        if usage_sh.width() <= inline_max {
                             ui.horizontal(|ui| {
                                 ui.set_width(w_in);
                                 paint_custom(
@@ -711,8 +711,6 @@ fn show_sync_popover(
                                     60.0,
                                     1,
                                     false,
-                                    false,
-                                    false,
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -720,7 +718,7 @@ fn show_sync_popover(
                                         paint_role(
                                             ui,
                                             &ds.cs,
-                                            TextRole::Code,
+                                            TextRole::Mono,
                                             Ink::Primary,
                                             None,
                                             &usage_label,
@@ -741,14 +739,12 @@ fn show_sync_popover(
                                 w_in,
                                 1,
                                 false,
-                                false,
-                                false,
                             );
                             ui.add_space(2.0);
                             paint_role(
                                 ui,
                                 &ds.cs,
-                                TextRole::Code,
+                                TextRole::Mono,
                                 Ink::Primary,
                                 None,
                                 &usage_label,
@@ -756,11 +752,11 @@ fn show_sync_popover(
                                 1,
                             );
                         }
-                        vgap(ui, Space::S8);
+                        ui.add_space(Space::S8.pts());
                         let tone_override =
                             (raw == SyncIndicator::OutOfSpace).then_some(StatusTone::Danger);
                         progress_bar(ui, &ds.cs, ds.feedback, w_in, Some(*frac), tone_override, true);
-                        vgap(ui, Space::S12);
+                        ui.add_space(Space::S12.pts());
                     }
 
                     // Account + plan badge.
@@ -777,8 +773,6 @@ fn show_sync_popover(
                             (w_in - 60.0).max(80.0),
                             1,
                             false,
-                            false,
-                            false,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             Badge::new(if tier_free { "FREE" } else { "PRO" })
@@ -790,7 +784,7 @@ fn show_sync_popover(
                         });
                     });
 
-                    vgap(ui, Space::S12);
+                    ui.add_space(Space::S12.pts());
 
                     // Action row: Sync now (+ Upgrade when free & out-of-space).
                     ui.horizontal(|ui| {
@@ -806,7 +800,7 @@ fn show_sync_popover(
                         )
                         .style(ds.btn)
                         .size(ButtonSize::Compact)
-                        .ground(ds::kit::button::SurfaceGround::Canvas)
+                        .ground(SurfaceGround::Canvas)
                         .icon(phosphor::ARROWS_CLOCKWISE)
                         .loading(spinning)
                         .min_width(sync_w)

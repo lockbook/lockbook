@@ -1,5 +1,5 @@
 //! Settings-style form primitives backed by Lockbook's Design System (`DesktopDs`
-//! + `kit::controls::{switch, checkbox}`, `kit::surface`, and `kit::text`).
+//! + `kit::controls::{switch, checkbox}` and `lb_ui::tokens`).
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -7,12 +7,13 @@ use egui::{
     TextFormat, Ui, pos2, vec2,
 };
 
+use lb_ui::tokens::{Ink, SurfaceGround, TextRole, Weight};
+
 use crate::components::ds::{
     DesktopDs,
-    kit::button::SurfaceGround,
     kit::controls::{CheckState, Ctl, checkbox, switch},
-    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
 use crate::components::foundation::chrome::control_height;
 use crate::components::foundation::color::Theme;
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
@@ -95,7 +96,7 @@ pub fn form_group(ui: &mut Ui, _t: &Theme, add: impl FnOnce(&mut Ui)) -> Respons
         .response;
     let rect = resp.rect;
     let card_fill = el.surface.card_fill(&ds.cs);
-    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle);
     let mut shapes = vec![
         el.surface.shadow_shape(rect, radius, &ds.cs),
         Shape::rect_filled(rect, corners, card_fill),
@@ -112,20 +113,24 @@ pub fn section_label(ui: &mut Ui, _t: &Theme, title: &str) {
     let ds = DesktopDs::resolve(ui.ctx());
     let upper = title.to_ascii_uppercase();
     let max_w = ui_width(ui).max(40.0);
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &upper,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.muted_text,
         max_w,
         1,
         false,
-        false,
     );
     let (rect, _) = ui.allocate_exact_size(vec2(max_w, 16.0), egui::Sense::hover());
-    paint_on_baseline(ui.painter(), sh, m, rect.left(), rect.center().y + m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &sh,
+        rect.left(),
+        rect.center().y + sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
+    );
     ui.add(Spacer::new(Space::Xs));
 }
 
@@ -208,8 +213,8 @@ fn form_row_inner(
     let trail_left = if trail_used.width() > 0.0 { trail_used.left() } else { mid_left + mid_w };
     let label_w = (trail_left - mid_left - Space::Xs.pts()).max(Space::Xl.pts() * 2.0);
 
-    let label_ink = ds.cs.neutral.text_high();
-    let detail_ink = ds.cs.muted_text;
+    let label_ink = ds.cs.neutral.text_primary;
+    let detail_ink = ds.cs.neutral.text_muted;
     let label_g = layout_form_text(ui, label, TypeRole::Body.font_id(), label_ink, label_w);
     let detail_g = detail.map(|d| {
         layout_form_text(
@@ -257,7 +262,7 @@ fn form_row_inner(
 pub fn form_value(ui: &mut Ui, t: &Theme, label: &str, value: &str) {
     let ds = DesktopDs::resolve(ui.ctx());
     form_row(ui, t, label, |ui| {
-        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Secondary, None, value, 320.0, 1);
+        paint_role(ui, &ds.cs, TextRole::Body, Ink::Secondary, None, value, 320.0, 1);
     });
 }
 
@@ -328,7 +333,7 @@ pub fn ack_row(ui: &mut Ui, _t: &Theme, label: &str, on: &mut bool) {
             }
             let r = ui
                 .scope(|ui| {
-                    paint_role(ui, &ds.cs, TextRole::Ui, Ink::Primary, None, label, text_w, 4);
+                    paint_role(ui, &ds.cs, TextRole::Body, Ink::Primary, None, label, text_w, 4);
                 })
                 .response;
             if ui

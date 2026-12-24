@@ -20,13 +20,14 @@ use egui::{
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
-use super::button::{
-    AnimChannel, Button, ButtonSize, ButtonStyle, SurfaceGround, activated, lerp_color,
+use lb_ui::tokens::{
+    ColorSystem, Hue, HuePalette, Ink, Space, SurfaceGround, TextRole, Weight, lerp_color,
 };
-use super::color::{ColorSystem, Hue, Scale12};
+
+use crate::components::foundation::text_paint::{paint_on_baseline, paint_role, prepare_custom};
+
+use super::button::{AnimChannel, Button, ButtonSize, ButtonStyle, activated};
 use super::elements::{DesignElements, MotionAttack, paint_icon_centered};
-use super::space::{Space, vgap};
-use super::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom};
 
 // ---------------------------------------------------------------------------
 // 1. Semantic tone & style options
@@ -59,59 +60,53 @@ impl StatusTone {
         }
     }
 
-    pub fn scale(self, cs: &ColorSystem) -> Scale12 {
+    pub fn palette(self, cs: &ColorSystem) -> Option<HuePalette> {
         match self {
-            Self::Neutral => cs.neutral,
-            Self::Accent => cs.accent(),
-            Self::Info => cs.scale(Hue::Blue),
-            Self::Success => cs.success(),
-            Self::Warning => cs.warning(),
-            Self::Danger => cs.danger(),
+            Self::Neutral => None,
+            Self::Accent => Some(cs.accent()),
+            Self::Info => Some(cs.hue(Hue::Blue)),
+            Self::Success => Some(cs.success()),
+            Self::Warning => Some(cs.warning()),
+            Self::Danger => Some(cs.danger()),
         }
     }
 
     /// Vivid solid fill (step 9) for dots, bars, and solid badges.
     pub fn solid(self, cs: &ColorSystem) -> Color32 {
-        match self {
-            Self::Neutral => cs.neutral.text_low(),
-            _ => self.scale(cs).solid(),
-        }
+        self.palette(cs)
+            .map_or(cs.neutral.text_secondary, |p| p.solid)
     }
 
     /// Legible ink on canvas / tinted backgrounds (step 11).
     pub fn ink(self, cs: &ColorSystem) -> Color32 {
-        match self {
-            Self::Neutral => cs.neutral.text_low(),
-            _ => self.scale(cs).text_low(),
-        }
+        self.palette(cs)
+            .map_or(cs.neutral.text_secondary, |p| p.ink)
     }
 
     /// Soft tinted surface (step 3) for badges and icon wells.
     pub fn tint_bg(self, cs: &ColorSystem) -> Color32 {
-        self.scale(cs).ui_bg()
+        self.palette(cs).map_or(cs.neutral.fill, |p| p.tint_fill)
     }
 
     /// Subtle background wash (step 2) for inline callouts.
     pub fn soft_bg(self, cs: &ColorSystem) -> Color32 {
-        self.scale(cs).subtle_bg()
+        self.palette(cs).map_or(cs.neutral.subtle, |p| p.tint_bg)
     }
 
     /// Quiet semantic border (step 6).
     pub fn border_subtle(self, cs: &ColorSystem) -> Color32 {
-        self.scale(cs).border_subtle()
+        self.palette(cs)
+            .map_or(cs.neutral.border_subtle, |p| p.border)
     }
 
     /// Stronger semantic border (step 7) for outlined badges.
     pub fn border(self, cs: &ColorSystem) -> Color32 {
-        self.scale(cs).border()
+        self.palette(cs).map_or(cs.neutral.border, |p| p.border)
     }
 
     /// Ink paired with [`Self::solid`].
     pub fn on_solid(self, cs: &ColorSystem) -> Color32 {
-        match self {
-            Self::Neutral => cs.neutral.app_bg(),
-            _ => self.scale(cs).on_solid,
-        }
+        self.palette(cs).map_or(cs.neutral.canvas, |p| p.on_solid)
     }
 
     /// Default Phosphor glyph pairing shape with color.
@@ -456,7 +451,7 @@ impl<'a> Badge<'a> {
         20.0
     }
 
-    pub fn measure_width(&self, ui: &Ui, cs: &ColorSystem) -> f32 {
+    pub fn measure_width(&self, ui: &Ui, _cs: &ColorSystem) -> f32 {
         let pad_x = if self.pill { 8.0 } else { 6.0 };
         let lead_w = match self.lead {
             BadgeLead::None => 0.0,
@@ -465,37 +460,25 @@ impl<'a> Badge<'a> {
         };
         let close_w = if self.dismiss_id.is_some() { 14.0 } else { 0.0 };
         let font_size = if self.mono { 11.0 } else { 11.5 };
-        let (_, lbl_m) = prepare_custom(
+        let lbl_sh = prepare_custom(
             ui.ctx(),
             self.label,
             font_size,
             14.0,
             Weight::Strong,
-            cs.neutral.text_high(),
             240.0,
             1,
             self.mono,
-            false,
         );
         let meta_w = self
             .meta
             .map(|m| {
-                let (_, mm) = prepare_custom(
-                    ui.ctx(),
-                    m,
-                    11.0,
-                    14.0,
-                    Weight::Regular,
-                    cs.neutral.text_low(),
-                    80.0,
-                    1,
-                    true,
-                    false,
-                );
-                5.0 + mm.box_rect.width()
+                let mm =
+                    prepare_custom(ui.ctx(), m, 11.0, 14.0, Weight::Regular, 80.0, 1, true);
+                5.0 + mm.width()
             })
             .unwrap_or(0.0);
-        (pad_x * 2.0 + lead_w + lbl_m.box_rect.width() + meta_w + close_w).ceil()
+        (pad_x * 2.0 + lead_w + lbl_sh.width() + meta_w + close_w).ceil()
     }
 
     pub fn show(self, ui: &mut Ui, cs: &ColorSystem, el: DesignElements) -> BadgeResponse {
@@ -530,27 +513,25 @@ impl<'a> Badge<'a> {
         };
 
         let font_size = if self.mono { 11.0 } else { 11.5 };
-        let (lbl_sh, lbl_m) = prepare_custom(
+        let lbl_sh = prepare_custom(
             ui.ctx(),
             self.label,
             font_size,
             14.0,
             Weight::Strong,
-            ink,
             240.0,
             1,
             self.mono,
-            false,
         );
-        let meta_shaped = self.meta.map(|m| {
-            prepare_custom(ui.ctx(), m, 11.0, 14.0, Weight::Regular, meta_ink, 80.0, 1, true, false)
-        });
+        let meta_shaped = self
+            .meta
+            .map(|m| prepare_custom(ui.ctx(), m, 11.0, 14.0, Weight::Regular, 80.0, 1, true));
         let meta_w = meta_shaped
             .as_ref()
-            .map(|(_, m)| 5.0 + m.box_rect.width())
+            .map(|m| 5.0 + m.width())
             .unwrap_or(0.0);
 
-        let total_w = (pad_x * 2.0 + lead_w + lbl_m.box_rect.width() + meta_w + close_w).ceil();
+        let total_w = (pad_x * 2.0 + lead_w + lbl_sh.width() + meta_w + close_w).ceil();
         let (rect, response) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
 
         let radius = if self.pill { h * 0.5 } else { el.corner.control_radius(h).min(6.0) };
@@ -584,12 +565,12 @@ impl<'a> Badge<'a> {
             }
         }
 
-        paint_on_baseline(painter, lbl_sh, lbl_m, x, cy + lbl_m.ascender_h * 0.5);
-        x += lbl_m.box_rect.width();
+        paint_on_baseline(painter, &lbl_sh, x, cy + lbl_sh.metrics.ascender_h * 0.5, ink);
+        x += lbl_sh.width();
 
-        if let Some((m_sh, m_m)) = meta_shaped {
+        if let Some(m_sh) = &meta_shaped {
             x += 5.0;
-            paint_on_baseline(painter, m_sh, m_m, x, cy + m_m.ascender_h * 0.5);
+            paint_on_baseline(painter, m_sh, x, cy + m_sh.metrics.ascender_h * 0.5, meta_ink);
         }
 
         let mut dismissed = false;
@@ -677,7 +658,7 @@ pub fn paint_progress_bar_animated(
     let cr = CornerRadius::same(r.round() as u8);
     let painter = ui.painter();
 
-    painter.rect_filled(rect, cr, cs.neutral.ui_bg_active());
+    painter.rect_filled(rect, cr, cs.neutral.fill_active);
 
     match fraction {
         Some(raw) => {
@@ -832,7 +813,7 @@ pub fn paint_usage_bar(
     let cr = CornerRadius::same(r.round() as u8);
     let painter = ui.painter();
 
-    painter.rect_filled(track, cr, cs.neutral.ui_bg_active());
+    painter.rect_filled(track, cr, cs.neutral.fill_active);
 
     let gap = if fb.progress_shape == ProgressShape::Segmented { 2.0 } else { 0.0 };
     let rects = layout_usage_segments(track, segments, gap);
@@ -862,7 +843,7 @@ pub fn paint_usage_bar(
             painter.vline(
                 cx,
                 (track.top() - 3.0)..=(track.bottom() + 3.0),
-                Stroke::new(1.5, cs.neutral.text_high()),
+                Stroke::new(1.5, cs.neutral.text_primary),
             );
         }
     }
@@ -877,37 +858,33 @@ pub fn usage_legend(ui: &mut Ui, cs: &ColorSystem, width: f32, segments: &[Usage
 
     let mut shaped = Vec::with_capacity(segments.len());
     for seg in segments {
-        let (l_sh, l_m) = prepare_custom(
+        let l_sh = prepare_custom(
             ui.ctx(),
             seg.label,
             12.0,
             16.0,
             Weight::Regular,
-            cs.neutral.text_low(),
             160.0,
             1,
             false,
-            false,
         );
-        let (v_sh, v_m) = prepare_custom(
+        let v_sh = prepare_custom(
             ui.ctx(),
             seg.value,
             12.0,
             16.0,
             Weight::Strong,
-            cs.neutral.text_high(),
             100.0,
             1,
             true,
-            false,
         );
-        let item_w = swatch + gap + l_m.box_rect.width() + gap + v_m.box_rect.width();
-        shaped.push((seg.color(cs), l_sh, l_m, v_sh, v_m, item_w));
+        let item_w = swatch + gap + l_sh.width() + gap + v_sh.width();
+        shaped.push((seg.color(cs), l_sh, v_sh, item_w));
     }
 
     let mut places = Vec::with_capacity(shaped.len());
     let (mut x, mut y) = (0.0_f32, 0.0_f32);
-    for (_, _, _, _, _, item_w) in &shaped {
+    for (_, _, _, item_w) in &shaped {
         if x > 0.0 && x + item_w > width {
             x = 0.0;
             y += row_h + 4.0;
@@ -920,15 +897,27 @@ pub fn usage_legend(ui: &mut Ui, cs: &ColorSystem, width: f32, segments: &[Usage
     let (rect, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
     let painter = ui.painter();
 
-    for ((col, l_sh, l_m, v_sh, v_m, _), at) in shaped.into_iter().zip(places) {
+    for ((col, l_sh, v_sh, _), at) in shaped.into_iter().zip(places) {
         let cy = rect.top() + at.y + row_h * 0.5;
         let mut cx = rect.left() + at.x;
         let sw_r = Rect::from_center_size(pos2(cx + swatch * 0.5, cy), vec2(swatch, swatch));
         painter.rect_filled(sw_r, CornerRadius::same(2), col);
         cx += swatch + gap;
-        paint_on_baseline(painter, l_sh, l_m, cx, cy + l_m.ascender_h * 0.5);
-        cx += l_m.box_rect.width() + gap;
-        paint_on_baseline(painter, v_sh, v_m, cx, cy + v_m.ascender_h * 0.5);
+        paint_on_baseline(
+            painter,
+            &l_sh,
+            cx,
+            cy + l_sh.metrics.ascender_h * 0.5,
+            cs.neutral.text_secondary,
+        );
+        cx += l_sh.width() + gap;
+        paint_on_baseline(
+            painter,
+            &v_sh,
+            cx,
+            cy + v_sh.metrics.ascender_h * 0.5,
+            cs.neutral.text_primary,
+        );
     }
 }
 
@@ -974,8 +963,8 @@ pub fn paint_skeleton_bar(
     painter: &Painter, rect: Rect, radius: f32, cs: &ColorSystem, now: f64,
 ) {
     let pulse = ((now as f32 * 2.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-    let base = cs.neutral.ui_bg();
-    let peak = cs.neutral.ui_bg_hover();
+    let base = cs.neutral.fill;
+    let peak = cs.neutral.fill_hover;
     let fill = lerp_color(base, peak, pulse * 0.75);
     painter.rect_filled(rect, CornerRadius::same(radius.round() as u8), fill);
 }
@@ -1103,7 +1092,7 @@ impl<'a> Callout<'a> {
                 (self.tone.soft_bg(cs), self.tone.border_subtle(cs), SurfaceGround::Tinted)
             }
             CalloutStyle::AccentRail | CalloutStyle::QuietCard => {
-                (el.surface.card_fill(cs), cs.neutral.border_subtle(), SurfaceGround::Chrome)
+                (el.surface.card_fill(cs), cs.neutral.border_subtle, SurfaceGround::Chrome)
             }
         };
 
@@ -1164,7 +1153,7 @@ impl<'a> Callout<'a> {
                             paint_role(
                                 ui,
                                 cs,
-                                TextRole::Ui,
+                                TextRole::Body,
                                 Ink::Primary,
                                 Some(Weight::Strong),
                                 self.title,
@@ -1172,7 +1161,7 @@ impl<'a> Callout<'a> {
                                 2,
                             );
                             if let Some(body) = self.body {
-                                vgap(ui, Space::S4);
+                                ui.add_space(Space::S4.pts());
                                 paint_role(
                                     ui,
                                     cs,
@@ -1335,8 +1324,8 @@ impl<'a> StateView<'a> {
                         well_r.center(),
                         8.5,
                         now,
-                        cs.accent().solid(),
-                        cs.neutral.border_subtle(),
+                        cs.accent().solid,
+                        cs.neutral.border_subtle,
                     );
                 } else {
                     paint_icon_centered(
@@ -1349,48 +1338,46 @@ impl<'a> StateView<'a> {
                     );
                 }
 
-                vgap(ui, Space::S12);
+                ui.add_space(Space::S12.pts());
                 let text_w = (width - 24.0).max(100.0);
 
                 // Centered title
-                let (t_sh, t_m) = prepare_custom(
+                let t_sh = prepare_custom(
                     ui.ctx(),
                     self.title,
                     13.5,
                     18.0,
                     Weight::Strong,
-                    cs.neutral.text_high(),
                     text_w,
                     2,
                     false,
-                    false,
                 );
-                let (tr, _) = ui.allocate_exact_size(vec2(width, t_m.box_rect.height()), Sense::hover());
+                let (tr, _) = ui.allocate_exact_size(vec2(width, t_sh.height()), Sense::hover());
                 paint_on_baseline(
                     ui.painter(),
-                    t_sh,
-                    t_m,
-                    tr.center().x - t_m.box_rect.width() * 0.5,
-                    tr.top() + t_m.ascender_h,
+                    &t_sh,
+                    tr.center().x - t_sh.width() * 0.5,
+                    tr.top() + t_sh.metrics.ascender_h,
+                    cs.neutral.text_primary,
                 );
 
                 // Centered caption (wrapped line-by-line so every line centers cleanly)
                 if let Some(body) = self.body {
-                    vgap(ui, Space::S4);
+                    ui.add_space(Space::S4.pts());
                     paint_centered_wrapped(
                         ui,
                         body,
                         12.0,
                         16.5,
                         Weight::Regular,
-                        cs.neutral.text_low(),
+                        cs.neutral.text_secondary,
                         width,
                         text_w,
                     );
                 }
 
                 if let Some((label, id)) = self.action {
-                    vgap(ui, Space::S12);
+                    ui.add_space(Space::S12.pts());
                     let btn = Button::secondary(cs, label)
                         .style(btn_style)
                         .ground(SurfaceGround::Chrome)
@@ -1423,9 +1410,8 @@ fn paint_centered_wrapped(
         } else {
             format!("{current} {word}")
         };
-        let (_, m) =
-            prepare_custom(ui.ctx(), &candidate, size, lh, weight, color, max_w * 2.0, 1, false, false);
-        if !current.is_empty() && m.box_rect.width() > max_w {
+        let m = prepare_custom(ui.ctx(), &candidate, size, lh, weight, max_w * 2.0, 1, false);
+        if !current.is_empty() && m.width() > max_w {
             lines.push(current);
             current = word.to_owned();
         } else {
@@ -1437,15 +1423,14 @@ fn paint_centered_wrapped(
     }
 
     for line_text in lines {
-        let (sh, m) =
-            prepare_custom(ui.ctx(), &line_text, size, lh, weight, color, max_w, 1, false, false);
+        let sh = prepare_custom(ui.ctx(), &line_text, size, lh, weight, max_w, 1, false);
         let (r, _) = ui.allocate_exact_size(vec2(col_w, lh), Sense::hover());
         paint_on_baseline(
             ui.painter(),
-            sh,
-            m,
-            r.center().x - m.box_rect.width() * 0.5,
-            r.center().y + m.ascender_h * 0.5,
+            &sh,
+            r.center().x - sh.width() * 0.5,
+            r.center().y + sh.metrics.ascender_h * 0.5,
+            color,
         );
     }
 }

@@ -15,12 +15,14 @@ use egui::{
 };
 use workspace_rs::style::phosphor;
 
-use super::button::{lerp_color, paint_glow_shadow};
-use super::color::ColorSystem;
+use lb_ui::tokens::{ColorSystem, Weight, lerp_color};
+
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+
+use super::button::paint_glow_shadow;
 use super::elements::{DesignElements, MotionAttack, RevealStyle, paint_icon_centered};
 use super::file_icons::FileIcon;
 use super::file_row::paint_vault_icon;
-use super::text::{Weight, paint_on_baseline, prepare_custom};
 
 /// Pointer movement required before a press promotes to an active drag.
 pub const DRAG_DEADZONE_PTS: f32 = 5.0;
@@ -234,11 +236,11 @@ impl WordStyleKind {
 
     pub fn glow_hue(self, cs: &ColorSystem) -> Color32 {
         match self {
-            Self::Bold => cs.accent().solid(),
-            Self::Highlight => cs.warning().solid(),
-            Self::Accent => cs.accent().solid(),
-            Self::Code => cs.success().solid(),
-            Self::Strike => cs.danger().solid(),
+            Self::Bold => cs.accent().solid,
+            Self::Highlight => cs.warning().solid,
+            Self::Accent => cs.accent().solid,
+            Self::Code => cs.success().solid,
+            Self::Strike => cs.danger().solid,
         }
     }
 }
@@ -678,81 +680,59 @@ pub fn paint_drag_preview_card(
         DragPreviewStyle::LiftedCard => el.corner.surface_radius().min(10.0),
     };
 
-    let (title_sh, title_m) = prepare_custom(
+    let title_sh = prepare_custom(
         ui.ctx(),
         payload.label(),
         if style.preview == DragPreviewStyle::MinimalChip { 12.0 } else { 13.0 },
         16.0,
         Weight::Strong,
-        cs.neutral.text_high().gamma_multiply(alpha),
         max_label_w,
         1,
         false,
-        false,
     );
+    let title_col = cs.neutral.text_primary.gamma_multiply(alpha);
 
     let count_text = if count > 1 { Some(format!("{count}")) } else { None };
     let count_shaped = count_text.as_ref().map(|t| {
-        prepare_custom(
-            ui.ctx(),
-            t,
-            11.0,
-            14.0,
-            Weight::Strong,
-            cs.accent().on_solid.gamma_multiply(alpha),
-            36.0,
-            1,
-            true,
-            false,
-        )
+        prepare_custom(ui.ctx(), t, 11.0, 14.0, Weight::Strong, 36.0, 1, true)
     });
     let count_w = count_shaped
         .as_ref()
-        .map(|(_, m)| 8.0 + (m.box_rect.width() + 10.0).max(18.0))
+        .map(|s| 8.0 + (s.width() + 10.0).max(18.0))
         .unwrap_or(0.0);
 
     let action_badge = if show_action {
         action.map(|a| {
             let txt = a.badge_text();
             let (bg, fg) = match a {
-                DropAction::Forbidden(_) => (cs.danger().ui_bg(), cs.danger().text_low()),
-                DropAction::Pin => (cs.warning().ui_bg(), cs.warning().text_low()),
-                _ => (cs.accent().ui_bg(), cs.accent().text_low()),
+                DropAction::Forbidden(_) => (cs.danger().tint_fill, cs.danger().ink),
+                DropAction::Pin => (cs.warning().tint_fill, cs.warning().ink),
+                _ => (cs.accent().tint_fill, cs.accent().ink),
             };
-            let shaped = prepare_custom(
-                ui.ctx(),
-                &txt,
-                11.0,
-                14.0,
-                Weight::Strong,
-                fg.gamma_multiply(alpha),
-                140.0,
-                1,
-                false,
-                false,
-            );
-            (bg, shaped)
+            let shaped =
+                prepare_custom(ui.ctx(), &txt, 11.0, 14.0, Weight::Strong, 140.0, 1, false);
+            (bg, fg.gamma_multiply(alpha), shaped)
         })
     } else {
         None
     };
     let action_w = action_badge
         .as_ref()
-        .map(|(_, (_, m))| 8.0 + m.box_rect.width() + 12.0)
+        .map(|(_, _, s)| 8.0 + s.width() + 12.0)
         .unwrap_or(0.0);
 
     let icon_w = 18.0;
-    let w = (pad_x * 2.0 + icon_w + 6.0 + title_m.box_rect.width() + count_w + action_w).ceil();
+    let w = (pad_x * 2.0 + icon_w + 6.0 + title_sh.width() + count_w + action_w).ceil();
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
 
     // Resolve luminous Hover Glow hue from payload & target lock state
     let glow_hue = match action {
-        Some(DropAction::Forbidden(_)) => cs.danger().solid(),
-        Some(DropAction::Pin) => cs.warning().solid(),
-        Some(_) => cs.accent().solid(),
+        Some(DropAction::Forbidden(_)) => cs.danger().solid,
+        Some(DropAction::Pin) => cs.warning().solid,
+        Some(_) => cs.accent().solid,
         None => match payload {
             DragPayload::StyleChip { kind } => kind.glow_hue(cs),
-            _ => cs.accent().solid(),
+            _ => cs.accent().solid,
         },
     };
     let (_, z_hover) = el.glow_lift.z_heights();
@@ -763,7 +743,7 @@ pub fn paint_drag_preview_card(
         let back = rect.translate(vec2(4.0, 4.0));
         ui.painter()
             .rect_filled(back, radius, el.surface.card_fill(cs).gamma_multiply(0.75 * alpha));
-        let stroke = el.overlay_stroke_with(cs.neutral.border().gamma_multiply(0.7 * alpha));
+        let stroke = el.overlay_stroke_with(cs.neutral.border.gamma_multiply(0.7 * alpha));
         if stroke != Stroke::NONE {
             ui.painter().rect_stroke(back, radius, stroke, StrokeKind::Inside);
         }
@@ -781,15 +761,15 @@ pub fn paint_drag_preview_card(
     ui.painter()
         .rect_filled(rect, radius, el.surface.card_fill(cs).gamma_multiply(alpha));
     let rim_col = match action {
-        Some(DropAction::Forbidden(_)) => Some(cs.danger().border()),
-        Some(DropAction::Pin) => Some(cs.warning().border()),
-        Some(_) => Some(cs.accent().border()),
-        None if style.glow.uses_glow() => Some(lerp_color(cs.neutral.border(), glow_hue, 0.35)),
+        Some(DropAction::Forbidden(_)) => Some(cs.danger().border),
+        Some(DropAction::Pin) => Some(cs.warning().border),
+        Some(_) => Some(cs.accent().border),
+        None if style.glow.uses_glow() => Some(lerp_color(cs.neutral.border, glow_hue, 0.35)),
         None => None,
     };
     let stroke = match rim_col {
         Some(c) => Stroke::new(1.0, c.gamma_multiply(alpha)),
-        None => el.overlay_stroke_with(cs.neutral.border().gamma_multiply(alpha)),
+        None => el.overlay_stroke_with(cs.neutral.border.gamma_multiply(alpha)),
     };
     if stroke != Stroke::NONE {
         ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
@@ -818,38 +798,38 @@ pub fn paint_drag_preview_card(
 
     // 5. Title
     let mut x = rect.left() + pad_x + icon_w + 6.0;
-    paint_on_baseline(ui.painter(), title_sh, title_m, x, cy + title_m.ascender_h * 0.5);
-    x += title_m.box_rect.width();
+    paint_on_baseline(ui.painter(), &title_sh, x, cy + title_sh.metrics.ascender_h * 0.5, title_col);
+    x += title_sh.width();
 
     // 6. Multi-select count badge
-    if let Some((c_sh, c_m)) = count_shaped {
+    if let Some(c_sh) = count_shaped {
         x += 8.0;
-        let bw = (c_m.box_rect.width() + 10.0).max(18.0);
+        let bw = (c_sh.width() + 10.0).max(18.0);
         let br = Rect::from_center_size(pos2(x + bw * 0.5, cy), vec2(bw, 18.0));
         ui.painter()
-            .rect_filled(br, CornerRadius::same(9), cs.accent().solid().gamma_multiply(alpha));
+            .rect_filled(br, CornerRadius::same(9), cs.accent().solid.gamma_multiply(alpha));
         paint_on_baseline(
             ui.painter(),
-            c_sh,
-            c_m,
-            br.center().x - c_m.box_rect.width() * 0.5,
-            cy + c_m.ascender_h * 0.5,
+            &c_sh,
+            br.center().x - c_sh.width() * 0.5,
+            cy + c_sh.metrics.ascender_h * 0.5,
+            cs.accent().on_solid.gamma_multiply(alpha),
         );
         x += bw;
     }
 
     // 7. Semantic target action pill (`Move to …`, `Pin`, `Open`, `Can't move here`)
-    if let Some((bg, (a_sh, a_m))) = action_badge {
+    if let Some((bg, fg, a_sh)) = action_badge {
         x += 8.0;
-        let aw = a_m.box_rect.width() + 12.0;
+        let aw = a_sh.width() + 12.0;
         let ar = Rect::from_center_size(pos2(x + aw * 0.5, cy), vec2(aw, 18.0));
         ui.painter().rect_filled(ar, CornerRadius::same(5), bg.gamma_multiply(alpha));
         paint_on_baseline(
             ui.painter(),
-            a_sh,
-            a_m,
-            ar.center().x - a_m.box_rect.width() * 0.5,
-            cy + a_m.ascender_h * 0.5,
+            &a_sh,
+            ar.center().x - a_sh.width() * 0.5,
+            cy + a_sh.metrics.ascender_h * 0.5,
+            fg,
         );
     }
 
@@ -858,11 +838,11 @@ pub fn paint_drag_preview_card(
 
 /// Paint a crisp 2pt accent insertion rail with a small leading anchor dot.
 pub fn paint_insertion_rail(painter: &Painter, x_start: f32, x_end: f32, y: f32, cs: &ColorSystem) {
-    let col = cs.accent().solid();
+    let col = cs.accent().solid;
     let dot_r = 3.25;
     let line_x0 = (x_start + dot_r * 2.0).min(x_end);
     painter.circle_filled(pos2(x_start + dot_r, y), dot_r, col);
-    painter.circle_filled(pos2(x_start + dot_r, y), 1.4, cs.neutral.app_bg());
+    painter.circle_filled(pos2(x_start + dot_r, y), 1.4, cs.neutral.canvas);
     painter.hline(line_x0..=x_end, y, Stroke::new(2.0, col));
 }
 
@@ -877,17 +857,17 @@ pub fn paint_drop_container(
     if hovered {
         let (soft, wash, border, strong) = if valid {
             (
-                cs.accent().subtle_bg(),
-                cs.accent().ui_bg(),
-                cs.accent().border(),
-                cs.accent().solid(),
+                cs.accent().tint_bg,
+                cs.accent().tint_fill,
+                cs.accent().border,
+                cs.accent().solid,
             )
         } else {
             (
-                cs.danger().subtle_bg(),
-                cs.danger().ui_bg(),
-                cs.danger().border(),
-                cs.danger().solid(),
+                cs.danger().tint_bg,
+                cs.danger().tint_fill,
+                cs.danger().border,
+                cs.danger().solid,
             )
         };
         match style.target {
@@ -921,7 +901,7 @@ pub fn paint_drop_container(
             }
         }
     } else if dragging_eligible && style.glow.spotlights_eligible_zones() {
-        paint_dashed_rect(painter, rect, radius, Stroke::new(1.0, cs.accent().border_subtle()));
+        paint_dashed_rect(painter, rect, radius, Stroke::new(1.0, cs.accent().border));
     }
 }
 
@@ -946,11 +926,11 @@ pub fn paint_origin_slot(
 ) {
     match style {
         OriginSlotStyle::Ghost => {
-            painter.rect_filled(rect, radius, cs.neutral.ui_bg().gamma_multiply(0.55));
+            painter.rect_filled(rect, radius, cs.neutral.fill.gamma_multiply(0.55));
         }
         OriginSlotStyle::DashedWell => {
-            painter.rect_filled(rect, radius, cs.neutral.subtle_bg().gamma_multiply(0.7));
-            paint_dashed_rect(painter, rect, radius, Stroke::new(1.0, cs.neutral.border()));
+            painter.rect_filled(rect, radius, cs.neutral.subtle.gamma_multiply(0.7));
+            paint_dashed_rect(painter, rect, radius, Stroke::new(1.0, cs.neutral.border));
         }
         OriginSlotStyle::KeepFull => {}
     }
@@ -1007,7 +987,7 @@ pub fn paint_spring_progress(painter: &Painter, rect: Rect, frac: f32, cs: &Colo
         pos2(rect.left() + 6.0, rect.bottom() - 2.0),
         pos2(rect.left() + 6.0 + (rect.width() - 12.0) * frac.clamp(0.0, 1.0), rect.bottom()),
     );
-    painter.rect_filled(bar, 1.0, cs.accent().solid().gamma_multiply(0.8));
+    painter.rect_filled(bar, 1.0, cs.accent().solid.gamma_multiply(0.8));
 }
 
 /// Linearly interpolate a point by `t`.

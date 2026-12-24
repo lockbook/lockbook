@@ -364,10 +364,9 @@ fn extract_thread_preview_lines(bytes: &[u8]) -> Vec<(bool, String)> {
 }
 
 fn paint_thread_card_preview(ui: &mut egui::Ui, lines: &[(bool, String)]) -> bool {
-    use crate::components::ds::{
-        DesktopDs,
-        kit::text::{Weight, paint_on_baseline, prepare_custom},
-    };
+    use crate::components::ds::DesktopDs;
+    use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+    use lb_ui::tokens::Weight;
 
     if lines.is_empty() {
         return false;
@@ -382,24 +381,13 @@ fn paint_thread_card_preview(ui: &mut egui::Ui, lines: &[(bool, String)]) -> boo
         }
         let clean = text.replace(['\r', '\n'], " ");
         let (weight, ink, max_lines) = if *is_prompt {
-            (Weight::Strong, ds.cs.neutral.text_high(), 2)
+            (Weight::Strong, ds.cs.neutral.text_primary, 2)
         } else {
-            (Weight::Regular, ds.cs.neutral.text_low(), 3)
+            (Weight::Regular, ds.cs.neutral.text_secondary, 3)
         };
-        let (sh, m) = prepare_custom(
-            ui.ctx(),
-            &clean,
-            11.0,
-            15.0,
-            weight,
-            ink,
-            max_w,
-            max_lines,
-            false,
-            false,
-        );
-        paint_on_baseline(ui.painter(), sh, m, rect.left(), y + m.ascender_h);
-        y += m.box_rect.height() + 6.0;
+        let sh = prepare_custom(ui.ctx(), &clean, 11.0, 15.0, weight, max_w, max_lines, false);
+        paint_on_baseline(ui.painter(), &sh, rect.left(), y + sh.metrics.ascender_h, ink);
+        y += sh.height() + 6.0;
     }
     true
 }

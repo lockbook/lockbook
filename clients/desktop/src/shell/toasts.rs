@@ -12,14 +12,15 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use crate::components::Theme;
+use lb_ui::tokens::{Ink, Space as DsSpace, SurfaceGround, TextRole};
+
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button as DsButton, ButtonSize, Emphasis, activated},
     kit::elements::paint_icon_centered,
     kit::feedback::StatusTone,
-    kit::space::Space as DsSpace,
-    kit::text::{Ink, TextRole, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
@@ -308,22 +309,21 @@ impl ToastHost {
                             let content_w = (max_w - pad_x * 2.0).max(160.0);
                             let act_reserve = if has_action { 78.0 } else { 0.0 };
                             let msg_max_w = (content_w - 24.0 - act_reserve).max(80.0);
-                            let (msg_sh, msg_m) = prepare_custom(
+                            let msg_sh = prepare_custom(
                                 ui.ctx(),
                                 &it.message,
-                                TextRole::Ui.size(),
-                                TextRole::Ui.line_height(),
-                                TextRole::Ui.default_weight(),
-                                text_ink.resolve(&ds.cs),
+                                TextRole::Body.size(),
+                                TextRole::Body.line_height(),
+                                TextRole::Body.default_weight(),
                                 msg_max_w,
                                 3,
                                 false,
-                                false,
                             );
-                            let row_h = msg_m.box_rect.height().max(if has_action {
+                            let msg_col = text_ink.resolve(&ds.cs);
+                            let row_h = msg_sh.height().max(if has_action {
                                 ButtonSize::Compact.height()
                             } else {
-                                TextRole::Ui.line_height()
+                                TextRole::Body.line_height()
                             });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
@@ -338,20 +338,21 @@ impl ToastHost {
                                     tone.ink(&ds.cs),
                                 );
                                 let (msg_r, _) = ui.allocate_exact_size(
-                                    vec2(msg_m.box_rect.width(), row_h),
+                                    vec2(msg_sh.width(), row_h),
                                     Sense::hover(),
                                 );
-                                if msg_m.lines <= 1 {
+                                if msg_sh.metrics.lines <= 1 {
                                     paint_on_baseline(
                                         ui.painter(),
-                                        msg_sh,
-                                        msg_m,
+                                        &msg_sh,
                                         msg_r.left(),
-                                        msg_r.center().y + msg_m.ascender_h * 0.5,
+                                        msg_r.center().y + msg_sh.metrics.ascender_h * 0.5,
+                                        msg_col,
                                     );
                                 } else {
-                                    let top = msg_r.center().y - msg_m.box_rect.height() * 0.5;
-                                    msg_sh.paint(ui.painter(), pos2(msg_r.left(), top));
+                                    let top = msg_r.center().y - msg_sh.height() * 0.5;
+                                    let mut p = lb_ui::core::PaintCtx::new(ui.painter().clone(), 0.0);
+                                    msg_sh.paint_at(&mut p, pos2(msg_r.left(), top), msg_col);
                                 }
                                 if let Some(act) = &it.action {
                                     let btn = DsButton::new(&ds.cs, Emphasis::Secondary)

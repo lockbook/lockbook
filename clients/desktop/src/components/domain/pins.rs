@@ -15,12 +15,13 @@ use workspace_rs::style::{display_file_name, home_crumb};
 use workspace_rs::tab::{Destination, Place};
 use workspace_rs::workspace::ThreadBadge;
 
+use lb_ui::tokens::Space;
+
 use crate::components::ds::{
     self, DesktopDs,
     kit::controls::MenuEntry,
     kit::file_row::{FileRow, FileRowState},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::space::{Space, vgap},
 };
 use crate::components::{LIST_PAD, phosphor, ui_width};
 
@@ -150,7 +151,7 @@ pub fn show(
         draw_rows(ui);
     }
 
-    vgap(ui, Space::S8);
+    ui.add_space(Space::S8.pts());
     focused_sidebar
 }
 
@@ -186,7 +187,7 @@ fn paint_pin_row(
         .overlays(ds.overlays)
         .state(state)
         .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
-        .hover_action_tint(0, ds.cs.warning().text_low())
+        .hover_action_tint(0, ds.cs.warning().ink)
         .suppress_hover(any_menu && !menu_open)
         .id(row_id);
     if let Some(folder) = &row.folder {

@@ -181,11 +181,11 @@ pub fn picker_fonts(
     let el = ds.el();
     let pointer_over = ui.ctx().rect_contains_pointer(ui.layer_id(), rect) || open;
     let fill = if resp.is_pointer_button_down_on() {
-        ds.cs.neutral.ui_bg_active()
+        ds.cs.neutral.fill_active
     } else if pointer_over {
-        ds.cs.neutral.ui_bg_hover()
+        ds.cs.neutral.fill_hover
     } else {
-        ds.cs.neutral.ui_bg()
+        ds.cs.neutral.fill
     };
     let radius = el.corner.control_radius(h);
     let corners = CornerRadius::same(radius.round() as u8);
@@ -196,9 +196,9 @@ pub fn picker_fonts(
     }
 
     let caret_ink = if pointer_over || open {
-        ds.cs.neutral.text_high()
+        ds.cs.neutral.text_primary
     } else {
-        ds.cs.muted_text
+        ds.cs.neutral.text_muted
     };
     let cy = rect.center().y;
     let x = rect.left() + pad_x;
@@ -277,13 +277,13 @@ pub fn picker_fonts(
                     let g = ui.painter().layout_no_wrap(
                         "No matches".into(),
                         font.clone(),
-                        ds.cs.muted_text,
+                        ds.cs.neutral.text_muted,
                     );
                     let at = pos2(rect.left() + control_space::PAD_X.pts(), rect.center().y);
                     ui.painter().galley(
                         at - vec2(0., g.size().y / 2.),
                         g,
-                        ds.cs.muted_text,
+                        ds.cs.neutral.text_muted,
                     );
                 }
                 for &i in &shown {
@@ -306,7 +306,7 @@ pub fn picker_fonts(
                         ui.painter().hline(
                             rule.x_range().shrink(control_space::PAD_X.pts()),
                             rule.center().y,
-                            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
                         );
                     }
                 }
@@ -410,11 +410,11 @@ fn menu_row(
     let pointer_over = ui.rect_contains_pointer(rect);
 
     let fill = if resp.is_pointer_button_down_on() {
-        ds.cs.neutral.ui_bg_active()
+        ds.cs.neutral.fill_active
     } else if highlighted || pointer_over {
-        ds.cs.neutral.ui_bg_hover()
+        ds.cs.neutral.fill_hover
     } else if selected {
-        ds.cs.neutral.ui_bg()
+        ds.cs.neutral.fill
     } else {
         Color32::TRANSPARENT
     };
@@ -436,7 +436,7 @@ fn menu_row(
             rect.intersect(ui.clip_rect()),
         );
         if selected {
-            let check_ink = ds.cs.accent().text_low();
+            let check_ink = ds.cs.accent().ink;
             paint_icon_centered(
                 ui.painter(),
                 pos2(rect.right() - control_space::PAD_X.pts() - 6.0, rect.center().y),
@@ -460,10 +460,9 @@ enum OptionLabel {
 impl OptionLabel {
     /// `label` in `font`, cut short with an ellipsis past `max_w`.
     fn measure(
-        ui: &Ui, cs: &crate::components::ds::kit::color::ColorSystem, label: &str, font: &OptionFont,
-        max_w: f32,
+        ui: &Ui, cs: &lb_ui::tokens::ColorSystem, label: &str, font: &OptionFont, max_w: f32,
     ) -> Self {
-        let ink = cs.neutral.text_high();
+        let ink = cs.neutral.text_primary;
         let ui_label = |font: egui::FontId| {
             let mut job = egui::text::LayoutJob::single_section(
                 label.to_owned(),
@@ -503,13 +502,12 @@ impl OptionLabel {
     /// Paints from `x` with its baseline where body text centered on `cy`
     /// has its own.
     fn paint(
-        self, ui: &Ui, cs: &crate::components::ds::kit::color::ColorSystem, x: f32, cy: f32,
-        clip: egui::Rect,
+        self, ui: &Ui, cs: &lb_ui::tokens::ColorSystem, x: f32, cy: f32, clip: egui::Rect,
     ) {
         match self {
             Self::Ui(g) => {
                 let y = baseline_top(ui, cy, &g);
-                ui.painter().galley(pos2(x, y), g, cs.neutral.text_high());
+                ui.painter().galley(pos2(x, y), g, cs.neutral.text_primary);
             }
             Self::Family(shaped) => {
                 let body = ui.painter().layout_no_wrap(

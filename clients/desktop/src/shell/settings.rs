@@ -17,14 +17,15 @@
 //!           sections: Lg between groups
 //! ```
 
+use lb_ui::tokens::{Contrast, Hue, SurfaceGround, Weight};
+
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, SurfaceGround, activated},
-    kit::color::Hue,
+    kit::button::{Button as DsButton, ButtonSize, activated},
     kit::controls::{Ctl, Swatch, swatch_group},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{
     Button, FixedPadContent, NavItem, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
     TypeRole, control_height, form_group, form_picker, form_row, form_segmented,
@@ -137,7 +138,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
     let plate_radius = el.corner.surface_radius();
     let plate_corners = CornerRadius::same(plate_radius.round() as u8);
     let rail_fill = ds.sidebar_fill();
-    let canvas_fill = ds.cs.neutral.app_bg();
+    let canvas_fill = ds.cs.neutral.canvas;
 
     Area::new(Id::unique("shell_settings"))
         .order(Order::Foreground)
@@ -201,24 +202,22 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                     vec2((settings_w - p * 2.0).max(1.0), row_h),
                 );
                 // Title left, close right — no horizontal Center residual.
-                let (t_sh, t_m) = prepare_custom(
+                let t_sh = prepare_custom(
                     ui.ctx(),
                     "Settings",
                     14.0,
                     18.0,
                     Weight::Strong,
-                    ds.cs.neutral.text_low(),
                     (mid.width() - 40.0).max(40.0),
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    t_sh,
-                    t_m,
+                    &t_sh,
                     mid.left() + 4.0,
-                    mid.center().y + t_m.ascender_h * 0.5,
+                    mid.center().y + t_sh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_secondary,
                 );
                 let close_sz = control_height();
                 let close_r = Rect::from_min_size(
@@ -302,26 +301,24 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                         crate::components::with_pad_fit(ui, Space::Lg, |ui| {
                             let h_w = ui_width(ui).max(40.0);
-                            let (h_sh, h_m) = prepare_custom(
+                            let h_sh = prepare_custom(
                                 ui.ctx(),
                                 cat.title(),
                                 18.0,
                                 24.0,
                                 Weight::Strong,
-                                ds.cs.neutral.text_high(),
                                 h_w,
                                 1,
-                                false,
                                 false,
                             );
                             let (h_rect, _) =
                                 ui.allocate_exact_size(vec2(h_w, 24.0), Sense::hover());
                             paint_on_baseline(
                                 ui.painter(),
-                                h_sh,
-                                h_m,
+                                &h_sh,
                                 h_rect.left(),
-                                h_rect.center().y + h_m.ascender_h * 0.5,
+                                h_rect.center().y + h_sh.metrics.ascender_h * 0.5,
+                                ds.cs.neutral.text_primary,
                             );
                             readout.page_heading = Some(h_rect);
                             ui.add(Spacer::new(Space::Md));
@@ -342,7 +339,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             });
 
             // Hairlines + outer DS overlay border last so scroll content cannot cover them.
-            let edge = Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle());
+            let edge = Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle);
             let top_y = content_rect.top() + STROKE_HAIRLINE * 0.5;
             let left_x = content_rect.left() + STROKE_HAIRLINE * 0.5;
             ui.painter().hline(content_rect.x_range(), top_y, edge);
@@ -379,14 +376,14 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             queue.push(A::SetThemeMode(pref));
         }
         let mut contrast_idx = match app.settings.contrast {
-            crate::components::kit::color::Contrast::Standard => 0,
-            crate::components::kit::color::Contrast::High => 1,
+            Contrast::Standard => 0,
+            Contrast::High => 1,
         };
         if form_segmented(ui, t, "Contrast", &["Standard", "High"], &mut contrast_idx).changed() {
             let next = if contrast_idx == 1 {
-                crate::components::kit::color::Contrast::High
+                Contrast::High
             } else {
-                crate::components::kit::color::Contrast::Standard
+                Contrast::Standard
             };
             queue.push(A::SetThemeContrast(next));
         }
@@ -419,9 +416,9 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
         let sw_list: [Swatch; 7] = ACCENTS.map(|p| {
             let sc = match p {
                 Palette::Black | Palette::White => ds.cs.ink_accent,
-                other => ds.cs.scale(Hue::from_palette(other)),
+                other => ds.cs.hue(Hue::from_palette(other)),
             };
-            Swatch { solid: sc.solid(), on_solid: sc.on_solid, tint: sc.ui_bg(), ink: sc.text_low() }
+            Swatch { solid: sc.solid, on_solid: sc.on_solid, tint: sc.tint_fill, ink: sc.ink }
         });
         let cur_palette = match t.accent_hue {
             Palette::White => Palette::Black,
@@ -830,7 +827,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
             let el = ds.el();
             let radius = el.corner.surface_radius();
             let corners = CornerRadius::same(radius.round() as u8);
-            let fill = ds.cs.neutral.subtle_bg();
+            let fill = ds.cs.neutral.subtle;
             let bg_idx = ui.painter().add(Shape::Noop);
             let resp = egui::Frame::new()
                 .fill(egui::Color32::TRANSPARENT)
@@ -851,7 +848,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
                                     lb_ui::tokens::TextRole::Mono,
                                     None,
                                     dump,
-                                    ds.cs.neutral.text_high(),
+                                    ds.cs.neutral.text_primary,
                                     f32::MAX,
                                     super::text_helpers::WRAP_LINES,
                                 );
@@ -867,7 +864,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
                     Shape::rect_stroke(
                         r,
                         corners,
-                        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                        Stroke::new(1.0, ds.cs.neutral.border_subtle),
                         StrokeKind::Inside,
                     ),
                 ]),

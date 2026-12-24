@@ -1,5 +1,5 @@
 //! Task-sheet chrome backed by Lockbook's Design System (`DesktopDs` +
-//! `design_lab::kit::overlays`, `kit::button`, and `kit::text`).
+//! `kit::overlays`, `kit::button`, and `lb_ui::tokens`).
 
 use egui::{Area, Color32, CornerRadius, Id, Layout, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use workspace_rs::style::chrome::{control_height, phosphor, shortcut_esc, shortcut_return};
@@ -7,11 +7,11 @@ use workspace_rs::style::color::Theme;
 use workspace_rs::style::layout::{FixedPadContent, PadContent, with_pad, with_pad_fit};
 use workspace_rs::style::spacer::{Rule, Spacer};
 
+use lb_ui::tokens::{TextRole, Weight};
+
 use crate::components::atoms::button::{Button, icon_button};
-use crate::components::ds::{
-    DesktopDs,
-    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
-};
+use crate::components::ds::DesktopDs;
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
 use crate::components::foundation::space::Space;
 
@@ -153,13 +153,13 @@ impl<C: PadContent> PadContent for SheetPadWrap<'_, C> {
 /// Sheet title: DS heading, primary ink + trailing DS dismiss **X**.
 pub fn sheet_title(ui: &mut Ui, t: &Theme, title: &str) -> bool {
     let ds = DesktopDs::resolve(ui.ctx());
-    sheet_title_with_ink(ui, t, &ds, title, ds.cs.neutral.text_high())
+    sheet_title_with_ink(ui, t, &ds, title, ds.cs.neutral.text_primary)
 }
 
 /// Sheet title: DS heading, secondary ink + trailing DS dismiss **X**.
 pub fn sheet_title_muted(ui: &mut Ui, t: &Theme, title: &str) -> bool {
     let ds = DesktopDs::resolve(ui.ctx());
-    sheet_title_with_ink(ui, t, &ds, title, ds.cs.neutral.text_low())
+    sheet_title_with_ink(ui, t, &ds, title, ds.cs.neutral.text_secondary)
 }
 
 fn sheet_title_with_ink(
@@ -168,23 +168,21 @@ fn sheet_title_with_ink(
     let close_sz = control_height();
     let row_w = ui_width(ui).max(1.0);
     let max_title_w = (row_w - close_sz - 8.0).max(40.0);
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         title,
-        TextRole::UiHeading.size(),
-        TextRole::UiHeading.line_height(),
+        TextRole::Heading.size(),
+        TextRole::Heading.line_height(),
         Weight::Strong,
-        title_ink,
         max_title_w,
         1,
         false,
-        false,
     );
-    let row_h = m.box_rect.height().max(close_sz);
+    let row_h = sh.height().max(close_sz);
     let top_left = origin(ui);
     let outer = Rect::from_min_size(top_left, vec2(row_w, row_h));
     let cy = outer.center().y;
-    paint_on_baseline(ui.painter(), sh, m, top_left.x, cy + m.ascender_h * 0.5);
+    paint_on_baseline(ui.painter(), &sh, top_left.x, cy + sh.metrics.ascender_h * 0.5, title_ink);
 
     let close_left = top_left.x + row_w - close_sz;
     let mut closed = false;

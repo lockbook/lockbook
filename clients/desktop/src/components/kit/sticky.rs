@@ -8,8 +8,9 @@ use egui::{
 };
 use workspace_rs::theme::palette_v2::Mode;
 
-use super::button::{ButtonStyle, SurfaceGround};
-use super::color::ColorSystem;
+use lb_ui::tokens::{ColorSystem, SurfaceGround};
+
+use super::button::ButtonStyle;
 use super::file_row::{
     FileStyle, StickyBleed, StickyFolders, StickySeparator, StickyStacking, StickySurface,
 };
@@ -326,16 +327,18 @@ pub fn resolve_sticky_plate_fill(
     let base = match surface {
         StickySurface::MatchGround => ground_fill,
         StickySurface::Elevated => match (cs.mode, ground) {
-            (Mode::Light, SurfaceGround::Chrome) => cs.neutral.app_bg(),
-            (Mode::Dark, SurfaceGround::Chrome) => cs.neutral.ui_bg(),
-            (_, SurfaceGround::Canvas) => cs.neutral.subtle_bg(),
-            (_, SurfaceGround::Tinted) => cs.accent().subtle_bg(),
+            (Mode::Light, SurfaceGround::Chrome) => cs.neutral.canvas,
+            (Mode::Dark, SurfaceGround::Chrome) => cs.neutral.fill,
+            (_, SurfaceGround::Canvas) => cs.neutral.subtle,
+            (_, SurfaceGround::Elevated) => ground_fill,
+            (_, SurfaceGround::Tinted) => cs.accent().tint_bg,
         },
         StickySurface::Frosted => match (cs.mode, ground) {
-            (Mode::Light, SurfaceGround::Chrome) => cs.neutral.subtle_bg(),
-            (Mode::Dark, SurfaceGround::Chrome) => cs.neutral.subtle_bg(),
-            (_, SurfaceGround::Canvas) => cs.neutral.app_bg(),
-            (_, SurfaceGround::Tinted) => cs.accent().subtle_bg(),
+            (Mode::Light, SurfaceGround::Chrome) => cs.neutral.subtle,
+            (Mode::Dark, SurfaceGround::Chrome) => cs.neutral.subtle,
+            (_, SurfaceGround::Canvas) => cs.neutral.canvas,
+            (_, SurfaceGround::Elevated) => ground_fill,
+            (_, SurfaceGround::Tinted) => cs.accent().tint_bg,
         },
     };
     if surface == StickySurface::Frosted {
@@ -375,9 +378,9 @@ pub(crate) fn paint_sticky_edge_cue(
     match sep {
         StickySeparator::Hairline => {
             let col = if soft_layer {
-                cs.neutral.border_subtle().gamma_multiply(0.75)
+                cs.neutral.border_subtle.gamma_multiply(0.75)
             } else {
-                cs.neutral.border_subtle()
+                cs.neutral.border_subtle
             };
             ui.painter().with_clip_rect(view_clip).hline(
                 plate_rect.left()..=plate_rect.right(),
@@ -444,9 +447,9 @@ pub(crate) fn paint_sticky_edge_cue(
                     .add(shadow.as_shape(plate_rect, plate_corners));
             }
             let rule_col = if soft_layer {
-                cs.neutral.border_subtle().gamma_multiply(0.7)
+                cs.neutral.border_subtle.gamma_multiply(0.7)
             } else {
-                cs.neutral.border_subtle()
+                cs.neutral.border_subtle
             };
             ui.painter().with_clip_rect(view_clip).hline(
                 plate_rect.left()..=plate_rect.right(),
@@ -459,7 +462,7 @@ pub(crate) fn paint_sticky_edge_cue(
                 ui.painter().with_clip_rect(view_clip).hline(
                     plate_rect.left()..=plate_rect.right(),
                     bottom_y - 0.5,
-                    Stroke::new(1.0, cs.neutral.border_subtle().gamma_multiply(0.55)),
+                    Stroke::new(1.0, cs.neutral.border_subtle.gamma_multiply(0.55)),
                 );
             } else {
                 let fade_h = 12.0;
@@ -907,7 +910,7 @@ mod tests {
     #[test]
     fn opaque_sticky_clips_inflow_below_header_floor_while_frosted_scrolls_under() {
         use super::super::button::ButtonStyle;
-        use super::super::color::ThemeSeed;
+        use lb_ui::tokens::ThemeSeed;
 
         let flat = vec![
             folder(1, 0),
@@ -924,7 +927,7 @@ mod tests {
         let geom = RowGeom::uniform_with_gap(flat.len(), h, 0.0);
         let cs = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);
         let btn = ButtonStyle::default();
-        let ground_fill = cs.neutral.subtle_bg();
+        let ground_fill = cs.neutral.subtle;
 
         let run_pass = |surface: StickySurface| -> (Vec<(usize, f32)>, f32) {
             let ctx = egui::Context::default();

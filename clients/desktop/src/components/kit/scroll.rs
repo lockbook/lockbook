@@ -23,8 +23,9 @@ use egui::{
 };
 use workspace_rs::theme::palette_v2::Mode;
 
+use lb_ui::tokens::ColorSystem;
+
 use super::button::AnimChannel;
-use super::color::ColorSystem;
 use super::elements::DesignElements;
 
 // ---------------------------------------------------------------------------
@@ -716,7 +717,7 @@ impl<'a> ScrollView<'a> {
             axis,
             extent: Extent::Fill,
             cross: None,
-            ground: cs.neutral.app_bg(),
+            ground: cs.neutral.canvas,
             start: Edge::Open,
             end: Edge::Open,
             tail: None,
@@ -1188,17 +1189,17 @@ impl<'a> ScrollView<'a> {
             };
             let w = style.thumb.width() + style.thumb.growth() * grow;
             let bar_cross = (cross_hi - BAR_INSET - w, cross_hi - BAR_INSET);
-            let ink = cs.neutral.text_low();
+            let ink = cs.neutral.text_secondary;
             if bar_kind == Scrollbar::Always || engaged {
                 painter.rect_filled(
                     axis.rect(lane, bar_cross),
                     w * 0.5,
-                    cs.neutral.text_high().gamma_multiply(0.07 * alpha),
+                    cs.neutral.text_primary.gamma_multiply(0.07 * alpha),
                 );
             }
             let th = thumb(lane, view_len, limit, st.offset);
             let fill = match look {
-                BarLook::Grabbed if style.grab_ink == GrabInk::Accent => cs.accent().solid(),
+                BarLook::Grabbed if style.grab_ink == GrabInk::Accent => cs.accent().solid,
                 BarLook::Grabbed => ink.gamma_multiply(0.9),
                 BarLook::Hover => ink.gamma_multiply(0.7),
                 BarLook::Idle | BarLook::Hidden => ink.gamma_multiply(0.45),
@@ -1285,7 +1286,7 @@ fn paint_edge(
                 let at = edge + dir * 0.5;
                 painter.line_segment(
                     [axis.pos(at, cross.0), axis.pos(at, cross.1)],
-                    Stroke::new(1.0, cs.neutral.border_subtle().gamma_multiply(strength)),
+                    Stroke::new(1.0, cs.neutral.border_subtle.gamma_multiply(strength)),
                 );
             };
             // Shadows are cast by a stand-in for the chrome, just outside the

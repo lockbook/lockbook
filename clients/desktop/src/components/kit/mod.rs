@@ -5,7 +5,6 @@
 
 pub mod button;
 pub mod chrome;
-pub mod color;
 pub mod controls;
 pub mod dnd;
 pub mod elements;
@@ -18,7 +17,4 @@ pub mod overlays;
 pub mod scroll;
 pub mod select;
 pub mod sidebar;
-pub mod space;
 pub mod sticky;
-pub mod surface;
-pub mod text;

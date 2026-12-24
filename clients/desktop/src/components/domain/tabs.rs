@@ -16,9 +16,11 @@ use crate::shell::ws_compat::BrowseMode;
 use workspace_rs::tab::{Destination, Place, SessionId};
 use workspace_rs::workspace::ThreadBadge;
 
+use lb_ui::tokens::SurfaceGround;
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::controls::MenuEntry,
 };
 use crate::components::{
@@ -182,12 +184,12 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     let outer = Rect::from_min_size(top_left, vec2(bar_w, HEADER_H));
 
     // Chrome bar fill + bottom hairline seam (active tab breaks this seam cleanly).
-    let chrome_bg = ds.cs.neutral.subtle_bg();
+    let chrome_bg = ds.cs.neutral.subtle;
     ui.painter().rect_filled(outer, 0.0, chrome_bg);
     ui.painter().hline(
         outer.left()..=outer.right(),
         outer.bottom() - 0.5,
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
     );
 
     if left > 0.0 {
@@ -416,12 +418,12 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         if has_hidden_unseen {
             let dot_c = pos2(ov_slot.right() - 5.5, ov_slot.top() + 5.5);
             ui.painter().circle_filled(dot_c, 4.2, chrome_bg);
-            ui.painter().circle_filled(dot_c, 3.0, ds.cs.accent().solid());
+            ui.painter().circle_filled(dot_c, 3.0, ds.cs.accent().solid);
         } else if has_hidden_running {
             let dot_c = pos2(ov_slot.right() - 5.5, ov_slot.top() + 5.5);
             ui.painter().circle_filled(dot_c, 4.2, chrome_bg);
             ui.painter()
-                .circle_stroke(dot_c, 2.5, Stroke::new(1.5, ds.cs.accent().solid()));
+                .circle_stroke(dot_c, 2.5, Stroke::new(1.5, ds.cs.accent().solid));
         }
         let ov_tip = match (has_hidden_unseen, has_hidden_running) {
             (true, true) => format!("All open tabs ({tab_count}) · unseen & running threads"),
@@ -878,12 +880,12 @@ fn tab_button(
     let radius = CornerRadius { nw: Radius::Control.pts(), ne: Radius::Control.pts(), sw: 0, se: 0 };
     let body = rect;
     let chrome = tab_chrome_rect(body, active);
-    let canvas = ds.cs.neutral.app_bg();
+    let canvas = ds.cs.neutral.canvas;
 
     if active {
         ui.painter().rect_filled(chrome, radius, canvas);
         // Subtle border framing the attached top/left/right edges of the active plate.
-        let border = Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle());
+        let border = Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle);
         ui.painter().rect_stroke(chrome, radius, border, egui::StrokeKind::Inside);
         // Erase the bottom stroke so the plate opens cleanly into the Object Bar below.
         ui.painter().rect_filled(
@@ -895,14 +897,14 @@ fn tab_button(
             canvas,
         );
     } else if hover_t > 0.0 {
-        let wash = ds.cs.neutral.subtle_bg().lerp_to_gamma(ds.cs.neutral.ui_bg_hover(), hover_t);
+        let wash = ds.cs.neutral.subtle.lerp_to_gamma(ds.cs.neutral.fill_hover, hover_t);
         ui.painter().rect_filled(chrome, radius, wash);
     }
 
     let ink = if active {
-        ds.cs.neutral.text_high()
+        ds.cs.neutral.text_primary
     } else {
-        ds.cs.neutral.text_low().lerp_to_gamma(ds.cs.neutral.text_high(), hover_t * 0.75)
+        ds.cs.neutral.text_secondary.lerp_to_gamma(ds.cs.neutral.text_primary, hover_t * 0.75)
     };
 
     let cy = tab_content_center_y(body);
@@ -932,9 +934,9 @@ fn tab_button(
                     let tab_ground = if active {
                         canvas
                     } else if hover_t > 0.0 {
-                        ds.cs.neutral.subtle_bg().lerp_to_gamma(ds.cs.neutral.ui_bg_hover(), hover_t)
+                        ds.cs.neutral.subtle.lerp_to_gamma(ds.cs.neutral.fill_hover, hover_t)
                     } else {
-                        ds.cs.neutral.subtle_bg()
+                        ds.cs.neutral.subtle
                     };
                     ds::kit::file_icons::paint_thread_badge_dot(
                         ui,
@@ -971,7 +973,7 @@ fn tab_button(
                     _ => tab_icon(other, name),
                 };
                 let icon_style = tab_ds.el().icon_active.resolve(tab_ds.el().icon_style, tab.active);
-                let glyph_ink = if tab.active { tab_ds.cs.accent().text_high() } else { ink };
+                let glyph_ink = if tab.active { tab_ds.cs.accent().ink } else { ink };
                 ds::kit::elements::paint_icon_centered(
                     ui.painter(),
                     pos2(cx + icon_w * 0.5, cy),
@@ -995,7 +997,7 @@ fn tab_button(
             ui,
             label,
             ink,
-            ds.cs.muted_text,
+            ds.cs.neutral.text_muted,
             ds.cs.mode == workspace_rs::theme::palette_v2::Mode::Dark,
             name_slot,
         );
@@ -1015,14 +1017,14 @@ fn tab_button(
         let close_h = ui.ctx().animate_bool(close_resp.id, close_over);
         if close_h > 0.0 || close_over {
             let fill = if close_resp.is_pointer_button_down_on() {
-                ds.cs.neutral.ui_bg_active()
+                ds.cs.neutral.fill_active
             } else {
-                ds.cs.neutral.ui_bg_hover()
+                ds.cs.neutral.fill_hover
             };
             ui.painter()
                 .rect_filled(close_vis, Radius::Sm.corner(), fill);
         }
-        let x_color = ds.cs.muted_text.lerp_to_gamma(ds.cs.neutral.text_high(), close_h);
+        let x_color = ds.cs.neutral.text_muted.lerp_to_gamma(ds.cs.neutral.text_primary, close_h);
         ds::kit::elements::paint_icon_centered(
             ui.painter(),
             close_vis.center(),
@@ -1060,7 +1062,7 @@ fn tab_button(
                 painter.vline(
                     x,
                     chrome.top()..=chrome.bottom(),
-                    Stroke::new(2.0, ds.cs.accent().solid()),
+                    Stroke::new(2.0, ds.cs.accent().solid),
                 );
                 if let Some(src) = resp.dnd_release_payload::<TabReorder>() {
                     reorder = Some((src.0, dst));

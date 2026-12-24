@@ -1,5 +1,5 @@
 //! Core interactive [`Button`] primitive built strictly out of our `4pt`
-//! [`super::space`], [`super::text`], 12-step [`super::color`], and
+//! `lb_ui::tokens::{space, typography, color}` and
 //! [`super::elements`] primitives.
 //!
 //! Architecture:
@@ -21,7 +21,13 @@ use egui::{
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
-use super::color::{ColorSystem, Hue};
+use lb_ui::tokens::{
+    ColorSystem, Hue, HuePalette, NeutralPalette, Space, SurfaceGround, TextRole, Weight,
+    lerp_color, shortcut_tokens,
+};
+
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+
 #[allow(unused_imports)]
 pub use super::elements::{
     CornerStyle, DesignElements, ElevationStyle, FocusRingStyle, FolderIconStyle, GlowLift,
@@ -30,8 +36,6 @@ pub use super::elements::{
 };
 use super::elements::{measure_icon_width, paint_icon_centered, paint_icon_left};
 use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon};
-use super::space::Space;
-use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
 /// Per-glyph tracking gap between shortcut tokens (`⇧ ⌘ S`, `⌘ N`).
 const KBD_INLINE_GAP: f32 = 2.0;
@@ -39,24 +43,6 @@ const KBD_INLINE_GAP: f32 = 2.0;
 const KBD_CAP_GAP: f32 = 3.0;
 /// How long a copy/confirm checkmark stays visible before fading back.
 pub const FEEDBACK_SECS: f64 = 1.25;
-
-/// Split a shortcut string into individual physical key tokens.
-/// Space-delimited chords split on whitespace (`"⌘ Esc"` → `["⌘", "Esc"]`);
-/// compact modifier chords split per character (`"⇧⌘S"` → `["⇧", "⌘", "S"]`).
-pub(crate) fn shortcut_tokens(s: &str) -> Vec<&str> {
-    if s.contains(' ') {
-        s.split_whitespace().collect()
-    } else if s.contains('+') && s.len() > 1 {
-        s.split('+').filter(|p| !p.is_empty()).collect()
-    } else if s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric()) {
-        // Multi-character keycap name like `"Esc"`, `"Tab"`, `"Del"`, `"F12"`.
-        vec![s]
-    } else {
-        s.char_indices()
-            .map(|(i, c)| &s[i..i + c.len_utf8()])
-            .collect()
-    }
-}
 
 fn kbd_cap_height(button_h: f32) -> f32 {
     (button_h - 12.0).max(16.0)
@@ -109,7 +95,7 @@ impl ButtonSize {
     pub const fn font_size(self) -> f32 {
         match self {
             Self::Compact => 13.0,
-            Self::Default => TextRole::Ui.size(),
+            Self::Default => TextRole::Body.size(),
             Self::Large => 15.0,
         }
     }
@@ -117,7 +103,7 @@ impl ButtonSize {
     pub const fn line_height(self) -> f32 {
         match self {
             Self::Compact => 18.0,
-            Self::Default => TextRole::Ui.line_height(),
+            Self::Default => TextRole::Body.line_height(),
             Self::Large => 22.0,
         }
     }
@@ -155,18 +141,6 @@ impl ButtonSize {
             Self::Large => Space::S8.pts(),
         }
     }
-}
-
-/// Background surface the button sits on (affects subtle elevation/borders).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SurfaceGround {
-    /// Neutral Step 1 (page / document canvas).
-    #[default]
-    Canvas,
-    /// Neutral Step 2 (sidebar / toolbar / panel chrome).
-    Chrome,
-    /// Accent Step 1–2 (tinted hero / callout surface).
-    Tinted,
 }
 
 /// Resting treatment options for `Emphasis::Secondary`.
@@ -604,19 +578,17 @@ impl<'a> Button<'a> {
             Emphasis::Secondary | Emphasis::Ghost => Weight::Regular,
         };
         let label_w = self.label.map(|txt| {
-            let (_, m) = prepare_custom(
+            prepare_custom(
                 ui.ctx(),
                 txt,
                 self.size.font_size(),
                 self.size.line_height(),
                 weight,
-                Color32::WHITE,
                 320.0,
                 1,
                 false,
-                false,
-            );
-            m.box_rect.width()
+            )
+            .width()
         });
         let icon_w = if self.file_icon.is_some() {
             Some(self.size.icon_size())
@@ -631,19 +603,17 @@ impl<'a> Button<'a> {
         let sc_measured: Vec<f32> = sc_tokens
             .iter()
             .map(|tok| {
-                let (_, m) = prepare_custom(
+                prepare_custom(
                     ui.ctx(),
                     tok,
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Regular,
-                    Color32::WHITE,
                     80.0,
                     1,
                     false,
-                    false,
-                );
-                m.box_rect.width()
+                )
+                .width()
             })
             .collect();
         let pad_l = if self.icon.is_some() || self.file_icon.is_some() {
@@ -751,10 +721,8 @@ impl<'a> Button<'a> {
                 self.size.font_size(),
                 self.size.line_height(),
                 weight,
-                Color32::WHITE,
                 320.0,
                 1,
-                false,
                 false,
             )
         });
@@ -774,13 +742,11 @@ impl<'a> Button<'a> {
                 prepare_custom(
                     ui.ctx(),
                     tok,
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Regular,
-                    Color32::WHITE,
                     80.0,
                     1,
-                    false,
                     false,
                 )
             })
@@ -807,15 +773,12 @@ impl<'a> Button<'a> {
                     inner_w += self.size.icon_gap();
                 }
             }
-            if let Some((_, m)) = &label_measured {
-                inner_w += m.box_rect.width();
+            if let Some(sh) = &label_measured {
+                inner_w += sh.width();
             }
             if !sc_shaped_measured.is_empty() {
                 let cap_h = kbd_cap_height(h);
-                let tracked_w: f32 = sc_shaped_measured
-                    .iter()
-                    .map(|(_, m)| m.box_rect.width())
-                    .sum::<f32>()
+                let tracked_w: f32 = sc_shaped_measured.iter().map(|s| s.width()).sum::<f32>()
                     + KBD_INLINE_GAP * (sc_shaped_measured.len().saturating_sub(1) as f32);
                 let sc_total_w = match el.kbd {
                     KbdStyle::Inline => tracked_w,
@@ -823,7 +786,7 @@ impl<'a> Button<'a> {
                     KbdStyle::PerKey => {
                         sc_shaped_measured
                             .iter()
-                            .map(|(_, m)| kbd_cap_width(m.box_rect.width(), cap_h))
+                            .map(|s| kbd_cap_width(s.width(), cap_h))
                             .sum::<f32>()
                             + KBD_CAP_GAP * (sc_shaped_measured.len().saturating_sub(1) as f32)
                     }
@@ -1017,23 +980,15 @@ impl<'a> Button<'a> {
                 && (self.tone != Tone::Danger || self.style.danger_rest != DangerRest::Tinted));
 
         let effective_fill = if surface_glow_plate {
-            let base = self.plate_fill.unwrap_or_else(|| match self.ground {
-                SurfaceGround::Canvas => self.cs.neutral.app_bg(),
-                SurfaceGround::Chrome => self.cs.neutral.subtle_bg(),
-                SurfaceGround::Tinted => self.cs.accent().subtle_bg(),
-            });
+            let base = self.plate_fill.unwrap_or_else(|| self.ground.fill(self.cs));
             if self.tone == Tone::Danger && self.style.danger_rest != DangerRest::Tinted {
                 let eng = hover_e.max(press_e);
-                lerp_color(base, self.cs.scale(Hue::Red).subtle_bg(), eng * 0.65)
+                lerp_color(base, self.cs.hue(Hue::Red).tint_bg, eng * 0.65)
             } else {
                 base
             }
         } else if hover_glow && palette.fill.a() < 255 {
-            let ground_bg = self.plate_fill.unwrap_or_else(|| match self.ground {
-                SurfaceGround::Canvas => self.cs.neutral.app_bg(),
-                SurfaceGround::Chrome => self.cs.neutral.subtle_bg(),
-                SurfaceGround::Tinted => self.cs.accent().app_bg(),
-            });
+            let ground_bg = self.plate_fill.unwrap_or_else(|| self.ground.fill(self.cs));
             if palette.fill == Color32::TRANSPARENT {
                 ground_bg
             } else {
@@ -1143,12 +1098,10 @@ impl<'a> Button<'a> {
                 paint_rect.left() + pad_l + extra_w * 0.5
             };
 
-            let label_shaped = label_measured.map(|(sh, m)| (sh.with_color(palette.label), m));
-
             let cap_mid_y = content_cy;
-            let text_base_y = label_shaped
+            let text_base_y = label_measured
                 .as_ref()
-                .map(|(_, m)| cap_mid_y + m.ascender_h * 0.5)
+                .map(|sh| cap_mid_y + sh.metrics.ascender_h * 0.5)
                 .unwrap_or(cap_mid_y + 4.5);
 
             if let Some(fi) = self.file_icon {
@@ -1197,9 +1150,10 @@ impl<'a> Button<'a> {
                 x += iw + self.size.icon_gap();
             }
 
-            if let Some((shaped, m)) = label_shaped {
-                let placed = paint_on_baseline(&content_painter, shaped, m, x, text_base_y);
-                x = placed.box_rect.right();
+            if let Some(shaped) = &label_measured {
+                let placed =
+                    paint_on_baseline(&content_painter, shaped, x, text_base_y, palette.label);
+                x = placed.right();
             }
 
             if self.spread {
@@ -1209,10 +1163,6 @@ impl<'a> Button<'a> {
             if !sc_shaped_measured.is_empty() {
                 x += Space::S8.pts();
                 let cap_h = kbd_cap_height(h);
-                let shaped_tokens: Vec<_> = sc_shaped_measured
-                    .into_iter()
-                    .map(|(sh, m)| (sh.with_color(palette.kbd_text), m))
-                    .collect();
 
                 let cap_radius = match el.corner {
                     CornerStyle::Sharp => 2.5,
@@ -1223,27 +1173,26 @@ impl<'a> Button<'a> {
                 let draw_cap_bdr = self.style.secondary != SecondaryStyle::Plate;
                 match el.kbd {
                     KbdStyle::Inline => {
-                        for (idx, (sc_shaped, sc_m)) in shaped_tokens.into_iter().enumerate() {
+                        for (idx, sc_shaped) in sc_shaped_measured.iter().enumerate() {
                             if idx > 0 {
                                 x += KBD_INLINE_GAP;
                             }
-                            let sw = sc_m.box_rect.width();
+                            let sw = sc_shaped.width();
                             paint_on_baseline(
                                 ui.painter(),
                                 sc_shaped,
-                                sc_m,
                                 x,
-                                cap_mid_y + sc_m.ascender_h * 0.5 + 0.5,
+                                cap_mid_y + sc_shaped.metrics.ascender_h * 0.5 + 0.5,
+                                palette.kbd_text,
                             );
                             x += sw;
                         }
                     }
                     KbdStyle::SingleCap => {
-                        let tracked_w: f32 = shaped_tokens
-                            .iter()
-                            .map(|(_, m)| m.box_rect.width())
-                            .sum::<f32>()
-                            + KBD_INLINE_GAP * (shaped_tokens.len().saturating_sub(1) as f32);
+                        let tracked_w: f32 =
+                            sc_shaped_measured.iter().map(|s| s.width()).sum::<f32>()
+                                + KBD_INLINE_GAP
+                                    * (sc_shaped_measured.len().saturating_sub(1) as f32);
                         let cap_w = kbd_cap_width(tracked_w, cap_h);
                         let cap_r = Rect::from_center_size(
                             pos2(x + cap_w * 0.5, cap_mid_y),
@@ -1261,28 +1210,28 @@ impl<'a> Button<'a> {
                             }
                         }
                         let mut gx = cap_r.center().x - tracked_w * 0.5;
-                        for (idx, (sc_shaped, sc_m)) in shaped_tokens.into_iter().enumerate() {
+                        for (idx, sc_shaped) in sc_shaped_measured.iter().enumerate() {
                             if idx > 0 {
                                 gx += KBD_INLINE_GAP;
                             }
-                            let sw = sc_m.box_rect.width();
+                            let sw = sc_shaped.width();
                             paint_on_baseline(
                                 ui.painter(),
                                 sc_shaped,
-                                sc_m,
                                 gx,
-                                cap_r.center().y + sc_m.ascender_h * 0.5 + 0.5,
+                                cap_r.center().y + sc_shaped.metrics.ascender_h * 0.5 + 0.5,
+                                palette.kbd_text,
                             );
                             gx += sw;
                         }
                         x += cap_w;
                     }
                     KbdStyle::PerKey => {
-                        for (idx, (sc_shaped, sc_m)) in shaped_tokens.into_iter().enumerate() {
+                        for (idx, sc_shaped) in sc_shaped_measured.iter().enumerate() {
                             if idx > 0 {
                                 x += KBD_CAP_GAP;
                             }
-                            let sw = sc_m.box_rect.width();
+                            let sw = sc_shaped.width();
                             let cap_w = kbd_cap_width(sw, cap_h);
                             let cap_r = Rect::from_center_size(
                                 pos2(x + cap_w * 0.5, cap_mid_y),
@@ -1302,9 +1251,9 @@ impl<'a> Button<'a> {
                             paint_on_baseline(
                                 ui.painter(),
                                 sc_shaped,
-                                sc_m,
                                 cap_r.center().x - sw * 0.5,
-                                cap_r.center().y + sc_m.ascender_h * 0.5 + 0.5,
+                                cap_r.center().y + sc_shaped.metrics.ascender_h * 0.5 + 0.5,
+                                palette.kbd_text,
                             );
                             x += cap_w;
                         }
@@ -1336,12 +1285,12 @@ impl<'a> Button<'a> {
                 if self.emphasis != Emphasis::Primary
                     && self.style.danger_rest == DangerRest::HoverRed
                 {
-                    lerp_color(self.cs.accent().solid(), self.cs.scale(Hue::Red).solid(), eng)
+                    lerp_color(self.cs.accent().solid, self.cs.hue(Hue::Red).solid, eng)
                 } else {
-                    self.cs.scale(Hue::Red).solid()
+                    self.cs.hue(Hue::Red).solid
                 }
             }
-            Tone::Accent | Tone::Neutral => self.cs.accent().solid(),
+            Tone::Accent | Tone::Neutral => self.cs.accent().solid,
         };
         // Lift dark text-safe solid steps (e.g. Light-mode forest green) so the
         // emissive light source stays vibrant and clean in both polarities.
@@ -1364,48 +1313,51 @@ impl<'a> Button<'a> {
         let el = self.style.elements;
         let neu = cs.neutral;
         let acc = cs.accent();
-        let red = cs.scale(Hue::Red);
+        let red = cs.hue(Hue::Red);
 
-        let tone_scale = match self.tone {
+        let tone_pal = match self.tone {
             Tone::Neutral => match self.ground {
-                SurfaceGround::Tinted => acc,
-                SurfaceGround::Canvas | SurfaceGround::Chrome => neu,
+                SurfaceGround::Tinted => TonePal::Hue(acc),
+                SurfaceGround::Canvas | SurfaceGround::Chrome | SurfaceGround::Elevated => {
+                    TonePal::Neutral(neu)
+                }
             },
-            Tone::Accent => acc,
-            Tone::Danger => red,
+            Tone::Accent => TonePal::Hue(acc),
+            Tone::Danger => TonePal::Hue(red),
         };
 
         if self.glow_hero {
-            let text = neu.text_high();
+            let text = neu.text_primary;
             let fill = self.plate_fill.unwrap_or_else(|| match self.ground {
-                SurfaceGround::Canvas => neu.app_bg(),
-                SurfaceGround::Chrome => neu.subtle_bg(),
-                SurfaceGround::Tinted => acc.ui_bg(),
+                SurfaceGround::Canvas => neu.canvas,
+                SurfaceGround::Chrome => neu.subtle,
+                SurfaceGround::Elevated => SurfaceGround::Elevated.fill(cs),
+                SurfaceGround::Tinted => acc.tint_fill,
             });
             return ResolvedButtonColors {
                 fill,
                 border: None,
                 label: text,
                 icon: text,
-                kbd_text: neu.text_low(),
-                kbd_bg: neu.ui_bg(),
-                kbd_border: Some(neu.border_subtle()),
+                kbd_text: neu.text_secondary,
+                kbd_bg: neu.fill,
+                kbd_border: Some(neu.border_subtle),
             };
         }
 
         if self.disabled {
             let (fill, border, text) = match self.emphasis {
-                Emphasis::Primary => (neu.ui_bg(), None, cs.muted_text),
+                Emphasis::Primary => (neu.fill, None, neu.text_muted),
                 Emphasis::Secondary => match self.style.secondary {
-                    SecondaryStyle::Plate => (neu.subtle_bg(), None, cs.muted_text),
+                    SecondaryStyle::Plate => (neu.subtle, None, neu.text_muted),
                     SecondaryStyle::Bordered => {
-                        (neu.subtle_bg(), Some(neu.border_subtle()), cs.muted_text)
+                        (neu.subtle, Some(neu.border_subtle), neu.text_muted)
                     }
                     SecondaryStyle::Outline => {
-                        (Color32::TRANSPARENT, Some(neu.border_subtle()), cs.muted_text)
+                        (Color32::TRANSPARENT, Some(neu.border_subtle), neu.text_muted)
                     }
                 },
-                Emphasis::Ghost => (Color32::TRANSPARENT, None, cs.muted_text),
+                Emphasis::Ghost => (Color32::TRANSPARENT, None, neu.text_muted),
             };
             return ResolvedButtonColors {
                 fill,
@@ -1413,7 +1365,7 @@ impl<'a> Button<'a> {
                 label: text,
                 icon: text,
                 kbd_text: text,
-                kbd_bg: neu.ui_bg(),
+                kbd_bg: neu.fill,
                 kbd_border: None,
             };
         }
@@ -1448,27 +1400,20 @@ impl<'a> Button<'a> {
             Emphasis::Primary => {
                 let (rest, hov, act, on_fill) = match self.tone {
                     Tone::Neutral => {
-                        let base = tone_scale.text_high();
+                        let base = tone_pal.text_primary();
                         // Near-white buttons (Dark mode Restrained) are much more
                         // sensitive to luminance drops than near-black buttons (Light mode).
                         let (h_amt, p_amt) = match cs.mode {
                             Mode::Dark => (0.12, 0.24),
                             Mode::Light => (0.24, 0.40),
                         };
-                        let h_col = lerp_color(base, tone_scale.text_low(), h_amt);
-                        let p_col = lerp_color(base, tone_scale.text_low(), p_amt);
-                        (base, h_col, p_col, tone_scale.app_bg())
+                        let h_col = lerp_color(base, tone_pal.text_secondary(), h_amt);
+                        let p_col = lerp_color(base, tone_pal.text_secondary(), p_amt);
+                        (base, h_col, p_col, tone_pal.canvas())
                     }
                     Tone::Accent | Tone::Danger => {
-                        let base = tone_scale.solid();
-                        let h_col = tone_scale.solid_hover();
-                        let p_col = solid_press_fill(
-                            base,
-                            h_col,
-                            tone_scale.border_hover(),
-                            tone_scale.text_low(),
-                        );
-                        (base, h_col, p_col, tone_scale.on_solid)
+                        let hp = if self.tone == Tone::Danger { red } else { acc };
+                        (hp.solid, hp.solid_hover, hp.solid_active, hp.on_solid)
                     }
                 };
                 let fill = lerp_color(lerp_color(rest, hov, hover_t), act, press_t);
@@ -1487,15 +1432,17 @@ impl<'a> Button<'a> {
             }
             Emphasis::Secondary => {
                 let is_danger = self.tone == Tone::Danger;
-                let rest_scale = if is_danger && self.style.danger_rest != DangerRest::Tinted {
+                let rest_pal = if is_danger && self.style.danger_rest != DangerRest::Tinted {
                     match self.ground {
-                        SurfaceGround::Tinted => acc,
-                        SurfaceGround::Canvas | SurfaceGround::Chrome => neu,
+                        SurfaceGround::Tinted => TonePal::Hue(acc),
+                        SurfaceGround::Canvas | SurfaceGround::Chrome | SurfaceGround::Elevated => {
+                            TonePal::Neutral(neu)
+                        }
                     }
                 } else {
-                    tone_scale
+                    tone_pal
                 };
-                let bdr_for = |sc: super::color::Scale12| match el.elevation {
+                let bdr_for = |sc: TonePal| match el.elevation {
                     ElevationStyle::Tonal => sc.border_subtle(),
                     ElevationStyle::FlatHairline
                     | ElevationStyle::TactileLight
@@ -1504,58 +1451,58 @@ impl<'a> Button<'a> {
                 let (rest_bg, hov_bg, act_bg, rest_bdr, hov_bdr) = match self.style.secondary {
                     SecondaryStyle::Plate => {
                         let hov = if is_danger && self.style.danger_rest != DangerRest::Tinted {
-                            red.ui_bg()
+                            red.tint_fill
                         } else {
-                            tone_scale.ui_bg_hover()
+                            tone_pal.fill_hover()
                         };
                         let act = if is_danger && self.style.danger_rest != DangerRest::Tinted {
-                            red.ui_bg_hover()
+                            red.tint_hover
                         } else {
-                            tone_scale.ui_bg_active()
+                            tone_pal.fill_active()
                         };
-                        (rest_scale.ui_bg(), hov, act, None, None)
+                        (rest_pal.fill(), hov, act, None, None)
                     }
                     SecondaryStyle::Bordered => {
                         let hov = if is_danger && self.style.danger_rest != DangerRest::Tinted {
-                            red.ui_bg()
+                            red.tint_fill
                         } else {
-                            tone_scale.ui_bg_hover()
+                            tone_pal.fill_hover()
                         };
                         let act = if is_danger && self.style.danger_rest != DangerRest::Tinted {
-                            red.ui_bg_hover()
+                            red.tint_hover
                         } else {
-                            tone_scale.ui_bg_active()
+                            tone_pal.fill_active()
                         };
                         (
-                            rest_scale.ui_bg(),
+                            rest_pal.fill(),
                             hov,
                             act,
-                            Some(bdr_for(rest_scale)),
-                            Some(tone_scale.border_hover()),
+                            Some(bdr_for(rest_pal)),
+                            Some(tone_pal.border_strong()),
                         )
                     }
                     SecondaryStyle::Outline => {
                         let (hov, act) =
                             if is_danger && self.style.danger_rest != DangerRest::Tinted {
                                 if cs.mode == Mode::Light {
-                                    (red.subtle_bg(), red.ui_bg())
+                                    (red.tint_bg, red.tint_fill)
                                 } else {
-                                    (red.ui_bg(), red.ui_bg_hover())
+                                    (red.tint_fill, red.tint_hover)
                                 }
                             } else if cs.mode == Mode::Light
                                 && self.tone == Tone::Neutral
                                 && self.ground == SurfaceGround::Canvas
                             {
-                                (tone_scale.subtle_bg(), tone_scale.ui_bg())
+                                (tone_pal.subtle(), tone_pal.fill())
                             } else {
-                                (tone_scale.ui_bg(), tone_scale.ui_bg_hover())
+                                (tone_pal.fill(), tone_pal.fill_hover())
                             };
                         (
                             Color32::TRANSPARENT,
                             hov,
                             act,
-                            Some(rest_scale.border()),
-                            Some(tone_scale.border_hover()),
+                            Some(rest_pal.border()),
+                            Some(tone_pal.border_strong()),
                         )
                     }
                 };
@@ -1576,28 +1523,14 @@ impl<'a> Button<'a> {
                 };
                 let (label, icon) = if is_danger {
                     match self.style.danger_rest {
-                        DangerRest::Tinted => {
-                            let lbl = red.text_high();
-                            let ic = match el.icon_tone {
-                                IconTone::Muted => lerp_color(red.text_low(), lbl, eng),
-                                IconTone::Matched => lbl,
-                            };
-                            (lbl, ic)
-                        }
-                        DangerRest::RedInk => {
-                            let lbl = lerp_color(
-                                red.text_low(),
-                                red.text_high(),
-                                (hover_t * 0.5).max(press_t),
-                            );
-                            (lbl, lbl)
-                        }
+                        DangerRest::Tinted => (red.ink, red.ink),
+                        DangerRest::RedInk => (red.ink, red.ink),
                         DangerRest::HoverRed => {
-                            let rest_lbl = rest_scale.text_high();
-                            let hov_lbl = lerp_color(red.text_low(), red.text_high(), press_t);
+                            let rest_lbl = rest_pal.text_primary();
+                            let hov_lbl = red.ink;
                             let lbl = lerp_color(rest_lbl, hov_lbl, eng);
                             let rest_ic = match el.icon_tone {
-                                IconTone::Muted => rest_scale.text_low(),
+                                IconTone::Muted => rest_pal.text_secondary(),
                                 IconTone::Matched => rest_lbl,
                             };
                             let ic = lerp_color(rest_ic, hov_lbl, eng);
@@ -1605,33 +1538,37 @@ impl<'a> Button<'a> {
                         }
                     }
                 } else {
-                    let lbl = tone_scale.text_high();
+                    let lbl = tone_pal.text_primary();
                     let ic = match el.icon_tone {
-                        IconTone::Muted => lerp_color(tone_scale.text_low(), lbl, eng),
+                        IconTone::Muted => lerp_color(tone_pal.text_secondary(), lbl, eng),
                         IconTone::Matched => lbl,
                     };
                     (lbl, ic)
                 };
-                let kbd_scale = rest_scale;
+                let kbd_scale = rest_pal;
                 ResolvedButtonColors {
                     fill,
                     border,
                     label,
                     icon,
-                    kbd_text: kbd_scale.text_low(),
-                    kbd_bg: kbd_scale.ui_bg_active(),
+                    kbd_text: kbd_scale.text_secondary(),
+                    kbd_bg: kbd_scale.fill_active(),
                     kbd_border: Some(kbd_scale.border_subtle()),
                 }
             }
             Emphasis::Ghost => {
                 let is_danger = self.tone == Tone::Danger;
                 let hov_bg = match self.ground {
-                    SurfaceGround::Chrome => tone_scale.ui_bg_hover(),
-                    SurfaceGround::Canvas | SurfaceGround::Tinted => tone_scale.ui_bg(),
+                    SurfaceGround::Chrome => tone_pal.fill_hover(),
+                    SurfaceGround::Canvas | SurfaceGround::Elevated | SurfaceGround::Tinted => {
+                        tone_pal.fill()
+                    }
                 };
                 let act_bg = match self.ground {
-                    SurfaceGround::Chrome => tone_scale.ui_bg_active(),
-                    SurfaceGround::Canvas | SurfaceGround::Tinted => tone_scale.ui_bg_hover(),
+                    SurfaceGround::Chrome => tone_pal.fill_active(),
+                    SurfaceGround::Canvas | SurfaceGround::Elevated | SurfaceGround::Tinted => {
+                        tone_pal.fill_hover()
+                    }
                 };
                 let eng = hover_t.max(press_t);
                 let fill = if eng <= 0.001 {
@@ -1641,30 +1578,23 @@ impl<'a> Button<'a> {
                 };
                 let (label, icon) = if is_danger {
                     match self.style.danger_rest {
-                        DangerRest::Tinted | DangerRest::RedInk => {
-                            let rest_lbl = match self.style.ghost_rest {
-                                GhostRest::Muted => red.text_low(),
-                                GhostRest::Primary => {
-                                    lerp_color(red.text_low(), red.text_high(), 0.25)
-                                }
-                            };
-                            let lbl = lerp_color(rest_lbl, red.text_high(), eng);
-                            (lbl, lbl)
-                        }
+                        DangerRest::Tinted | DangerRest::RedInk => (red.ink, red.ink),
                         DangerRest::HoverRed => {
-                            let base_scale = match self.ground {
-                                SurfaceGround::Tinted => acc,
-                                SurfaceGround::Canvas | SurfaceGround::Chrome => neu,
+                            let base_pal = match self.ground {
+                                SurfaceGround::Tinted => TonePal::Hue(acc),
+                                SurfaceGround::Canvas
+                                | SurfaceGround::Chrome
+                                | SurfaceGround::Elevated => TonePal::Neutral(neu),
                             };
                             let rest_lbl = match self.style.ghost_rest {
-                                GhostRest::Muted => base_scale.text_low(),
-                                GhostRest::Primary => base_scale.text_high(),
+                                GhostRest::Muted => base_pal.text_secondary(),
+                                GhostRest::Primary => base_pal.text_primary(),
                             };
                             let rest_ic = match (self.style.ghost_rest, el.icon_tone) {
-                                (GhostRest::Primary, IconTone::Matched) => base_scale.text_high(),
-                                _ => base_scale.text_low(),
+                                (GhostRest::Primary, IconTone::Matched) => base_pal.text_primary(),
+                                _ => base_pal.text_secondary(),
                             };
-                            let target_red = lerp_color(red.text_low(), red.text_high(), press_t);
+                            let target_red = red.ink;
                             (
                                 lerp_color(rest_lbl, target_red, eng),
                                 lerp_color(rest_ic, target_red, eng),
@@ -1674,14 +1604,17 @@ impl<'a> Button<'a> {
                 } else {
                     match self.style.ghost_rest {
                         GhostRest::Muted => {
-                            let lbl =
-                                lerp_color(tone_scale.text_low(), tone_scale.text_high(), eng);
+                            let lbl = lerp_color(
+                                tone_pal.text_secondary(),
+                                tone_pal.text_primary(),
+                                eng,
+                            );
                             (lbl, lbl)
                         }
                         GhostRest::Primary => {
-                            let lbl = tone_scale.text_high();
+                            let lbl = tone_pal.text_primary();
                             let ic = match el.icon_tone {
-                                IconTone::Muted => lerp_color(tone_scale.text_low(), lbl, eng),
+                                IconTone::Muted => lerp_color(tone_pal.text_secondary(), lbl, eng),
                                 IconTone::Matched => lbl,
                             };
                             (lbl, ic)
@@ -1693,11 +1626,80 @@ impl<'a> Button<'a> {
                     border: None,
                     label,
                     icon,
-                    kbd_text: cs.muted_text,
-                    kbd_bg: tone_scale.ui_bg(),
-                    kbd_border: Some(tone_scale.border_subtle()),
+                    kbd_text: neu.text_muted,
+                    kbd_bg: tone_pal.fill(),
+                    kbd_border: Some(tone_pal.border_subtle()),
                 }
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TonePal {
+    Neutral(NeutralPalette),
+    Hue(HuePalette),
+}
+
+impl TonePal {
+    fn canvas(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.canvas,
+            Self::Hue(h) => h.tint_bg,
+        }
+    }
+    fn subtle(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.subtle,
+            Self::Hue(h) => h.tint_bg,
+        }
+    }
+    fn fill(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.fill,
+            Self::Hue(h) => h.tint_fill,
+        }
+    }
+    fn fill_hover(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.fill_hover,
+            Self::Hue(h) => h.tint_hover,
+        }
+    }
+    fn fill_active(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.fill_active,
+            Self::Hue(h) => h.tint_active,
+        }
+    }
+    fn border_subtle(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.border_subtle,
+            Self::Hue(h) => h.border,
+        }
+    }
+    fn border(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.border,
+            Self::Hue(h) => h.border,
+        }
+    }
+    fn border_strong(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.border_strong,
+            Self::Hue(h) => h.border_strong,
+        }
+    }
+    fn text_secondary(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.text_secondary,
+            Self::Hue(h) => h.ink,
+        }
+    }
+    fn text_primary(self) -> Color32 {
+        match self {
+            Self::Neutral(n) => n.text_primary,
+            Self::Hue(h) => h.ink,
         }
     }
 }
@@ -1934,23 +1936,6 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
-pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
-}
-
-/// Press fill for solid Step-9 buttons: bright/white solids (Dark `Ink`, Light
-/// `Yellow`) step subtly past hover instead of plunging toward dark gray.
-pub(crate) fn solid_press_fill(
-    base: Color32, hov: Color32, border_hover: Color32, _text_low: Color32,
-) -> Color32 {
-    let lum = (0.299 * base.r() as f32 + 0.587 * base.g() as f32 + 0.114 * base.b() as f32) / 255.0;
-    if lum >= 0.78 {
-        lerp_color(hov, border_hover, 0.16)
-    } else {
-        lerp_color(base, border_hover, 0.35)
-    }
-}
-
 fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t) * (1.0 - t)
@@ -2019,7 +2004,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::components::install(&ctx);
         let _ = workspace_rs::register_font_system(&ctx);
-        let cs = ColorSystem::derive(super::super::color::ThemeSeed::mnemonic(), Mode::Dark);
+        let cs = ColorSystem::derive(lb_ui::tokens::ThemeSeed::mnemonic(), Mode::Dark);
 
         let tight = Rect::from_min_size(pos2(10.0, 10.0), vec2(22.0, 22.0));
         let btn_h = ButtonSize::Compact.height();

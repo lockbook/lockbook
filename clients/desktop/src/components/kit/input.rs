@@ -17,11 +17,14 @@ use lb_ui::core::{FrameInput, KeyPress, MeasureCtx, PaintCtx};
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 
-use super::button::{AnimChannel, SurfaceGround, lerp_color};
-use super::color::ColorSystem;
+use lb_ui::tokens::{
+    ColorSystem, Space, SurfaceGround, TextRole, Weight, lerp_color,
+};
+
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+
+use super::button::AnimChannel;
 use super::elements::{DesignElements, KbdStyle, paint_focus_halo, paint_icon_centered};
-use super::space::Space;
-use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
 type InputRewrite<'a> = dyn FnOnce(&str, usize, usize) -> (String, usize, usize) + 'a;
 
@@ -565,7 +568,7 @@ impl InputSize {
     pub const fn font_size(self) -> f32 {
         match self {
             Self::Compact => 13.5,
-            Self::Default => TextRole::Ui.size(),
+            Self::Default => TextRole::Body.size(),
             Self::Command => 15.0,
         }
     }
@@ -573,7 +576,7 @@ impl InputSize {
     pub const fn line_height(self) -> f32 {
         match self {
             Self::Compact => 18.0,
-            Self::Default => TextRole::Ui.line_height(),
+            Self::Default => TextRole::Body.line_height(),
             Self::Command => 22.0,
         }
     }
@@ -1004,10 +1007,10 @@ impl<'a> TextInput<'a> {
         let cy = rect.center().y;
 
         if let Some(icon) = self.leading {
-            let ic_col = self.leading_ink.unwrap_or_else(|| match self.validation {
-                InputValidation::Error => dng.text_low(),
-                InputValidation::Valid => ok.text_low(),
-                InputValidation::None | InputValidation::Checking => cs.muted_text,
+            let ic_col = self.leading_ink.unwrap_or(match self.validation {
+                InputValidation::Error => dng.ink,
+                InputValidation::Valid => ok.ink,
+                InputValidation::None | InputValidation::Checking => neu.text_muted,
             });
             paint_icon_centered(
                 ui.painter(),
@@ -1025,21 +1028,19 @@ impl<'a> TextInput<'a> {
         if let Some(chip_lbl) = self.leading_chip {
             let chip_h = (h - 10.0).clamp(18.0, 22.0);
             let max_chip_lbl_w = (width * 0.38).clamp(48.0, 140.0);
-            let (csh, cm) = prepare_custom(
+            let csh = prepare_custom(
                 ui.ctx(),
                 chip_lbl,
-                TextRole::Kicker.size(),
-                TextRole::Kicker.line_height(),
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Strong,
-                acc.text_low(),
                 max_chip_lbl_w,
                 1,
-                false,
                 false,
             );
             let chip_pad_l = 7.0;
             let close_slot = 16.0;
-            let chip_w = (chip_pad_l + cm.box_rect.width() + 4.0 + close_slot + 2.0)
+            let chip_w = (chip_pad_l + csh.width() + 4.0 + close_slot + 2.0)
                 .min((x_right - x_left - 56.0).max(40.0));
             let chip_r = Rect::from_center_size(pos2(x_left + chip_w * 0.5, cy), vec2(chip_w, chip_h));
             let chip_hit = Rect::from_center_size(chip_r.center(), vec2(chip_w.max(24.0), chip_h.max(24.0)));
@@ -1058,23 +1059,23 @@ impl<'a> TextInput<'a> {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let chip_fill = if over_close || chip_resp.hovered() {
-                acc.ui_bg_hover()
+                acc.tint_hover
             } else {
-                acc.subtle_bg()
+                acc.tint_bg
             };
             ui.painter().rect_filled(chip_r, chip_rad, chip_fill);
             ui.painter().rect_stroke(
                 chip_r,
                 chip_rad,
-                Stroke::new(1.0, acc.border_subtle()),
+                Stroke::new(1.0, acc.border),
                 StrokeKind::Inside,
             );
             paint_on_baseline(
                 ui.painter(),
-                csh,
-                cm,
+                &csh,
                 chip_r.left() + chip_pad_l,
-                cy + cm.ascender_h * 0.5,
+                cy + csh.metrics.ascender_h * 0.5,
+                acc.ink,
             );
             paint_icon_centered(
                 ui.painter(),
@@ -1082,7 +1083,7 @@ impl<'a> TextInput<'a> {
                 phosphor::X,
                 10.5,
                 el.icon_style,
-                if over_close { acc.text_high() } else { acc.text_low() },
+                acc.ink,
             );
             if chip_resp.clicked() && !passive {
                 chip_dismissed = true;
@@ -1114,7 +1115,7 @@ impl<'a> TextInput<'a> {
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.ui_bg_hover());
+                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.fill_hover);
             }
             paint_icon_centered(
                 ui.painter(),
@@ -1123,11 +1124,11 @@ impl<'a> TextInput<'a> {
                 14.5,
                 el.icon_style,
                 if show_check {
-                    ok.text_low()
+                    ok.ink
                 } else if a_resp.hovered() {
-                    neu.text_high()
+                    neu.text_primary
                 } else {
-                    cs.muted_text
+                    neu.text_muted
                 },
             );
             if a_resp.clicked() {
@@ -1147,7 +1148,7 @@ impl<'a> TextInput<'a> {
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.ui_bg_hover());
+                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.fill_hover);
             }
             let glyph = if **revealed { phosphor::EYE_SLASH } else { phosphor::EYE };
             paint_icon_centered(
@@ -1156,7 +1157,7 @@ impl<'a> TextInput<'a> {
                 glyph,
                 15.0,
                 el.icon_style,
-                if a_resp.hovered() || **revealed { neu.text_high() } else { cs.muted_text },
+                if a_resp.hovered() || **revealed { neu.text_primary } else { neu.text_muted },
             );
             if a_resp.clicked() {
                 **revealed = !**revealed;
@@ -1174,7 +1175,7 @@ impl<'a> TextInput<'a> {
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.ui_bg_hover());
+                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.fill_hover);
             }
             paint_icon_centered(
                 ui.painter(),
@@ -1182,7 +1183,7 @@ impl<'a> TextInput<'a> {
                 phosphor::X,
                 13.0,
                 el.icon_style,
-                if a_resp.hovered() { neu.text_high() } else { cs.muted_text },
+                if a_resp.hovered() { neu.text_primary } else { neu.text_muted },
             );
             if a_resp.clicked() {
                 self.text.clear();
@@ -1204,47 +1205,55 @@ impl<'a> TextInput<'a> {
         }
         if let Some(chord) = self.trailing_kbd {
             if self.text.is_empty() && (!real_focused || self.borderless) {
-                let kbd_w = paint_kbd_right(ui, cs, el.kbd, chord, x_right, cy, h, cs.muted_text);
+                let kbd_w = paint_kbd_right(ui, cs, el.kbd, chord, x_right, cy, h, neu.text_muted);
                 x_right -= kbd_w + 6.0;
             }
         }
 
         if let Some(meta) = self.trailing_meta {
             if !meta.is_empty() {
-                let (m_sh, m_m) = prepare_custom(
+                let m_sh = prepare_custom(
                     ui.ctx(),
                     meta,
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Regular,
-                    cs.muted_text,
                     96.0,
                     1,
                     true,
-                    false,
                 );
-                let mw = m_m.box_rect.width();
-                paint_on_baseline(ui.painter(), m_sh, m_m, x_right - mw, cy + m_m.ascender_h * 0.5);
+                let mw = m_sh.width();
+                paint_on_baseline(
+                    ui.painter(),
+                    &m_sh,
+                    x_right - mw,
+                    cy + m_sh.metrics.ascender_h * 0.5,
+                    neu.text_muted,
+                );
                 x_right -= mw + Space::S8.pts();
             }
         }
 
         if let Some(suffix) = self.trailing_static {
             if !suffix.is_empty() {
-                let (s_sh, s_m) = prepare_custom(
+                let s_sh = prepare_custom(
                     ui.ctx(),
                     suffix,
                     self.size.font_size(),
                     self.size.line_height(),
                     Weight::Regular,
-                    cs.muted_text,
                     72.0,
                     1,
                     self.mono,
-                    false,
                 );
-                let sw = s_m.box_rect.width();
-                paint_on_baseline(ui.painter(), s_sh, s_m, x_right - sw, cy + s_m.ascender_h * 0.5);
+                let sw = s_sh.width();
+                paint_on_baseline(
+                    ui.painter(),
+                    &s_sh,
+                    x_right - sw,
+                    cy + s_sh.metrics.ascender_h * 0.5,
+                    neu.text_muted,
+                );
                 x_right -= sw + 4.0;
             }
         }
@@ -1266,17 +1275,17 @@ impl<'a> TextInput<'a> {
         let lh = self.size.line_height();
         let edit_rect = Rect::from_min_size(pos2(x_left, cy - lh * 0.5), vec2(edit_w, lh));
 
-        let text_col = if self.disabled { cs.muted_text } else { neu.text_high() };
+        let text_col = if self.disabled { neu.text_muted } else { neu.text_primary };
         let caret_col = match self.style.focus {
-            InputFocus::NeutralCrisp => neu.text_high(),
-            InputFocus::AccentRing | InputFocus::SoftGlow => acc.solid(),
+            InputFocus::NeutralCrisp => neu.text_primary,
+            InputFocus::AccentRing | InputFocus::SoftGlow => acc.solid,
         };
 
         if passive {
             // Paint static text cleanly without taking real focus
             let display_owned: String;
             let (txt, ink) = if self.text.is_empty() {
-                (self.hint, cs.muted_text)
+                (self.hint, neu.text_muted)
             } else if self.password {
                 display_owned =
                     std::iter::repeat_n(self.style.mask_glyph.ch(), self.text.chars().count())
@@ -1285,29 +1294,33 @@ impl<'a> TextInput<'a> {
             } else {
                 (self.text.as_str(), text_col)
             };
-            let (sh, m) = prepare_custom(
+            let sh = prepare_custom(
                 ui.ctx(),
                 txt,
                 self.size.font_size(),
                 lh,
                 Weight::Regular,
-                ink,
                 edit_w,
                 1,
                 self.mono,
-                false,
             );
             if self.force_focus_preview && !self.disabled && select_all_active && !self.text.is_empty() {
-                let sel_w = m.box_rect.width().min(edit_w);
+                let sel_w = sh.width().min(edit_w);
                 let sel_r = Rect::from_min_max(
                     pos2(x_left - 1.5, cy - lh * 0.42),
                     pos2((x_left + sel_w + 1.5).min(x_right), cy + lh * 0.42),
                 );
-                ui.painter().rect_filled(sel_r, 2.5, acc.ui_bg_hover());
+                ui.painter().rect_filled(sel_r, 2.5, acc.tint_hover);
             }
-            let placed = paint_on_baseline(ui.painter(), sh, m, x_left, cy + m.ascender_h * 0.5);
+            let placed = paint_on_baseline(
+                ui.painter(),
+                &sh,
+                x_left,
+                cy + sh.metrics.ascender_h * 0.5,
+                ink,
+            );
             if self.force_focus_preview && !self.disabled && (!select_all_active || self.text.is_empty()) {
-                let cx = (placed.box_rect.right() + 1.5).min(x_right - 1.0);
+                let cx = (placed.right() + 1.5).min(x_right - 1.0);
                 ui.painter().vline(
                     cx,
                     (cy - lh * 0.38)..=(cy + lh * 0.38),
@@ -1365,8 +1378,8 @@ impl<'a> TextInput<'a> {
                 edit_rect,
                 rect,
                 text_col,
-                cs.muted_text,
-                acc.ui_bg_hover(),
+                neu.text_muted,
+                acc.tint_hover,
                 caret_col,
             );
         }
@@ -1410,17 +1423,19 @@ pub(crate) fn paint_input_frame(
     let InputFrameState { hover_t, focus_t, .. } = st;
     let (rest_fill, focus_fill, rest_border) = if st.seamless {
         let hov_fill = match ground {
-            SurfaceGround::Canvas => neu.subtle_bg(),
-            SurfaceGround::Chrome | SurfaceGround::Tinted => neu.ui_bg(),
+            SurfaceGround::Canvas => neu.subtle,
+            SurfaceGround::Chrome | SurfaceGround::Elevated | SurfaceGround::Tinted => neu.fill,
         };
         let rest =
             if hover_t > 0.01 { hov_fill.gamma_multiply(hover_t) } else { Color32::TRANSPARENT };
         let ffill = match ground {
-            SurfaceGround::Canvas => neu.app_bg(),
-            SurfaceGround::Chrome | SurfaceGround::Tinted => el.surface.card_fill(cs),
+            SurfaceGround::Canvas => neu.canvas,
+            SurfaceGround::Chrome | SurfaceGround::Elevated | SurfaceGround::Tinted => {
+                el.surface.card_fill(cs)
+            }
         };
         let rb = if hover_t > 0.01 {
-            neu.border_subtle().gamma_multiply(hover_t)
+            neu.border_subtle.gamma_multiply(hover_t)
         } else {
             Color32::TRANSPARENT
         };
@@ -1429,79 +1444,80 @@ pub(crate) fn paint_input_frame(
         match style.frame {
             InputFrame::FilledBorder => {
                 let rf = match (cs.mode, ground) {
-                    (Mode::Light, SurfaceGround::Canvas) => neu.subtle_bg(),
-                    (Mode::Light, _) => neu.app_bg(),
-                    (Mode::Dark, SurfaceGround::Canvas) => neu.subtle_bg(),
-                    (Mode::Dark, _) => neu.ui_bg(),
+                    (Mode::Light, SurfaceGround::Canvas) => neu.subtle,
+                    (Mode::Light, _) => neu.canvas,
+                    (Mode::Dark, SurfaceGround::Canvas) => neu.subtle,
+                    (Mode::Dark, _) => neu.fill,
                 };
                 let ff = match cs.mode {
-                    Mode::Light => neu.app_bg(),
-                    Mode::Dark => neu.app_bg(),
+                    Mode::Light => neu.canvas,
+                    Mode::Dark => neu.canvas,
                 };
-                let rb = lerp_color(neu.border_subtle(), neu.border(), hover_t);
+                let rb = lerp_color(neu.border_subtle, neu.border, hover_t);
                 (rf, ff, rb)
             }
             InputFrame::Outlined => {
                 let rf = match ground {
-                    SurfaceGround::Canvas => Color32::TRANSPARENT,
-                    SurfaceGround::Chrome => neu.app_bg().gamma_multiply(0.5),
-                    SurfaceGround::Tinted => Color32::TRANSPARENT,
+                    SurfaceGround::Canvas | SurfaceGround::Elevated | SurfaceGround::Tinted => {
+                        Color32::TRANSPARENT
+                    }
+                    SurfaceGround::Chrome => neu.canvas.gamma_multiply(0.5),
                 };
-                let rb = lerp_color(neu.border(), neu.border_hover(), hover_t);
+                let rb = lerp_color(neu.border, neu.border_strong, hover_t);
                 (rf, rf, rb)
             }
             InputFrame::Recessed => {
                 let rf = match (cs.mode, ground) {
-                    (Mode::Light, SurfaceGround::Canvas) => neu.ui_bg(),
-                    (Mode::Light, _) => neu.ui_bg_hover().gamma_multiply(0.75),
-                    (Mode::Dark, SurfaceGround::Canvas) => neu.ui_bg(),
-                    (Mode::Dark, _) => neu.app_bg(),
+                    (Mode::Light, SurfaceGround::Canvas) => neu.fill,
+                    (Mode::Light, _) => neu.fill_hover.gamma_multiply(0.75),
+                    (Mode::Dark, SurfaceGround::Canvas) => neu.fill,
+                    (Mode::Dark, _) => neu.canvas,
                 };
-                let ff = lerp_color(rf, neu.app_bg(), 0.5);
+                let ff = lerp_color(rf, neu.canvas, 0.5);
                 (rf, ff, Color32::TRANSPARENT)
             }
             InputFrame::Underlined => {
-                let rb = lerp_color(neu.border(), neu.border_hover(), hover_t);
+                let rb = lerp_color(neu.border, neu.border_strong, hover_t);
                 (Color32::TRANSPARENT, Color32::TRANSPARENT, rb)
             }
         }
     };
 
     let fill = if st.disabled {
-        neu.subtle_bg().gamma_multiply(0.6)
+        neu.subtle.gamma_multiply(0.6)
     } else {
         lerp_color(rest_fill, focus_fill, focus_t)
     };
 
     let (focus_stroke_col, focus_stroke_w, halo_col) = match st.validation {
         InputValidation::Error => (
-            dng.border_hover(),
+            dng.border_strong,
             1.5,
-            if focus_t > 0.01 { Some(dng.ui_bg().gamma_multiply(focus_t)) } else { None },
+            if focus_t > 0.01 { Some(dng.tint_fill.gamma_multiply(focus_t)) } else { None },
         ),
         InputValidation::Valid => (
-            ok.border_hover(),
+            ok.border_strong,
             1.25,
             if focus_t > 0.01 && style.focus == InputFocus::SoftGlow {
-                Some(ok.ui_bg().gamma_multiply(focus_t))
+                Some(ok.tint_fill.gamma_multiply(focus_t))
             } else {
                 None
             },
         ),
         InputValidation::None | InputValidation::Checking => match style.focus {
-            InputFocus::AccentRing => (acc.border_hover(), 1.5, None),
-            InputFocus::NeutralCrisp => (neu.text_high(), 1.25, None),
+            InputFocus::AccentRing => (acc.border_strong, 1.5, None),
+            InputFocus::NeutralCrisp => (neu.text_primary, 1.25, None),
             InputFocus::SoftGlow => (
-                acc.border_hover(),
+                acc.border_strong,
                 1.0,
-                if focus_t > 0.01 { Some(acc.ui_bg().gamma_multiply(focus_t)) } else { None },
+                if focus_t > 0.01 { Some(acc.tint_fill.gamma_multiply(focus_t)) } else { None },
             ),
         },
     };
 
     if style.frame == InputFrame::Underlined && !st.seamless {
         let line_col = if st.validation == InputValidation::Error {
-            dng.border_hover()
+            dng.border_strong
         } else if focus_t > 0.01 {
             lerp_color(rest_border, focus_stroke_col, focus_t)
         } else {
@@ -1523,11 +1539,11 @@ pub(crate) fn paint_input_frame(
             painter.rect_filled(rect, rad, fill);
         }
         let (stroke_col, stroke_w) = if st.disabled {
-            (neu.border_subtle(), 1.0)
+            (neu.border_subtle, 1.0)
         } else if st.validation == InputValidation::Error {
-            (dng.border_hover(), 1.5)
+            (dng.border_strong, 1.5)
         } else if st.validation == InputValidation::Valid && focus_t < 0.01 {
-            (ok.border(), 1.0)
+            (ok.border, 1.0)
         } else if focus_t > 0.01 {
             let start = if rest_border == Color32::TRANSPARENT {
                 focus_stroke_col.gamma_multiply(0.0)
@@ -1550,7 +1566,7 @@ pub(crate) fn paint_kbd_right(
     ui: &Ui, cs: &ColorSystem, kbd: KbdStyle, tokens: &[&str], right_x: f32, cy: f32, field_h: f32,
     ink: Color32,
 ) -> f32 {
-    let caps = KbdCaps { fill: cs.neutral.ui_bg(), border: Some(cs.neutral.border_subtle()) };
+    let caps = KbdCaps { fill: cs.neutral.fill, border: Some(cs.neutral.border_subtle) };
     paint_kbd_right_on(ui, kbd, tokens, right_x, cy, field_h, ink, caps)
 }
 
@@ -1582,17 +1598,13 @@ pub(crate) fn measure_kbd(ui: &Ui, kbd: KbdStyle, tokens: &[&str], field_h: f32)
             prepare_custom(
                 ui.ctx(),
                 tok,
-                TextRole::Kicker.size(),
-                TextRole::Kicker.line_height(),
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Regular,
-                Color32::WHITE,
                 48.0,
                 1,
                 false,
-                false,
             )
-            .1
-            .box_rect
             .width()
         })
         .collect();
@@ -1625,30 +1637,28 @@ pub(crate) fn paint_kbd_right_on(
             prepare_custom(
                 ui.ctx(),
                 tok,
-                TextRole::Kicker.size(),
-                TextRole::Kicker.line_height(),
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Regular,
-                ink,
                 48.0,
                 1,
-                false,
                 false,
             )
         })
         .collect();
-    let widths: Vec<f32> = shaped.iter().map(|(_, m)| m.box_rect.width()).collect();
+    let widths: Vec<f32> = shaped.iter().map(|s| s.width()).collect();
     let tracked_w: f32 =
         widths.iter().sum::<f32>() + inline_gap * (shaped.len().saturating_sub(1) as f32);
     let total_w = kbd_chord_width(kbd, &widths, cap_h);
     let mut x = right_x - total_w;
     match kbd {
         KbdStyle::Inline => {
-            for (i, (sh, m)) in shaped.into_iter().enumerate() {
+            for (i, sh) in shaped.iter().enumerate() {
                 if i > 0 {
                     x += inline_gap;
                 }
-                let w = m.box_rect.width();
-                paint_on_baseline(ui.painter(), sh, m, x, cy + m.ascender_h * 0.5);
+                let w = sh.width();
+                paint_on_baseline(ui.painter(), sh, x, cy + sh.metrics.ascender_h * 0.5, ink);
                 x += w;
             }
         }
@@ -1660,21 +1670,21 @@ pub(crate) fn paint_kbd_right_on(
                     .rect_stroke(r, 4.0, Stroke::new(1.0, bdr), StrokeKind::Inside);
             }
             let mut gx = r.center().x - tracked_w * 0.5;
-            for (i, (sh, m)) in shaped.into_iter().enumerate() {
+            for (i, sh) in shaped.iter().enumerate() {
                 if i > 0 {
                     gx += inline_gap;
                 }
-                let w = m.box_rect.width();
-                paint_on_baseline(ui.painter(), sh, m, gx, cy + m.ascender_h * 0.5);
+                let w = sh.width();
+                paint_on_baseline(ui.painter(), sh, gx, cy + sh.metrics.ascender_h * 0.5, ink);
                 gx += w;
             }
         }
         KbdStyle::PerKey => {
-            for (i, (sh, m)) in shaped.into_iter().enumerate() {
+            for (i, sh) in shaped.iter().enumerate() {
                 if i > 0 {
                     x += cap_gap;
                 }
-                let w = m.box_rect.width();
+                let w = sh.width();
                 let cw = (w + 8.0).max(cap_h);
                 let r = Rect::from_center_size(pos2(x + cw * 0.5, cy), vec2(cw, cap_h));
                 ui.painter().rect_filled(r, 4.0, caps.fill);
@@ -1685,9 +1695,9 @@ pub(crate) fn paint_kbd_right_on(
                 paint_on_baseline(
                     ui.painter(),
                     sh,
-                    m,
                     r.center().x - w * 0.5,
-                    cy + m.ascender_h * 0.5,
+                    cy + sh.metrics.ascender_h * 0.5,
+                    ink,
                 );
                 x += cw;
             }

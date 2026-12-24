@@ -145,8 +145,8 @@ pub fn resize_over_workspace(ctx: &egui::Context, ds: &DesktopDs, _header_h: f32
                 .animate_bool_with_time(drag_id.with("glow"), active, 0.12);
             let painter = ui.painter();
             let seam_x = edge_x - 0.5;
-            let rest_rule = ds.cs.neutral.border_subtle();
-            let accent = ds.cs.accent().solid();
+            let rest_rule = ds.cs.neutral.border_subtle;
+            let accent = ds.cs.accent().solid;
             if glow_t > 0.01 {
                 let halo = accent.gamma_multiply(0.22 * glow_t);
                 painter.vline(
@@ -206,7 +206,7 @@ pub fn paint_split_line(ctx: &egui::Context, ds: &DesktopDs, _header_h: f32) {
         return;
     };
     let seam_x = state.outer_rect.right() - 0.5;
-    let rule = ds.cs.neutral.border_subtle();
+    let rule = ds.cs.neutral.border_subtle;
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
         egui::Id::unique("shell_sidebar_split_line"),

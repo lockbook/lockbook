@@ -2,14 +2,15 @@
 //! Phosphor icon + label with DS `SelectionChrome` and smooth hover motion.
 
 use egui::{Color32, CornerRadius, CursorIcon, Response, Stroke, StrokeKind, Ui, pos2, vec2};
+use lb_ui::tokens::{SurfaceGround, Weight, lerp_color};
 
 use crate::components::ds::{
     DesktopDs,
-    kit::button::{AnimChannel, SurfaceGround, lerp_color},
+    kit::button::AnimChannel,
     kit::chrome::SelectionChrome,
     kit::elements::paint_icon_centered,
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::foundation::chrome::control_height;
 use crate::components::foundation::color::Theme;
 use crate::components::foundation::space::control as control_space;
@@ -97,14 +98,14 @@ impl<'a> NavItem<'a> {
             (sc.fill, sc.stroke, sc.text, sc.icon)
         } else {
             let fill = if press_t > 0.005 {
-                lerp_color(ds.cs.neutral.ui_bg_hover(), ds.cs.neutral.ui_bg_active(), press_t)
+                lerp_color(ds.cs.neutral.fill_hover, ds.cs.neutral.fill_active, press_t)
             } else if hover_t > 0.005 {
-                ds.cs.neutral.ui_bg_hover().gamma_multiply(hover_t)
+                ds.cs.neutral.fill_hover.gamma_multiply(hover_t)
             } else {
                 Color32::TRANSPARENT
             };
-            let ink = lerp_color(ds.cs.neutral.text_low(), ds.cs.neutral.text_high(), hover_t);
-            let icon_ink = lerp_color(ds.cs.muted_text, ds.cs.neutral.text_high(), hover_t);
+            let ink = lerp_color(ds.cs.neutral.text_secondary, ds.cs.neutral.text_primary, hover_t);
+            let icon_ink = lerp_color(ds.cs.neutral.text_muted, ds.cs.neutral.text_primary, hover_t);
             (fill, Stroke::NONE, ink, icon_ink)
         };
 
@@ -131,19 +132,17 @@ impl<'a> NavItem<'a> {
         let text_x = wash.left() + pad_x + icon_sz + 8.0;
         let text_w = (wash.right() - pad_x - text_x).max(16.0);
         let weight = if self.selected { Weight::Strong } else { Weight::Regular };
-        let (sh, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             &self.label,
             13.5,
             18.0,
             weight,
-            ink,
             text_w,
             1,
             false,
-            false,
         );
-        paint_on_baseline(ui.painter(), sh, m, text_x, cy + m.ascender_h * 0.5);
+        paint_on_baseline(ui.painter(), &sh, text_x, cy + sh.metrics.ascender_h * 0.5, ink);
 
         response
     }

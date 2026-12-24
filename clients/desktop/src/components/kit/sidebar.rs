@@ -3,9 +3,7 @@
 //! the `Sidebar` workbench page and `Files` sidebar shells.
 
 use egui::Color32;
-
-use super::button::SurfaceGround;
-use super::color::ColorSystem;
+use lb_ui::tokens::{ColorSystem, SurfaceGround};
 
 /// How the sidebar visually separates from the main editor canvas — saved
 /// independently per Light / Dark mode in `ModeLook`.
@@ -41,16 +39,16 @@ impl SidebarGround {
     /// Surface fill color inside the sidebar tree area.
     pub fn sidebar_fill(self, cs: &ColorSystem) -> Color32 {
         match self {
-            Self::Tinted => cs.neutral.subtle_bg(),
-            Self::PureWhite | Self::FloatingCard => cs.neutral.app_bg(),
+            Self::Tinted => cs.neutral.subtle,
+            Self::PureWhite | Self::FloatingCard => cs.neutral.canvas,
         }
     }
 
-    /// Outer window mat behind floating cards (equals `app_bg` for flat splits).
+    /// Outer window mat behind floating cards (equals `canvas` for flat splits).
     pub fn mat_fill(self, cs: &ColorSystem) -> Color32 {
         match self {
-            Self::FloatingCard => cs.neutral.subtle_bg(),
-            Self::Tinted | Self::PureWhite => cs.neutral.app_bg(),
+            Self::FloatingCard => cs.neutral.subtle,
+            Self::Tinted | Self::PureWhite => cs.neutral.canvas,
         }
     }
 

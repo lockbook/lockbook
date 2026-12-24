@@ -19,7 +19,8 @@ use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 use workspace_rs::workspace::ThreadBadge;
 
-use super::color::{Accent, ColorSystem, Hue, Scale12};
+use lb_ui::tokens::{Accent, ColorSystem, Hue, HuePalette};
+
 use super::elements::FileIconPalette;
 
 /// Lockbook's major vault object / file types.
@@ -118,17 +119,17 @@ impl FileIcon {
     pub fn phosphor_color(self, cs: &ColorSystem, palette: FileIconPalette) -> Color32 {
         match palette {
             FileIconPalette::Accent => match self {
-                Self::Lockbook | Self::Folder | Self::FolderOpen => cs.accent().solid(),
-                _ => cs.accent().text_low(),
+                Self::Lockbook | Self::Folder | Self::FolderOpen => cs.accent().solid,
+                _ => cs.accent().ink,
             },
             FileIconPalette::PerType => match self {
-                Self::Lockbook | Self::Folder | Self::FolderOpen => cs.accent().solid(),
-                Self::Note => cs.neutral.text_low(),
-                Self::Drawing => cs.scale(Hue::Magenta).text_low(),
-                Self::Image => cs.scale(Hue::Green).text_low(),
-                Self::Pdf => cs.scale(Hue::Red).text_low(),
-                Self::Code => cs.scale(Hue::Blue).text_low(),
-                Self::Thread => cs.scale(Hue::Cyan).text_low(),
+                Self::Lockbook | Self::Folder | Self::FolderOpen => cs.accent().solid,
+                Self::Note => cs.neutral.text_secondary,
+                Self::Drawing => cs.hue(Hue::Magenta).ink,
+                Self::Image => cs.hue(Hue::Green).ink,
+                Self::Pdf => cs.hue(Hue::Red).ink,
+                Self::Code => cs.hue(Hue::Blue).ink,
+                Self::Thread => cs.hue(Hue::Cyan).ink,
             },
         }
     }
@@ -194,7 +195,7 @@ pub fn paint_thread_badge_dot(
     let half = icon_size * 0.5;
     let dot_center = pos2(icon_center.x + half * 0.72, icon_center.y - half * 0.68);
     let dot_col =
-        if ground == cs.accent().solid() { cs.accent().on_solid } else { cs.accent().solid() };
+        if ground == cs.accent().solid { cs.accent().on_solid } else { cs.accent().solid };
     let painter = ui.painter();
 
     match badge {
@@ -295,58 +296,45 @@ fn paper_tokens(cs: &ColorSystem) -> PaperTokens {
     let n = cs.neutral;
     match cs.mode {
         Mode::Light => PaperTokens {
-            sheet: hex(mix(n.app_bg(), n.subtle_bg(), 0.45)),
-            fold: hex(n.ui_bg_active()),
-            border: hex(n.border()),
-            heading: hex(n.text_low()),
-            lines: hex(n.border_hover()),
+            sheet: hex(mix(n.canvas, n.subtle, 0.45)),
+            fold: hex(n.fill_active),
+            border: hex(n.border),
+            heading: hex(n.text_secondary),
+            lines: hex(n.border_strong),
         },
         Mode::Dark => PaperTokens {
-            sheet: hex(n.ui_bg()),
-            fold: hex(n.border()),
-            border: hex(n.border_hover()),
-            heading: hex(n.text_low()),
-            lines: hex(mix(n.border_hover(), n.text_low(), 0.35)),
+            sheet: hex(n.fill),
+            fold: hex(n.border),
+            border: hex(n.border_strong),
+            heading: hex(n.text_secondary),
+            lines: hex(mix(n.border_strong, n.text_secondary, 0.35)),
         },
     }
 }
 
 /// Two-tone back/front shade pair for a given semantic hue in the active mode.
-fn two_tone_colors(cs: &ColorSystem, hue_scale: Scale12) -> (Color32, Color32) {
-    match cs.mode {
-        Mode::Light => {
-            // Darker rich back layer + lighter luminous front layer
-            let back = mix(hue_scale.solid(), hue_scale.text_low(), 0.22);
-            let front = mix(hue_scale.solid(), Color32::WHITE, 0.36);
-            (back, front)
-        }
-        Mode::Dark => {
-            // Deep saturated back layer + brighter luminous front layer
-            let back = mix(hue_scale.border(), hue_scale.solid(), 0.45);
-            let front = mix(hue_scale.solid(), Color32::WHITE, 0.16);
-            (back, front)
-        }
-    }
+fn two_tone_colors(pal: HuePalette) -> (Color32, Color32) {
+    (pal.icon_back, pal.icon_front)
 }
 
-fn two_tone_hue(cs: &ColorSystem, hue_scale: Scale12) -> (String, String) {
-    let (back, front) = two_tone_colors(cs, hue_scale);
+fn two_tone_hue(pal: HuePalette) -> (String, String) {
+    let (back, front) = two_tone_colors(pal);
     (hex(back), hex(front))
 }
 
-/// Resolve the active semantic scale for `icon` under `palette`.
-fn scale_for(icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem) -> (Scale12, bool) {
+/// Resolve the active semantic palette for `icon` under `palette`.
+fn scale_for(icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem) -> (HuePalette, bool) {
     let mono_acc = cs.seed.accent == Accent::Ink;
     match palette {
         FileIconPalette::Accent => (cs.accent(), mono_acc),
         FileIconPalette::PerType => match icon {
             FileIcon::Lockbook | FileIcon::Folder | FileIcon::FolderOpen => (cs.accent(), mono_acc),
-            FileIcon::Note => (cs.neutral, true),
-            FileIcon::Drawing => (cs.scale(Hue::Magenta), false),
-            FileIcon::Image => (cs.scale(Hue::Green), false),
-            FileIcon::Pdf => (cs.scale(Hue::Red), false),
-            FileIcon::Code => (cs.scale(Hue::Blue), false),
-            FileIcon::Thread => (cs.scale(Hue::Cyan), false),
+            FileIcon::Note => (cs.ink_accent, true),
+            FileIcon::Drawing => (cs.hue(Hue::Magenta), false),
+            FileIcon::Image => (cs.hue(Hue::Green), false),
+            FileIcon::Pdf => (cs.hue(Hue::Red), false),
+            FileIcon::Code => (cs.hue(Hue::Blue), false),
+            FileIcon::Thread => (cs.hue(Hue::Cyan), false),
         },
     }
 }
@@ -366,12 +354,12 @@ fn neutral_two_tone(cs: &ColorSystem) -> (Color32, Color32) {
     let n = cs.neutral;
     match cs.mode {
         Mode::Dark => (
-            mix(n.border(), n.border_hover(), 0.40),
-            mix(n.border_hover(), n.text_low(), 0.56),
+            mix(n.border, n.border_strong, 0.40),
+            mix(n.border_strong, n.text_secondary, 0.56),
         ),
         Mode::Light => (
-            mix(n.border_hover(), n.text_low(), 0.50),
-            mix(n.border(), n.border_hover(), 0.55),
+            mix(n.border_strong, n.text_secondary, 0.50),
+            mix(n.border, n.border_strong, 0.55),
         ),
     }
 }
@@ -385,12 +373,12 @@ fn build_layered_svg(
     let (scale, _) = scale_for(icon, palette, cs);
     let n = cs.neutral;
     let neutral_ink = match cs.mode {
-        Mode::Dark => mix(n.border_hover(), n.text_low(), 0.62),
-        Mode::Light => mix(n.border_hover(), n.text_low(), 0.70),
+        Mode::Dark => mix(n.border_strong, n.text_secondary, 0.62),
+        Mode::Light => mix(n.border_strong, n.text_secondary, 0.70),
     };
     let neutral_soft = match cs.mode {
-        Mode::Dark => mix(n.border(), n.border_hover(), 0.60),
-        Mode::Light => mix(n.border(), n.border_hover(), 0.45),
+        Mode::Dark => mix(n.border, n.border_strong, 0.60),
+        Mode::Light => mix(n.border, n.border_strong, 0.45),
     };
 
     match icon {
@@ -399,40 +387,41 @@ fn build_layered_svg(
         //    subtle spine catchlight, and deep high-contrast isometric keyhole.
         FileIcon::Lockbook => {
             let (tab_c, front_c) =
-                if neutral_only { neutral_two_tone(cs) } else { two_tone_colors(cs, scale) };
-            let mid_c = mix(tab_c, front_c, 0.48);
+                if neutral_only { neutral_two_tone(cs) } else { two_tone_colors(scale) };
+            let mid_c = if neutral_only { mix(tab_c, front_c, 0.48) } else { scale.icon_mid };
             let deep_c = if neutral_only {
                 match cs.mode {
-                    Mode::Dark => mix(n.app_bg(), n.ui_bg(), 0.50),
-                    Mode::Light => mix(n.text_high(), n.text_low(), 0.35),
+                    Mode::Dark => mix(n.canvas, n.fill, 0.50),
+                    Mode::Light => mix(n.text_primary, n.text_secondary, 0.35),
                 }
             } else {
-                match cs.mode {
-                    Mode::Dark => mix(scale.app_bg(), tab_c, 0.48),
-                    Mode::Light => mix(scale.text_high(), tab_c, 0.45),
-                }
+                scale.icon_deep
             };
-            let hi_c = mix(front_c, Color32::WHITE, if neutral_only { 0.30 } else { 0.48 });
+            let hi_c = if neutral_only {
+                mix(front_c, Color32::WHITE, 0.30)
+            } else {
+                scale.icon_highlight
+            };
 
             let (page_fill_c, page_line_c, edge_svg) = match cs.mode {
                 Mode::Dark => (
                     if neutral_only {
-                        mix(n.text_low(), n.text_high(), 0.40)
+                        mix(n.text_secondary, n.text_primary, 0.40)
                     } else {
-                        mix(cs.neutral.text_high(), Color32::WHITE, 0.18)
+                        mix(cs.neutral.text_primary, Color32::WHITE, 0.18)
                     },
                     if neutral_only {
-                        mix(n.border_hover(), n.text_low(), 0.50)
+                        mix(n.border_strong, n.text_secondary, 0.50)
                     } else {
-                        mix(cs.neutral.text_low(), cs.neutral.text_high(), 0.35)
+                        mix(cs.neutral.text_secondary, cs.neutral.text_primary, 0.35)
                     },
                     String::new(),
                 ),
                 Mode::Light => {
-                    let edge = hex(cs.neutral.border_hover());
+                    let edge = hex(cs.neutral.border_strong);
                     (
-                        mix(cs.neutral.app_bg(), cs.neutral.subtle_bg(), 0.72),
-                        cs.neutral.border_hover(),
+                        mix(cs.neutral.canvas, cs.neutral.subtle, 0.72),
+                        cs.neutral.border_strong,
                         format!(
                             r##"<path d="M 21.82 11.43 L 21.82 14.54" stroke="{edge}" stroke-width="0.7" stroke-linecap="round"/>"##
                         ),
@@ -473,7 +462,7 @@ fn build_layered_svg(
                 let (b, f) = neutral_two_tone(cs);
                 (hex(b), hex(f))
             } else {
-                two_tone_hue(cs, scale)
+                two_tone_hue(scale)
             };
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -489,7 +478,7 @@ fn build_layered_svg(
                 let (b, f) = neutral_two_tone(cs);
                 (hex(b), hex(f))
             } else {
-                two_tone_hue(cs, scale)
+                two_tone_hue(scale)
             };
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -508,10 +497,10 @@ fn build_layered_svg(
                 match palette {
                     FileIconPalette::Accent => (
                         hex(match cs.mode {
-                            Mode::Light => mix(scale.ui_bg_active(), scale.border(), 0.55),
-                            Mode::Dark => mix(scale.border(), scale.solid(), 0.35),
+                            Mode::Light => mix(scale.tint_active, scale.border, 0.55),
+                            Mode::Dark => mix(scale.border, scale.solid, 0.35),
                         }),
-                        hex(scale.solid()),
+                        hex(scale.solid),
                     ),
                     FileIconPalette::PerType => (p.fold.clone(), p.heading.clone()),
                 }
@@ -530,18 +519,18 @@ fn build_layered_svg(
         // 3. Drawing (.svg) — rounded artboard + crisp slender S-curve & hollow anchor handles
         FileIcon::Drawing => {
             let (sheet, border) = (&p.sheet, &p.border);
-            let stroke_col = if neutral_only { hex(neutral_ink) } else { hex(scale.solid()) };
+            let stroke_col = if neutral_only { hex(neutral_ink) } else { hex(scale.solid) };
             let soft_col = if neutral_only {
                 hex(neutral_soft)
             } else {
                 hex(match cs.mode {
-                    Mode::Light => mix(scale.solid(), Color32::WHITE, 0.50),
-                    Mode::Dark => mix(scale.solid(), cs.neutral.ui_bg(), 0.42),
+                    Mode::Light => mix(scale.solid, Color32::WHITE, 0.50),
+                    Mode::Dark => mix(scale.solid, cs.neutral.fill, 0.42),
                 })
             };
             let node_fill = hex(match cs.mode {
                 Mode::Light => Color32::WHITE,
-                Mode::Dark => cs.neutral.app_bg(),
+                Mode::Dark => cs.neutral.canvas,
             });
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -561,42 +550,42 @@ fn build_layered_svg(
                 let (b, f) = neutral_two_tone(cs);
                 (hex(b), hex(f))
             } else {
-                two_tone_hue(cs, scale)
+                two_tone_hue(scale)
             };
             let (sky, sun) = if neutral_only {
                 (
                     p.sheet.clone(),
                     hex(match cs.mode {
-                        Mode::Light => mix(n.border_hover(), n.text_low(), 0.55),
-                        Mode::Dark => mix(n.border_hover(), n.text_low(), 0.72),
+                        Mode::Light => mix(n.border_strong, n.text_secondary, 0.55),
+                        Mode::Dark => mix(n.border_strong, n.text_secondary, 0.72),
                     }),
                 )
             } else {
                 match palette {
                     FileIconPalette::Accent => (
                         hex(match cs.mode {
-                            Mode::Light => mix(scale.subtle_bg(), Color32::WHITE, 0.25),
-                            Mode::Dark => mix(cs.neutral.ui_bg(), scale.ui_bg(), 0.45),
+                            Mode::Light => mix(scale.tint_bg, Color32::WHITE, 0.25),
+                            Mode::Dark => mix(cs.neutral.fill, scale.tint_fill, 0.45),
                         }),
                         hex(match cs.mode {
-                            Mode::Light => mix(scale.solid(), Color32::WHITE, 0.22),
-                            Mode::Dark => mix(scale.solid(), Color32::WHITE, 0.35),
+                            Mode::Light => mix(scale.solid, Color32::WHITE, 0.22),
+                            Mode::Dark => mix(scale.solid, Color32::WHITE, 0.35),
                         }),
                     ),
                     FileIconPalette::PerType => {
-                        let yellow = cs.scale(Hue::Yellow);
+                        let yellow = cs.hue(Hue::Yellow);
                         (
                             hex(match cs.mode {
                                 Mode::Light => {
-                                    mix(cs.scale(Hue::Blue).subtle_bg(), Color32::WHITE, 0.25)
+                                    mix(cs.hue(Hue::Blue).tint_bg, Color32::WHITE, 0.25)
                                 }
                                 Mode::Dark => {
-                                    mix(cs.neutral.ui_bg(), cs.scale(Hue::Blue).ui_bg(), 0.40)
+                                    mix(cs.neutral.fill, cs.hue(Hue::Blue).tint_fill, 0.40)
                                 }
                             }),
                             hex(match cs.mode {
-                                Mode::Light => mix(yellow.solid(), Color32::WHITE, 0.08),
-                                Mode::Dark => mix(yellow.solid(), Color32::WHITE, 0.18),
+                                Mode::Light => mix(yellow.solid, Color32::WHITE, 0.08),
+                                Mode::Dark => mix(yellow.solid, Color32::WHITE, 0.18),
                             }),
                         )
                     }
@@ -629,13 +618,13 @@ fn build_layered_svg(
                     p.fold.clone(),
                     hex(neutral_ink),
                     hex(match cs.mode {
-                        Mode::Dark => n.app_bg(),
+                        Mode::Dark => n.canvas,
                         Mode::Light => Color32::WHITE,
                     }),
                 )
             } else {
-                let (_, al) = two_tone_hue(cs, scale);
-                (al, hex(scale.solid()), hex(scale.on_solid))
+                let (_, al) = two_tone_hue(scale);
+                (al, hex(scale.solid), hex(scale.on_solid))
             };
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -658,10 +647,10 @@ fn build_layered_svg(
                 (hex(neutral_ink), hex(neutral_soft))
             } else {
                 (
-                    hex(scale.solid()),
+                    hex(scale.solid),
                     hex(match cs.mode {
-                        Mode::Light => mix(scale.solid(), Color32::WHITE, 0.32),
-                        Mode::Dark => mix(scale.solid(), Color32::WHITE, 0.28),
+                        Mode::Light => mix(scale.solid, Color32::WHITE, 0.32),
+                        Mode::Dark => mix(scale.solid, Color32::WHITE, 0.28),
                     }),
                 )
             };
@@ -684,12 +673,12 @@ fn build_layered_svg(
                 (b, f)
             } else {
                 let back = match cs.mode {
-                    Mode::Light => mix(n.border(), n.text_low(), 0.42),
-                    Mode::Dark => mix(n.border(), n.border_hover(), 0.72),
+                    Mode::Light => mix(n.border, n.text_secondary, 0.42),
+                    Mode::Dark => mix(n.border, n.border_strong, 0.72),
                 };
                 let front = match cs.mode {
-                    Mode::Light => mix(scale.solid(), Color32::WHITE, 0.08),
-                    Mode::Dark => mix(scale.solid(), Color32::WHITE, 0.12),
+                    Mode::Light => mix(scale.solid, Color32::WHITE, 0.08),
+                    Mode::Dark => mix(scale.solid, Color32::WHITE, 0.12),
                 };
                 (back, front)
             };
@@ -714,7 +703,7 @@ fn build_layered_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::kit::color::ThemeSeed;
+    use lb_ui::tokens::ThemeSeed;
 
     #[test]
     fn all_file_icons_rasterize_cleanly_in_light_and_dark() {

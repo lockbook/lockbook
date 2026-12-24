@@ -11,12 +11,15 @@ use egui::{
 use workspace_rs::import::{JobView, Phase};
 use workspace_rs::style::layout::PadContent;
 
+use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button as DsButton, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button as DsButton, ButtonSize, Emphasis, activated},
     kit::elements::paint_icon_centered,
     kit::feedback::{StatusTone, paint_progress_bar},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{Space, Theme, TypeRole, phosphor, place_at};
 use crate::shell::action::Action as A;
 
@@ -123,12 +126,12 @@ impl ImportCard<'_> {
         let (p, g) = (PAD.pts(), GAP.pts());
         let x_col = if self.running() { 0.0 } else { mark + g };
         let text_w = (width - 2.0 * p - mark - g - x_col).max(1.0);
-        let title =
-            ui.fonts_mut(|f| f.layout_job(rich(&self.title(), text_w, ds.cs.neutral.text_high(), 0)));
+        let title = ui
+            .fonts_mut(|f| f.layout_job(rich(&self.title(), text_w, ds.cs.neutral.text_primary, 0)));
         let lines: Vec<_> = self
             .lines()
             .iter()
-            .map(|l| ui.fonts_mut(|f| f.layout_job(rich(l, text_w, ds.cs.muted_text, 3))))
+            .map(|l| ui.fonts_mut(|f| f.layout_job(rich(l, text_w, ds.cs.neutral.text_muted, 3))))
             .collect();
         let mut h = p + title.size().y.max(mark);
         if self.running() {
@@ -163,7 +166,7 @@ impl PadContent for ImportCard<'_> {
         ui.painter().rect_stroke(
             rect,
             corners,
-            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            Stroke::new(1.0, ds.cs.neutral.border_subtle),
             StrokeKind::Inside,
         );
 
@@ -181,7 +184,7 @@ impl PadContent for ImportCard<'_> {
 
         let text_left = left + m.mark + g;
         ui.painter()
-            .galley(pos2(text_left, top), m.title.clone(), ds.cs.neutral.text_high());
+            .galley(pos2(text_left, top), m.title.clone(), ds.cs.neutral.text_primary);
         let mut y = top + m.title.size().y.max(m.mark);
 
         if !self.running() {
@@ -214,7 +217,7 @@ impl PadContent for ImportCard<'_> {
         for l in &m.lines {
             y += GAP.pts();
             ui.painter()
-                .galley(pos2(text_left, y), l.clone(), ds.cs.muted_text);
+                .galley(pos2(text_left, y), l.clone(), ds.cs.neutral.text_muted);
             y += l.size().y;
         }
 
@@ -298,7 +301,6 @@ fn rich(text: &str, width: f32, color: Color32, rows: usize) -> LayoutJob {
 pub fn show_import_tray(
     app: &crate::shell::ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<A>,
 ) {
-    use crate::components::ds::kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
     use crate::shell::ImportTrayState;
     use egui::{Align2, Area, Id, Margin, Order, Sense, Shape};
 
@@ -343,16 +345,14 @@ pub fn show_import_tray(
                                         paths.len(),
                                         if paths.len() == 1 { "item" } else { "items" }
                                     );
-                                    let (sh, m) = prepare_custom(
+                                    let sh = prepare_custom(
                                         ui.ctx(),
                                         &msg,
-                                        TextRole::Ui.size(),
-                                        TextRole::Ui.line_height(),
+                                        TextRole::Body.size(),
+                                        TextRole::Body.line_height(),
                                         Weight::Strong,
-                                        ds.cs.neutral.text_high(),
                                         inner_w - 54.0,
                                         1,
-                                        false,
                                         false,
                                     );
                                     let (tr, _) = ui.allocate_exact_size(
@@ -361,10 +361,10 @@ pub fn show_import_tray(
                                     );
                                     paint_on_baseline(
                                         ui.painter(),
-                                        sh,
-                                        m,
+                                        &sh,
                                         tr.left(),
-                                        tr.center().y + m.ascender_h * 0.5,
+                                        tr.center().y + sh.metrics.ascender_h * 0.5,
+                                        ds.cs.neutral.text_primary,
                                     );
                                     let cancel = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
                                         .style(ds.btn)
@@ -401,16 +401,14 @@ pub fn show_import_tray(
                                             format!("{} files", conflicts.len())
                                         }
                                     );
-                                    let (sh, m) = prepare_custom(
+                                    let sh = prepare_custom(
                                         ui.ctx(),
                                         &title,
-                                        TextRole::Ui.size(),
-                                        TextRole::Ui.line_height(),
+                                        TextRole::Body.size(),
+                                        TextRole::Body.line_height(),
                                         Weight::Strong,
-                                        ds.cs.neutral.text_high(),
                                         inner_w - 30.0,
                                         1,
-                                        false,
                                         false,
                                     );
                                     let (tr, _) = ui.allocate_exact_size(
@@ -419,10 +417,10 @@ pub fn show_import_tray(
                                     );
                                     paint_on_baseline(
                                         ui.painter(),
-                                        sh,
-                                        m,
+                                        &sh,
                                         tr.left(),
-                                        tr.center().y + m.ascender_h * 0.5,
+                                        tr.center().y + sh.metrics.ascender_h * 0.5,
+                                        ds.cs.neutral.text_primary,
                                     );
                                     let x_btn = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
                                         .style(ds.btn)
@@ -442,24 +440,22 @@ pub fn show_import_tray(
                                         ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::hover());
                                     let btn_area_w = 114.0;
                                     let name_w = (inner_w - btn_area_w - 8.0).max(60.0);
-                                    let (sh, m) = prepare_custom(
+                                    let sh = prepare_custom(
                                         ui.ctx(),
                                         name,
                                         12.0,
                                         16.0,
                                         Weight::Regular,
-                                        ds.cs.neutral.text_high(),
                                         name_w,
                                         1,
-                                        false,
                                         false,
                                     );
                                     paint_on_baseline(
                                         ui.painter(),
-                                        sh,
-                                        m,
+                                        &sh,
                                         rr.left(),
-                                        rr.center().y + m.ascender_h * 0.5,
+                                        rr.center().y + sh.metrics.ascender_h * 0.5,
+                                        ds.cs.neutral.text_primary,
                                     );
                                     let keep_r = Rect::from_min_size(
                                         pos2(rr.right() - 50.0, rr.center().y - 12.0),
@@ -506,20 +502,24 @@ pub fn show_import_tray(
                                 }
                                 if conflicts.len() > 5 {
                                     let more = format!("+ {} more colliding files", conflicts.len() - 5);
-                                    let (sh, m) = prepare_custom(
+                                    let sh = prepare_custom(
                                         ui.ctx(),
                                         &more,
                                         TextRole::Caption.size(),
                                         TextRole::Caption.line_height(),
                                         Weight::Regular,
-                                        ds.cs.muted_text,
                                         inner_w,
                                         1,
                                         false,
-                                        false,
                                     );
                                     let (mr, _) = ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
-                                    paint_on_baseline(ui.painter(), sh, m, mr.left(), mr.center().y + m.ascender_h * 0.5);
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        &sh,
+                                        mr.left(),
+                                        mr.center().y + sh.metrics.ascender_h * 0.5,
+                                        ds.cs.neutral.text_muted,
+                                    );
                                 }
 
                                 let replacing_n =

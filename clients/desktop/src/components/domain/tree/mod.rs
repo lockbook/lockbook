@@ -16,6 +16,8 @@ use workspace_rs::file_cache::{FileCache, FilesExt};
 use workspace_rs::style::{FlatRow, flatten};
 use workspace_rs::tab::{Destination, Place};
 
+use lb_ui::tokens::{Ink, Space, TextRole};
+
 use crate::components::domain::pins;
 use crate::components::ds::{
     self, DesktopDs,
@@ -27,13 +29,12 @@ use crate::components::ds::{
     },
     kit::file_icons::FileIcon,
     kit::file_row::{FileRow, FileRowState, split_display_name},
-    kit::space::{Space, vgap},
     kit::sticky::{
         RowGeom, StickyFlatRow, StickyRowCtx, StickyViewportOpts, Stuck, paint_sticky_viewport_kb,
         sticky_layout, viewport_sticky_cap,
     },
-    kit::text::{Ink, TextRole, paint_role},
 };
+use crate::components::foundation::text_paint::paint_role;
 use crate::components::{LIST_PAD, Theme, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;
 use crate::shell::action::Action;
@@ -1107,7 +1108,7 @@ fn paint_row(
         if !multi_sel {
             fr = fr.hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE]);
             if pinned {
-                fr = fr.hover_action_tint(0, ds.cs.warning().text_low());
+                fr = fr.hover_action_tint(0, ds.cs.warning().ink);
             }
             if dots_open {
                 fr = fr.active_hover_action(Some(1));
@@ -1510,10 +1511,10 @@ fn build_tree_row_menu(
 }
 
 pub(crate) fn empty_state(ui: &mut Ui, ds: &DesktopDs, msg: &str) {
-    vgap(ui, Space::S24);
+    ui.add_space(Space::S24.pts());
     let w = ui.available_width().max(1.0);
     ui.vertical_centered(|ui| {
-        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Secondary, None, msg, w, 2);
+        paint_role(ui, &ds.cs, TextRole::Body, Ink::Secondary, None, msg, w, 2);
     });
 }
 

@@ -342,13 +342,13 @@ pub fn show_import_grid(
             };
 
             let (fill, stroke_color, stroke_w) = if is_active && is_invalid {
-                (ds.cs.neutral.app_bg(), ds.cs.danger().border_hover(), 1.5)
+                (ds.cs.neutral.canvas, ds.cs.danger().border_strong, 1.5)
             } else if is_active {
-                (ds.cs.neutral.app_bg(), ds.cs.accent().border_hover(), 1.5)
+                (ds.cs.neutral.canvas, ds.cs.accent().border_strong, 1.5)
             } else if is_invalid {
-                (ds.cs.danger().subtle_bg(), ds.cs.danger().border(), 1.25)
+                (ds.cs.danger().tint_bg, ds.cs.danger().border, 1.25)
             } else {
-                (ds.cs.neutral.subtle_bg(), ds.cs.neutral.border_subtle(), STROKE_HAIRLINE)
+                (ds.cs.neutral.subtle, ds.cs.neutral.border_subtle, STROKE_HAIRLINE)
             };
 
             ui.painter().rect(
@@ -361,11 +361,11 @@ pub fn show_import_grid(
 
             // Number prefix (right-aligned in 18px column).
             let num_color = if is_invalid {
-                ds.cs.danger().text_low()
+                ds.cs.danger().ink
             } else if is_active {
-                ds.cs.accent().text_low()
+                ds.cs.accent().ink
             } else {
-                ds.cs.muted_text
+                ds.cs.neutral.text_muted
             };
             let num_rect =
                 Rect::from_min_size(pos2(cell.left() + 8.0, cell.top()), vec2(18.0, CELL_H));
@@ -518,9 +518,9 @@ pub fn show_import_grid(
                     .claim_tab_when_nonempty(false)
                     .select_all_on_focus(false);
                 let caret_col = if is_invalid {
-                    ds.cs.danger().solid()
+                    ds.cs.danger().solid
                 } else {
-                    ds.cs.accent().solid()
+                    ds.cs.accent().solid
                 };
                 kit_input::layout_and_paint_text_input(
                     ui,
@@ -531,7 +531,7 @@ pub fn show_import_grid(
                     cell,
                     t.neutral_fg(),
                     t.neutral_fg_secondary().gamma_multiply(0.55),
-                    ds.cs.accent().ui_bg_hover(),
+                    ds.cs.accent().tint_hover,
                     caret_col,
                 );
             } else {
@@ -589,8 +589,8 @@ pub fn show_display_grid(ui: &mut Ui, _t: &Theme, words: &[&str], revealed: bool
             ui.painter().rect(
                 cell,
                 cell_cr,
-                ds.cs.neutral.subtle_bg(),
-                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                ds.cs.neutral.subtle,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
                 StrokeKind::Inside,
             );
 
@@ -600,11 +600,11 @@ pub fn show_display_grid(ui: &mut Ui, _t: &Theme, words: &[&str], revealed: bool
                 Align2::RIGHT_CENTER,
                 format!("{}", idx + 1),
                 TypeRole::Mono.font_id(),
-                ds.cs.muted_text,
+                ds.cs.neutral.text_muted,
             );
 
             let word = if revealed { words.get(idx).copied().unwrap_or("") } else { MASK_DOTS };
-            let ink = if revealed { ds.cs.neutral.text_high() } else { ds.cs.muted_text };
+            let ink = if revealed { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_muted };
             ui.painter().text(
                 pos2(num_right + 8.0, cell.center().y),
                 Align2::LEFT_CENTER,

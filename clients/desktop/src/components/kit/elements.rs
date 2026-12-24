@@ -25,7 +25,7 @@ use egui::{
     StrokeKind, pos2,
 };
 
-use super::color::ColorSystem;
+use lb_ui::tokens::ColorSystem;
 
 static WEIGHTS_LOADED: AtomicBool = AtomicBool::new(false);
 static DUOTONE_LOADED: AtomicBool = AtomicBool::new(false);
@@ -456,12 +456,12 @@ impl SurfaceStyle {
         match cs.mode {
             Mode::Light => {
                 if self.shadow != SurfaceShadow::None || self.border == SurfaceBorder::Hairline {
-                    cs.neutral.app_bg()
+                    cs.neutral.canvas
                 } else {
-                    cs.neutral.subtle_bg()
+                    cs.neutral.subtle
                 }
             }
-            Mode::Dark => cs.neutral.subtle_bg(),
+            Mode::Dark => cs.neutral.subtle,
         }
     }
 
@@ -469,13 +469,13 @@ impl SurfaceStyle {
         use workspace_rs::theme::palette_v2::Mode;
         match cs.mode {
             Mode::Light => {
-                if self.card_fill(cs) == cs.neutral.app_bg() {
-                    cs.neutral.subtle_bg()
+                if self.card_fill(cs) == cs.neutral.canvas {
+                    cs.neutral.subtle
                 } else {
-                    cs.neutral.ui_bg()
+                    cs.neutral.fill
                 }
             }
-            Mode::Dark => cs.neutral.ui_bg(),
+            Mode::Dark => cs.neutral.fill,
         }
     }
 
@@ -581,10 +581,10 @@ impl FocusRingStyle {
     }
 
     pub fn paint(self, painter: &Painter, rect: Rect, radius: f32, cs: &ColorSystem) {
-        let col = cs.accent().border_hover();
+        let col = cs.accent().border_strong;
         match self {
             Self::Halo => {
-                paint_focus_halo(painter, rect, radius, cs.accent().ui_bg());
+                paint_focus_halo(painter, rect, radius, cs.accent().tint_fill);
                 painter.rect_stroke(rect, radius, Stroke::new(1.0, col), StrokeKind::Inside);
             }
             Self::OffsetRing => {
@@ -1168,7 +1168,7 @@ pub struct DesignElements {
 impl DesignElements {
     /// Edge stroke for a standard neutral floating overlay panel.
     pub fn overlay_stroke(self, cs: &ColorSystem) -> Stroke {
-        self.overlay_border.stroke(self.surface, cs.neutral.border())
+        self.overlay_border.stroke(self.surface, cs.neutral.border)
     }
 
     /// Edge stroke for a semantic or inverted floating overlay using `color`.

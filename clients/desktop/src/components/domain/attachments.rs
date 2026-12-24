@@ -20,15 +20,17 @@ use workspace_rs::file_cache::{FileCache, FilesExt, encode_link_path};
 use workspace_rs::show::DocType;
 use workspace_rs::tab::{Destination, Place};
 
+use lb_ui::tokens::{SurfaceGround, TextRole, Weight};
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, activated},
     kit::controls::{CheckState, checkbox, switch},
     kit::feedback::{Badge, StatusTone},
     kit::file_icons::{FileIconVariant, paint_file_icon},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{STROKE_HAIRLINE, phosphor, place_at};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
@@ -554,7 +556,7 @@ pub fn paint_os_drop_overlay(
     ctx: &egui::Context, ds: &DesktopDs, target: &OsDropTarget, visual: OsDropVisual,
 ) {
     let el = ds.el();
-    let accent = ds.cs.accent().solid();
+    let accent = ds.cs.accent().solid;
     let wash = accent.gamma_multiply(0.10);
     let border = accent.gamma_multiply(0.70);
     let card_fill = el.surface.card_fill(&ds.cs);
@@ -601,23 +603,21 @@ pub fn paint_os_drop_overlay(
 
             let container = visual.pill_container;
             let max_text_w = (container.width() - 72.0).clamp(96.0, 420.0);
-            let (sh, m) = prepare_custom(
+            let sh = prepare_custom(
                 ctx,
                 &label,
                 14.0,
                 18.0,
                 Weight::Strong,
-                ds.cs.neutral.text_high(),
                 max_text_w,
                 1,
-                false,
                 false,
             );
             let icon_w = 18.0;
             let gap = 8.0;
             let pad_x = if visual.pill_at_bottom { 14.0 } else { 18.0 };
             let pill_h = 40.0;
-            let pill_w = (pad_x * 2.0 + icon_w + gap + m.box_rect.width())
+            let pill_w = (pad_x * 2.0 + icon_w + gap + sh.width())
                 .min((container.width() - 20.0).max(80.0));
             let pill_center = os_drop_pill_center(container, pill_h, visual.pill_at_bottom);
             let pill_rect = Rect::from_center_size(pill_center, vec2(pill_w, pill_h));
@@ -650,7 +650,13 @@ pub fn paint_os_drop_overlay(
                 accent,
             );
             let tx = pill_rect.left() + pad_x + icon_w + gap;
-            paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+            paint_on_baseline(
+                ui.painter(),
+                &sh,
+                tx,
+                cy + sh.metrics.ascender_h * 0.5,
+                ds.cs.neutral.text_primary,
+            );
         });
 }
 
@@ -1659,7 +1665,7 @@ fn show_thread_attachments_popover(
                 ui.painter().hline(
                     hr1.left()..=hr1.right(),
                     hr1.center().y,
-                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
                 );
                 ui.add_space(10.0);
 
@@ -1727,31 +1733,29 @@ fn show_thread_attachments_popover(
                 ui.painter().hline(
                     hr2.left()..=hr2.right(),
                     hr2.center().y,
-                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
                 );
                 ui.add_space(8.0);
 
                 // Row 1: Auto-attach embeds switch
                 let (toggle_rect, _) = ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::hover());
                 let tcy = toggle_rect.center().y;
-                let (tsh, tm) = prepare_custom(
+                let tsh = prepare_custom(
                     ctx,
                     "Auto-attach embeds",
                     12.5,
                     16.0,
                     Weight::Regular,
-                    ds.cs.neutral.text_high(),
                     inner_w - 52.0,
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    tsh,
-                    tm,
+                    &tsh,
                     toggle_rect.left(),
-                    tcy + tm.ascender_h * 0.5,
+                    tcy + tsh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_primary,
                 );
                 let mut auto_on = auto_attach_embeds;
                 let sw_rect = Rect::from_center_size(
@@ -1871,56 +1875,62 @@ fn paint_section_header(
 ) {
     let (hdr_rect, _) = ui.allocate_exact_size(vec2(inner_w, 20.0), Sense::hover());
     let cy = hdr_rect.center().y;
-    let (t_sh, t_m) = prepare_custom(
+    let t_sh = prepare_custom(
         ui.ctx(),
         title,
-        TextRole::Kicker.size(),
-        TextRole::Kicker.line_height(),
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
         Weight::Strong,
-        ds.cs.neutral.text_low(),
         inner_w * 0.65,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), t_sh, t_m, hdr_rect.left(), cy + t_m.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &t_sh,
+        hdr_rect.left(),
+        cy + t_sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_secondary,
+    );
 
-    let (s_sh, s_m) = prepare_custom(
+    let s_sh = prepare_custom(
         ui.ctx(),
         right_summary,
         11.5,
         15.0,
         Weight::Regular,
-        ds.cs.muted_text,
         inner_w * 0.4,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        s_sh,
-        s_m,
-        hdr_rect.right() - s_m.box_rect.width(),
-        cy + s_m.ascender_h * 0.5,
+        &s_sh,
+        hdr_rect.right() - s_sh.width(),
+        cy + s_sh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_muted,
     );
 }
 
 fn paint_quiet_empty_line(ui: &mut Ui, ds: &DesktopDs, inner_w: f32, msg: &str) {
     let (er, _) = ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::hover());
-    let (esh, em) = prepare_custom(
+    let esh = prepare_custom(
         ui.ctx(),
         msg,
         12.5,
         16.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
         inner_w,
         1,
         false,
-        false,
     );
-    paint_on_baseline(ui.painter(), esh, em, er.left(), er.center().y + em.ascender_h * 0.5);
+    paint_on_baseline(
+        ui.painter(),
+        &esh,
+        er.left(),
+        er.center().y + esh.metrics.ascender_h * 0.5,
+        ds.cs.neutral.text_secondary,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1937,7 +1947,7 @@ fn paint_thread_referenced_row(
             .input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
     if hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), ds.cs.neutral.ui_bg_hover());
+            .rect_filled(rect, CornerRadius::same(8), ds.cs.neutral.fill_hover);
     }
 
     let cy = rect.center().y;
@@ -1995,25 +2005,23 @@ fn paint_thread_referenced_row(
                 .map(str::to_owned)
                 .unwrap_or_else(|| cand.local_path.display().to_string())
         });
-    let name_ink = if selectable { ds.cs.neutral.text_high() } else { ds.cs.muted_text };
-    let (nsh, nm) = prepare_custom(
+    let name_ink = if selectable { ds.cs.neutral.text_primary } else { ds.cs.neutral.text_muted };
+    let nsh = prepare_custom(
         ui.ctx(),
         &display_name,
         12.5,
         16.0,
         Weight::Strong,
-        name_ink,
         text_w,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        nsh,
-        nm,
+        &nsh,
         text_left,
-        rect.top() + 7.0 + nm.first_baseline_offset,
+        rect.top() + 7.0 + nsh.metrics.first_baseline_offset,
+        name_ink,
     );
 
     let sub = match cand.size_bytes {
@@ -2024,24 +2032,22 @@ fn paint_thread_referenced_row(
         ),
         None => "File not found on this device".to_string(),
     };
-    let (ssh, sm) = prepare_custom(
+    let ssh = prepare_custom(
         ui.ctx(),
         &sub,
         11.5,
         14.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
         text_w,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        ssh,
-        sm,
+        &ssh,
         text_left,
-        rect.top() + 25.0 + sm.first_baseline_offset,
+        rect.top() + 25.0 + ssh.metrics.first_baseline_offset,
+        ds.cs.neutral.text_secondary,
     );
 
     let body_rect = Rect::from_min_max(pos2(text_left, rect.top()), pos2(rect.right(), rect.bottom()));
@@ -2161,19 +2167,23 @@ fn show_attachments_popover(
 
                 let (hdr_rect, _) = ui.allocate_exact_size(vec2(inner_w, 22.0), Sense::hover());
                 let hdr_cy = hdr_rect.center().y;
-                let (t_sh, t_m) = prepare_custom(
+                let t_sh = prepare_custom(
                     ctx,
                     "Attachments",
                     14.0,
                     18.0,
                     Weight::Strong,
-                    ds.cs.neutral.text_high(),
                     inner_w * 0.55,
                     1,
                     false,
-                    false,
                 );
-                paint_on_baseline(ui.painter(), t_sh, t_m, hdr_rect.left(), hdr_cy + t_m.ascender_h * 0.5);
+                paint_on_baseline(
+                    ui.painter(),
+                    &t_sh,
+                    hdr_rect.left(),
+                    hdr_cy + t_sh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_primary,
+                );
 
                 let summary = if count == 0 {
                     "0 files".to_string()
@@ -2185,24 +2195,22 @@ fn show_attachments_popover(
                         format!("{count} {noun}")
                     }
                 };
-                let (s_sh, s_m) = prepare_custom(
+                let s_sh = prepare_custom(
                     ctx,
                     &summary,
                     12.0,
                     16.0,
                     Weight::Regular,
-                    ds.cs.neutral.text_low(),
                     inner_w * 0.5,
                     1,
-                    false,
                     false,
                 );
                 paint_on_baseline(
                     ui.painter(),
-                    s_sh,
-                    s_m,
-                    hdr_rect.right() - s_m.box_rect.width(),
-                    hdr_cy + s_m.ascender_h * 0.5,
+                    &s_sh,
+                    hdr_rect.right() - s_sh.width(),
+                    hdr_cy + s_sh.metrics.ascender_h * 0.5,
+                    ds.cs.neutral.text_secondary,
                 );
 
                 ui.add_space(10.0);
@@ -2210,24 +2218,22 @@ fn show_attachments_popover(
                 // ── Attachment Rows (or calm empty state) ──
                 if count == 0 {
                     let (er, _) = ui.allocate_exact_size(vec2(inner_w, 36.0), Sense::hover());
-                    let (esh, em) = prepare_custom(
+                    let esh = prepare_custom(
                         ctx,
                         "No attachments yet",
                         12.5,
                         16.0,
                         Weight::Regular,
-                        ds.cs.neutral.text_low(),
                         inner_w,
                         1,
-                        false,
                         false,
                     );
                     paint_on_baseline(
                         ui.painter(),
-                        esh,
-                        em,
+                        &esh,
                         er.left(),
-                        er.center().y + em.ascender_h * 0.5,
+                        er.center().y + esh.metrics.ascender_h * 0.5,
+                        ds.cs.neutral.text_secondary,
                     );
                 } else {
                     let rows_to_draw: Vec<AttachmentRowMeta> = match &snap {
@@ -2287,7 +2293,7 @@ fn show_attachments_popover(
                 ui.painter().hline(
                     hr.left()..=hr.right(),
                     hr.center().y,
-                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
                 );
                 ui.add_space(10.0);
 
@@ -2313,20 +2319,18 @@ fn show_attachments_popover(
                 }
 
                 if !unused_ids.is_empty() {
-                    let (_, rm_m) = prepare_custom(
+                    let rm_sh = prepare_custom(
                         ctx,
                         "Remove unused",
                         12.0,
                         16.0,
                         Weight::Strong,
-                        ds.cs.warning().text_low(),
                         160.0,
                         1,
                         false,
-                        false,
                     );
                     let rm_pad_x = 10.0;
-                    let rm_w = rm_m.box_rect.width() + rm_pad_x * 2.0;
+                    let rm_w = rm_sh.width() + rm_pad_x * 2.0;
                     let rm_slot = Rect::from_min_size(
                         pos2(footer_rect.right() - rm_w, fcy - footer_h * 0.5),
                         vec2(rm_w, footer_h),
@@ -2340,36 +2344,20 @@ fn show_attachments_popover(
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let rm_bg = if rm_resp.hovered() {
-                        ds.cs.warning().ui_bg_hover()
+                        ds.cs.warning().tint_hover
                     } else {
-                        ds.cs.warning().ui_bg()
+                        ds.cs.warning().tint_fill
                     };
                     let rm_r = el.corner.control_radius(footer_h).round() as u8;
                     ui.painter()
                         .rect_filled(rm_slot, CornerRadius::same(rm_r), rm_bg);
-                    let rm_ink = if rm_resp.hovered() {
-                        ds.cs.warning().text_high()
-                    } else {
-                        ds.cs.warning().text_low()
-                    };
-                    let (rm_sh, rm_m) = prepare_custom(
-                        ctx,
-                        "Remove unused",
-                        12.0,
-                        16.0,
-                        Weight::Strong,
-                        rm_ink,
-                        rm_w,
-                        1,
-                        false,
-                        false,
-                    );
+                    let rm_ink = ds.cs.warning().ink;
                     paint_on_baseline(
                         ui.painter(),
-                        rm_sh,
-                        rm_m,
+                        &rm_sh,
                         rm_slot.left() + rm_pad_x,
-                        fcy + rm_m.ascender_h * 0.5,
+                        fcy + rm_sh.metrics.ascender_h * 0.5,
+                        rm_ink,
                     );
                     if rm_resp.clicked() {
                         queue.push(A::RemoveUnusedAttachments { doc_id, ids: unused_ids });
@@ -2422,7 +2410,7 @@ fn paint_attachment_row(
 
     if row_hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), ds.cs.neutral.ui_bg_hover());
+            .rect_filled(rect, CornerRadius::same(8), ds.cs.neutral.fill_hover);
     }
 
     let cy = rect.center().y;
@@ -2442,12 +2430,12 @@ fn paint_attachment_row(
         ui.painter().rect_stroke(
             thumb_rect,
             CornerRadius::same(6),
-            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle),
             egui::StrokeKind::Inside,
         );
     } else {
         ui.painter()
-            .rect_filled(thumb_rect, CornerRadius::same(6), ds.cs.neutral.ui_bg());
+            .rect_filled(thumb_rect, CornerRadius::same(6), ds.cs.neutral.fill);
         let icon = ds::file_icon_for(&row.name, false, false);
         paint_file_icon(
             ui,
@@ -2524,20 +2512,18 @@ fn paint_attachment_row(
 
         // Insert (for Markdown notes)
         if is_markdown {
-            let (_, ins_m) = prepare_custom(
+            let ins_sh = prepare_custom(
                 ui.ctx(),
                 "Insert",
                 11.5,
                 15.0,
                 Weight::Strong,
-                ds.cs.accent().text_low(),
                 64.0,
                 1,
                 false,
-                false,
             );
             let ins_pad_x = 8.0;
-            let ins_w = ins_m.box_rect.width() + ins_pad_x * 2.0;
+            let ins_w = ins_sh.width() + ins_pad_x * 2.0;
             let ins_slot = Rect::from_center_size(pos2(rx - ins_w * 0.5, cy), vec2(ins_w, btn_h));
             let ins_resp =
                 ui.interact(ins_slot, ui.scope_id().with(("att_insert", row.id)), Sense::click());
@@ -2545,35 +2531,18 @@ fn paint_attachment_row(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let bg = if ins_resp.hovered() {
-                ds.cs.accent().ui_bg_hover()
+                ds.cs.accent().tint_hover
             } else {
-                ds.cs.accent().ui_bg()
+                ds.cs.accent().tint_fill
             };
             ui.painter()
                 .rect_filled(ins_slot, CornerRadius::same(6), bg);
-            let ink = if ins_resp.hovered() {
-                ds.cs.accent().text_high()
-            } else {
-                ds.cs.accent().text_low()
-            };
-            let (ins_sh, ins_m) = prepare_custom(
-                ui.ctx(),
-                "Insert",
-                11.5,
-                15.0,
-                Weight::Strong,
-                ink,
-                ins_w,
-                1,
-                false,
-                false,
-            );
             paint_on_baseline(
                 ui.painter(),
-                ins_sh,
-                ins_m,
+                &ins_sh,
                 ins_slot.left() + ins_pad_x,
-                cy + ins_m.ascender_h * 0.5,
+                cy + ins_sh.metrics.ascender_h * 0.5,
+                ds.cs.accent().ink,
             );
             ds::show_tooltip(ui.ctx(), ds, &ins_resp, "Insert into note", None);
             if ins_resp.clicked() {
@@ -2585,43 +2554,29 @@ fn paint_attachment_row(
     }
 
     if !row.referenced {
-        let (_, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             "Unused",
             11.0,
             14.0,
             Weight::Strong,
-            ds.cs.warning().text_low(),
             64.0,
             1,
             false,
-            false,
         );
         let badge_pad_x = 7.0;
-        let badge_w = m.box_rect.width() + badge_pad_x * 2.0;
+        let badge_w = sh.width() + badge_pad_x * 2.0;
         let badge_h = 20.0;
         let badge_rect =
             Rect::from_center_size(pos2(rx - badge_w * 0.5, cy), vec2(badge_w, badge_h));
         ui.painter()
-            .rect_filled(badge_rect, CornerRadius::same(6), ds.cs.warning().ui_bg());
-        let (sh, m) = prepare_custom(
-            ui.ctx(),
-            "Unused",
-            11.0,
-            14.0,
-            Weight::Strong,
-            ds.cs.warning().text_low(),
-            badge_w,
-            1,
-            false,
-            false,
-        );
+            .rect_filled(badge_rect, CornerRadius::same(6), ds.cs.warning().tint_fill);
         paint_on_baseline(
             ui.painter(),
-            sh,
-            m,
+            &sh,
             badge_rect.left() + badge_pad_x,
-            cy + m.ascender_h * 0.5,
+            cy + sh.metrics.ascender_h * 0.5,
+            ds.cs.warning().ink,
         );
         rx = badge_rect.left() - 8.0;
     }
@@ -2632,24 +2587,22 @@ fn paint_attachment_row(
     let text_left = thumb_rect.right() + 10.0;
     let text_w = (text_right - text_left).max(40.0);
 
-    let (name_sh, name_m) = prepare_custom(
+    let name_sh = prepare_custom(
         ui.ctx(),
         &row.name,
         13.0,
         16.0,
         Weight::Strong,
-        ds.cs.neutral.text_high(),
         text_w,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        name_sh,
-        name_m,
+        &name_sh,
         text_left,
-        rect.top() + 8.0 + name_m.first_baseline_offset,
+        rect.top() + 8.0 + name_sh.metrics.first_baseline_offset,
+        ds.cs.neutral.text_primary,
     );
 
     let sub = if row.size_bytes > 0 {
@@ -2657,24 +2610,22 @@ fn paint_attachment_row(
     } else {
         attachment_kind_label(&row.name).to_string()
     };
-    let (sub_sh, sub_m) = prepare_custom(
+    let sub_sh = prepare_custom(
         ui.ctx(),
         &sub,
         11.5,
         15.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
         text_w,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        sub_sh,
-        sub_m,
+        &sub_sh,
         text_left,
-        rect.top() + 26.0 + sub_m.first_baseline_offset,
+        rect.top() + 26.0 + sub_sh.metrics.first_baseline_offset,
+        ds.cs.neutral.text_secondary,
     );
 
     // Clicking the body of the row (left of hover actions) opens the attachment in a tab.
@@ -2696,18 +2647,18 @@ fn paint_row_icon_action(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let fill = if danger {
-            ds.cs.danger().ui_bg_hover()
+            ds.cs.danger().tint_hover
         } else {
-            ds.cs.neutral.ui_bg_active()
+            ds.cs.neutral.fill_active
         };
         ui.painter().rect_filled(slot, CornerRadius::same(6), fill);
     }
     let ink = if resp.hovered() && danger {
-        ds.cs.danger().text_low()
+        ds.cs.danger().ink
     } else if resp.hovered() {
-        ds.cs.neutral.text_high()
+        ds.cs.neutral.text_primary
     } else {
-        ds.cs.neutral.text_low()
+        ds.cs.neutral.text_secondary
     };
     ds::kit::elements::paint_icon_centered(
         ui.painter(),

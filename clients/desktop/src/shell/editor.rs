@@ -8,12 +8,14 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::tab::Destination;
 
 use crate::components::domain::{folder_view, object_bar};
+use lb_ui::tokens::{SurfaceGround, Weight};
+
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, activated},
     kit::elements::paint_icon_centered,
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
 use crate::components::{STROKE_HAIRLINE, Theme, ThemeExt, claim, phosphor, place_at};
 use crate::settings::CollapsedSidebarStyle;
 
@@ -383,7 +385,7 @@ pub fn show(
 }
 
 /// Temporarily override the workspace editor theme so its active accent ink
-/// matches `content_ds.cs.accent().text_low()` (for both colored folders and
+/// matches `content_ds.cs.accent().ink` (for both colored folders and
 /// uncolored files using the global accent).
 fn push_editor_accent_theme(
     ctx: &egui::Context, active_color: Option<lb::model::meta::FileColor>, content_ds: &DesktopDs,
@@ -395,8 +397,7 @@ fn push_editor_accent_theme(
         Some(c) => saved.with_accent(ds::palette_from_file_color(c)),
         None => saved,
     };
-    let is_ink = (content_ds.cs.custom_accent.is_none()
-        && content_ds.cs.seed.accent == ds::kit::color::Accent::Ink)
+    let is_ink = content_ds.cs.accent_hue_deg().is_none()
         || matches!(themed.accent_hue, Palette::Black | Palette::White);
     if is_ink {
         themed.accent_hue = match themed.current {
@@ -405,9 +406,9 @@ fn push_editor_accent_theme(
         };
     }
     let unified = if is_ink {
-        content_ds.cs.ink_accent.text_low()
+        content_ds.cs.ink_accent.ink
     } else {
-        content_ds.cs.accent().text_low()
+        content_ds.cs.accent().ink
     };
     match themed.current {
         Mode::Light => *themed.dim.get_color_mut(themed.accent_hue) = unified,
@@ -486,17 +487,17 @@ fn maybe_paint_archived_banner(
 
     let (bg, border, icon_glyph, icon_ink) = if has_archived_anc {
         (
-            ds.cs.warning().subtle_bg(),
-            ds.cs.warning().border_subtle(),
+            ds.cs.warning().tint_bg,
+            ds.cs.warning().border,
             phosphor::WARNING,
-            ds.cs.warning().text_low(),
+            ds.cs.warning().ink,
         )
     } else {
         (
-            ds.cs.neutral.subtle_bg(),
-            ds.cs.neutral.border_subtle(),
+            ds.cs.neutral.subtle,
+            ds.cs.neutral.border_subtle,
             phosphor::ARCHIVE,
-            ds.cs.neutral.text_low(),
+            ds.cs.neutral.text_secondary,
         )
     };
     let ground = if has_archived_anc { SurfaceGround::Tinted } else { SurfaceGround::Chrome };
@@ -598,23 +599,12 @@ fn maybe_paint_archived_banner(
         format!("Archived · Restores to {parent_path}")
     };
     let text_ink = if has_archived_anc {
-        ds.cs.warning().text_high()
+        ds.cs.warning().ink
     } else {
-        ds.cs.neutral.text_low()
+        ds.cs.neutral.text_secondary
     };
-    let (sh, m) = prepare_custom(
-        ui.ctx(),
-        &msg,
-        12.0,
-        16.0,
-        Weight::Regular,
-        text_ink,
-        text_w,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(ui.painter(), sh, m, text_x, cy + m.ascender_h * 0.5);
+    let sh = prepare_custom(ui.ctx(), &msg, 12.0, 16.0, Weight::Regular, text_w, 1, false);
+    paint_on_baseline(ui.painter(), &sh, text_x, cy + sh.metrics.ascender_h * 0.5, text_ink);
 
     Some(banner_h)
 }
@@ -644,8 +634,8 @@ mod tests {
                 let active = ctx.get_lb_theme();
                 assert_eq!(
                     active.accent(),
-                    content_ds.cs.accent().text_low(),
-                    "{label} {color:?} editor accent must match DesktopDs text_low()"
+                    content_ds.cs.accent().ink,
+                    "{label} {color:?} editor accent must match DesktopDs ink"
                 );
                 if color == FileColor::Foreground {
                     let expected_hue = match mode {
@@ -653,8 +643,8 @@ mod tests {
                         Mode::Dark => Palette::White,
                     };
                     assert_eq!(active.accent_hue, expected_hue);
-                    let lc_ink = ds::kit::color::apca_lc(active.accent(), active.neutral_bg());
-                    let lc_bg = ds::kit::color::apca_lc(active.accent_bg(), active.neutral_bg());
+                    let lc_ink = lb_ui::tokens::color::apca_lc(active.accent(), active.neutral_bg());
+                    let lc_bg = lb_ui::tokens::color::apca_lc(active.accent_bg(), active.neutral_bg());
                     assert!(
                         lc_ink >= 60.0 && lc_bg >= 60.0,
                         "{label} Ink accent must keep high contrast for links (Lc={lc_ink:.1}) and highlights (Lc={lc_bg:.1})"
@@ -671,8 +661,8 @@ mod tests {
                 let ink_ds = DesktopDs::resolve(&ctx);
                 let saved = push_editor_accent_theme(&ctx, None, &ink_ds);
                 let active = ctx.get_lb_theme();
-                let lc_ink = ds::kit::color::apca_lc(active.accent(), active.neutral_bg());
-                let lc_bg = ds::kit::color::apca_lc(active.accent_bg(), active.neutral_bg());
+                let lc_ink = lb_ui::tokens::color::apca_lc(active.accent(), active.neutral_bg());
+                let lc_bg = lb_ui::tokens::color::apca_lc(active.accent_bg(), active.neutral_bg());
                 assert!(
                     lc_ink >= 60.0 && lc_bg >= 60.0,
                     "{label} global {raw_ink:?} Ink must keep high contrast for links (Lc={lc_ink:.1}) and highlights (Lc={lc_bg:.1})"

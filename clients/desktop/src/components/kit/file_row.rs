@@ -1,6 +1,6 @@
 //! File representation primitives (`FileRow`, `FileChip`, `FileCard`) and
-//! file-specific design tokens built strictly out of our `4pt` [`super::space`],
-//! [`super::text`], 12-step [`super::color`], [`super::elements`], and
+//! file-specific design tokens built strictly out of `lb_ui::tokens::{space,
+//! typography, color}`, [`super::elements`], and
 //! [`super::file_icons`] primitives.
 //!
 //! Covers the intermediate layer of representing files across Lockbook Desktop
@@ -16,8 +16,13 @@ use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
 use workspace_rs::workspace::ThreadBadge;
 
-use super::button::{AnimChannel, ButtonStyle, SurfaceGround, lerp_color, solid_press_fill};
-use super::color::{ColorSystem, Hue};
+use lb_ui::tokens::{
+    ColorSystem, Hue, Space, SurfaceGround, TextRole, Weight, lerp_color,
+};
+
+use crate::components::foundation::text_paint::{paint_on_baseline, prepare_custom};
+
+use super::button::{AnimChannel, ButtonStyle};
 use super::elements::{
     DesignElements, FolderIconStyle, PressFeel, SelectionBorder, SelectionSurface,
     paint_icon_centered,
@@ -25,8 +30,6 @@ use super::elements::{
 use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon, paint_thread_badge_dot};
 use super::feedback::StatusTone;
 use super::overlays::{OverlayStyle, show_floating_tooltip};
-use super::space::Space;
-use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
 /// Lightweight live collaborator entry painted in Lockbook's unified `O1` Live Ring Stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +60,11 @@ pub fn paint_presence_ring_avatar(
     ui: &Ui, cs: &ColorSystem, center: Pos2, radius: f32, peer: PresenceAvatar<'_>,
     ground: Color32,
 ) {
-    let scale = cs.scale(peer_hue(peer.username));
+    let scale = cs.hue(peer_hue(peer.username));
     // Crisp 1.5px cutout halo in `ground` so overlapping rings separate cleanly on any surface.
     ui.painter().circle_filled(center, radius + 1.5, ground);
-    ui.painter().circle_filled(center, radius, scale.ui_bg_hover());
-    let ring_col = if peer.editing { scale.solid() } else { scale.border_hover() };
+    ui.painter().circle_filled(center, radius, scale.tint_hover);
+    let ring_col = if peer.editing { scale.solid } else { scale.border_strong };
     ui.painter()
         .circle_stroke(center, radius, Stroke::new(1.5, ring_col));
 
@@ -72,24 +75,22 @@ pub fn paint_presence_ring_avatar(
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into());
     let font_sz = (radius * 1.15).max(8.5);
-    let (sh, m) = prepare_custom(
+    let sh = prepare_custom(
         ui.ctx(),
         &initial,
         font_sz,
         font_sz * 1.2,
         Weight::Strong,
-        scale.text_high(),
         radius * 2.0,
         1,
-        false,
         false,
     );
     paint_on_baseline(
         ui.painter(),
-        sh,
-        m,
-        center.x - m.box_rect.width() * 0.5,
-        center.y + m.ascender_h * 0.5,
+        &sh,
+        center.x - sh.width() * 0.5,
+        center.y + sh.metrics.ascender_h * 0.5,
+        scale.ink,
     );
 }
 
@@ -121,29 +122,27 @@ pub fn paint_presence_ring_stack(
         let center = pos2(cx, cy);
         ui.painter().circle_filled(center, radius + 1.5, ground);
         ui.painter()
-            .circle_filled(center, radius, cs.neutral.ui_bg_hover());
+            .circle_filled(center, radius, cs.neutral.fill_hover);
         ui.painter()
-            .circle_stroke(center, radius, Stroke::new(1.25, cs.neutral.border()));
+            .circle_stroke(center, radius, Stroke::new(1.25, cs.neutral.border));
         let label = format!("+{extra}");
         let font_sz = (radius * 0.95).max(8.0);
-        let (sh, m) = prepare_custom(
+        let sh = prepare_custom(
             ui.ctx(),
             &label,
             font_sz,
             font_sz * 1.2,
             Weight::Strong,
-            cs.neutral.text_low(),
             radius * 2.4,
             1,
-            false,
             false,
         );
         paint_on_baseline(
             ui.painter(),
-            sh,
-            m,
-            center.x - m.box_rect.width() * 0.5,
-            center.y + m.ascender_h * 0.5,
+            &sh,
+            center.x - sh.width() * 0.5,
+            center.y + sh.metrics.ascender_h * 0.5,
+            cs.neutral.text_secondary,
         );
     }
 
@@ -761,8 +760,11 @@ pub fn paint_vault_icon(
 
     match el.folder_icon {
         FolderIconStyle::Phosphor => {
-            let col =
-                if muted { cs.muted_text } else { icon.phosphor_color(cs, el.file_icon_palette) };
+            let col = if muted {
+                cs.neutral.text_muted
+            } else {
+                icon.phosphor_color(cs, el.file_icon_palette)
+            };
             paint_icon_centered(
                 ui.painter(),
                 center,
@@ -1175,11 +1177,11 @@ impl<'a> FileRow<'a> {
         let acc = cs.accent();
         let (hov_neutral, act_neutral) = match self.ground {
             SurfaceGround::Canvas => match cs.mode {
-                Mode::Light => (neu.subtle_bg(), neu.ui_bg()),
-                Mode::Dark => (neu.ui_bg(), neu.ui_bg_hover()),
+                Mode::Light => (neu.subtle, neu.fill),
+                Mode::Dark => (neu.fill, neu.fill_hover),
             },
-            SurfaceGround::Chrome => (neu.ui_bg(), neu.ui_bg_hover()),
-            SurfaceGround::Tinted => (acc.ui_bg(), acc.ui_bg_hover()),
+            SurfaceGround::Chrome | SurfaceGround::Elevated => (neu.fill, neu.fill_hover),
+            SurfaceGround::Tinted => (acc.tint_fill, acc.tint_hover),
         };
 
         let sel_border = |neutral: bool| match el.selection_border {
@@ -1187,17 +1189,17 @@ impl<'a> FileRow<'a> {
             SelectionBorder::Subtle => Stroke::new(
                 1.0,
                 if neutral {
-                    lerp_color(neu.border_subtle(), neu.border(), eng)
+                    lerp_color(neu.border_subtle, neu.border, eng)
                 } else {
-                    lerp_color(acc.border_subtle(), acc.border(), eng)
+                    acc.border
                 },
             ),
             SelectionBorder::Crisp => Stroke::new(
                 1.0,
                 if neutral {
-                    lerp_color(neu.border(), neu.border_hover(), eng)
+                    lerp_color(neu.border, neu.border_strong, eng)
                 } else {
-                    lerp_color(acc.border(), acc.border_hover(), eng)
+                    lerp_color(acc.border, acc.border_strong, eng)
                 },
             ),
         };
@@ -1206,37 +1208,41 @@ impl<'a> FileRow<'a> {
         let mut solid_icon_ink: Option<Color32> = None;
 
         let (fill, stroke, title_col, sub_col, meta_col) = match self.state {
-            FileRowState::Disabled => {
-                (Color32::TRANSPARENT, Stroke::NONE, cs.muted_text, cs.muted_text, cs.muted_text)
-            }
+            FileRowState::Disabled => (
+                Color32::TRANSPARENT,
+                Stroke::NONE,
+                neu.text_muted,
+                neu.text_muted,
+                neu.text_muted,
+            ),
             FileRowState::Rest => {
                 let fill = if eng <= 0.001 {
                     Color32::TRANSPARENT
                 } else {
                     lerp_color(hov_neutral, act_neutral, press_t).gamma_multiply(eng)
                 };
-                (fill, Stroke::NONE, neu.text_high(), neu.text_low(), cs.muted_text)
+                (fill, Stroke::NONE, neu.text_primary, neu.text_secondary, neu.text_muted)
             }
             FileRowState::SelectedFocused => match el.selection_surface {
                 SelectionSurface::AccentTint => {
-                    let base = lerp_color(acc.ui_bg(), acc.ui_bg_hover(), hover_t);
-                    let fill = lerp_color(base, acc.ui_bg_active(), press_t);
-                    (fill, sel_border(false), acc.text_high(), acc.text_low(), acc.text_low())
+                    let base = lerp_color(acc.tint_fill, acc.tint_hover, hover_t);
+                    let fill = lerp_color(base, acc.tint_active, press_t);
+                    (fill, sel_border(false), acc.ink, acc.ink, acc.ink)
                 }
                 SelectionSurface::NeutralStep => {
                     let rest = match self.ground {
-                        SurfaceGround::Chrome => neu.ui_bg_hover(),
-                        SurfaceGround::Canvas => neu.ui_bg(),
-                        SurfaceGround::Tinted => acc.ui_bg_hover(),
+                        SurfaceGround::Chrome | SurfaceGround::Elevated => neu.fill_hover,
+                        SurfaceGround::Canvas => neu.fill,
+                        SurfaceGround::Tinted => acc.tint_hover,
                     };
-                    let base = lerp_color(rest, neu.ui_bg_active(), hover_t * 0.6);
-                    let fill = lerp_color(base, neu.ui_bg_active(), press_t);
-                    (fill, sel_border(true), neu.text_high(), neu.text_low(), neu.text_low())
+                    let base = lerp_color(rest, neu.fill_active, hover_t * 0.6);
+                    let fill = lerp_color(base, neu.fill_active, press_t);
+                    (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_secondary)
                 }
                 SelectionSurface::AccentSolid => {
-                    let base = acc.solid();
-                    let hov = acc.solid_hover();
-                    let act = solid_press_fill(base, hov, acc.border_hover(), acc.text_low());
+                    let base = acc.solid;
+                    let hov = acc.solid_hover;
+                    let act = acc.solid_active;
                     let fill = lerp_color(lerp_color(base, hov, hover_t), act, press_t);
                     solid_icon_ink = Some(acc.on_solid);
                     let sub = acc.on_solid.gamma_multiply(0.76);
@@ -1246,41 +1252,41 @@ impl<'a> FileRow<'a> {
             FileRowState::SelectedUnfocused => match self.file_style.unfocused_selection {
                 UnfocusedSelection::NeutralWash => {
                     let rest = match self.ground {
-                        SurfaceGround::Chrome => neu.ui_bg(),
-                        SurfaceGround::Canvas => neu.subtle_bg(),
-                        SurfaceGround::Tinted => acc.ui_bg(),
+                        SurfaceGround::Chrome | SurfaceGround::Elevated => neu.fill,
+                        SurfaceGround::Canvas => neu.subtle,
+                        SurfaceGround::Tinted => acc.tint_fill,
                     };
                     let fill = lerp_color(
-                        lerp_color(rest, neu.ui_bg_hover(), hover_t),
-                        neu.ui_bg_active(),
+                        lerp_color(rest, neu.fill_hover, hover_t),
+                        neu.fill_active,
                         press_t,
                     );
-                    (fill, sel_border(true), neu.text_high(), neu.text_low(), cs.muted_text)
+                    (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_muted)
                 }
                 UnfocusedSelection::AccentRail => {
                     left_rail = true;
                     let rest = match self.ground {
-                        SurfaceGround::Chrome => neu.ui_bg(),
-                        SurfaceGround::Canvas => neu.subtle_bg(),
-                        SurfaceGround::Tinted => acc.ui_bg(),
+                        SurfaceGround::Chrome | SurfaceGround::Elevated => neu.fill,
+                        SurfaceGround::Canvas => neu.subtle,
+                        SurfaceGround::Tinted => acc.tint_fill,
                     };
                     let fill = lerp_color(
-                        lerp_color(rest, neu.ui_bg_hover(), hover_t),
-                        neu.ui_bg_active(),
+                        lerp_color(rest, neu.fill_hover, hover_t),
+                        neu.fill_active,
                         press_t,
                     );
-                    (fill, sel_border(true), neu.text_high(), neu.text_low(), cs.muted_text)
+                    (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_muted)
                 }
                 UnfocusedSelection::KeepAccent => match el.selection_surface {
                     SelectionSurface::AccentTint | SelectionSurface::AccentSolid => {
-                        let base = lerp_color(acc.ui_bg(), acc.ui_bg_hover(), hover_t);
-                        let fill = lerp_color(base, acc.ui_bg_active(), press_t);
-                        (fill, sel_border(false), acc.text_high(), acc.text_low(), acc.text_low())
+                        let base = lerp_color(acc.tint_fill, acc.tint_hover, hover_t);
+                        let fill = lerp_color(base, acc.tint_active, press_t);
+                        (fill, sel_border(false), acc.ink, acc.ink, acc.ink)
                     }
                     SelectionSurface::NeutralStep => {
-                        let base = lerp_color(neu.ui_bg(), neu.ui_bg_hover(), hover_t);
-                        let fill = lerp_color(base, neu.ui_bg_active(), press_t);
-                        (fill, sel_border(true), neu.text_high(), neu.text_low(), neu.text_low())
+                        let base = lerp_color(neu.fill, neu.fill_hover, hover_t);
+                        let fill = lerp_color(base, neu.fill_active, press_t);
+                        (fill, sel_border(true), neu.text_primary, neu.text_secondary, neu.text_secondary)
                     }
                 },
             },
@@ -1292,18 +1298,18 @@ impl<'a> FileRow<'a> {
                 };
                 (
                     fill,
-                    Stroke::new(1.5, acc.border_hover()),
-                    neu.text_high(),
-                    neu.text_low(),
-                    cs.muted_text,
+                    Stroke::new(1.5, acc.border_strong),
+                    neu.text_primary,
+                    neu.text_secondary,
+                    neu.text_muted,
                 )
             }
             FileRowState::DropTarget => (
-                acc.ui_bg(),
-                Stroke::new(1.5, acc.border_hover()),
-                acc.text_high(),
-                acc.text_low(),
-                acc.text_low(),
+                acc.tint_fill,
+                Stroke::new(1.5, acc.border_strong),
+                acc.ink,
+                acc.ink,
+                acc.ink,
             ),
         };
 
@@ -1337,7 +1343,7 @@ impl<'a> FileRow<'a> {
                 pos2(paint_rect.left() + 2.0, paint_rect.top() + 5.0),
                 pos2(paint_rect.left() + 4.5, paint_rect.bottom() - 5.0),
             );
-            ui.painter().rect_filled(rail, 1.5, acc.solid());
+            ui.painter().rect_filled(rail, 1.5, acc.solid);
         }
 
         // 5. Paint left spine: chevron + vault file icon, vertically centered across the whole row
@@ -1390,11 +1396,7 @@ impl<'a> FileRow<'a> {
                 solid_icon_ink,
             );
             if self.thread_badge != ThreadBadge::None {
-                let base_ground = match self.ground {
-                    SurfaceGround::Canvas => neu.app_bg(),
-                    SurfaceGround::Chrome => neu.subtle_bg(),
-                    SurfaceGround::Tinted => acc.subtle_bg(),
-                };
+                let base_ground = self.ground.fill(cs);
                 let icon_ground = match self.state {
                     FileRowState::Rest if eng > 0.001 => {
                         base_ground.lerp_to_gamma(lerp_color(hov_neutral, act_neutral, press_t), eng)
@@ -1429,9 +1431,9 @@ impl<'a> FileRow<'a> {
                             acc.on_solid.gamma_multiply(0.18)
                         }
                         FileRowState::SelectedFocused | FileRowState::DropTarget => {
-                            acc.ui_bg_active()
+                            acc.tint_active
                         }
-                        _ => neu.ui_bg_active(),
+                        _ => neu.fill_active,
                     };
                     ui.painter()
                         .rect_filled(*ar, el.corner.control_radius(action_vis), hov_fill);
@@ -1458,11 +1460,7 @@ impl<'a> FileRow<'a> {
             // (`pad_x + 4pt`) so icons, presence rings, badges, and metadata breathe
             // cleanly off the container's right edge and don't crowd the border.
             right_edge = paint_rect.right() - resting_trailing_right_inset(self.content_inset);
-            let base_ground = match self.ground {
-                SurfaceGround::Canvas => neu.app_bg(),
-                SurfaceGround::Chrome => neu.subtle_bg(),
-                SurfaceGround::Tinted => acc.subtle_bg(),
-            };
+            let base_ground = self.ground.fill(cs);
             let row_ground = match self.state {
                 FileRowState::Rest if eng > 0.001 => {
                     base_ground.lerp_to_gamma(lerp_color(hov_neutral, act_neutral, press_t), eng)
@@ -1500,51 +1498,47 @@ impl<'a> FileRow<'a> {
                 right_edge -= pw + Space::S8.pts();
             }
             if let Some((badge_txt, badge_tone)) = self.trailing_badge {
-                let (b_sh, b_m) = prepare_custom(
+                let b_sh = prepare_custom(
                     ui.ctx(),
                     badge_txt,
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Strong,
-                    badge_tone.ink(cs),
                     64.0,
                     1,
                     true,
-                    false,
                 );
                 let ph = 17.0;
-                let pw = (b_m.box_rect.width() + 11.0).max(ph);
+                let pw = (b_sh.width() + 11.0).max(ph);
                 let pr = Rect::from_min_size(pos2(right_edge - pw, cy - ph * 0.5), vec2(pw, ph));
                 ui.painter().rect_filled(pr, ph * 0.5, badge_tone.tint_bg(cs));
                 paint_on_baseline(
                     ui.painter(),
-                    b_sh,
-                    b_m,
-                    pr.center().x - b_m.box_rect.width() * 0.5,
-                    cy + b_m.ascender_h * 0.5,
+                    &b_sh,
+                    pr.center().x - b_sh.width() * 0.5,
+                    cy + b_sh.metrics.ascender_h * 0.5,
+                    badge_tone.ink(cs),
                 );
                 right_edge -= pw + Space::S8.pts();
             }
             if let Some(meta) = self.trailing_meta {
-                let (m_sh, m_m) = prepare_custom(
+                let m_sh = prepare_custom(
                     ui.ctx(),
                     meta,
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Regular,
-                    meta_col,
                     96.0,
                     1,
                     false,
-                    false,
                 );
-                let mw = m_m.box_rect.width();
+                let mw = m_sh.width();
                 paint_on_baseline(
                     ui.painter(),
-                    m_sh,
-                    m_m,
+                    &m_sh,
                     right_edge - mw,
-                    cy + m_m.ascender_h * 0.5,
+                    cy + m_sh.metrics.ascender_h * 0.5,
+                    meta_col,
                 );
                 right_edge -= mw + Space::S8.pts();
             }
@@ -1587,35 +1581,12 @@ impl<'a> FileRow<'a> {
         let line_h = (font_sz + 5.0).round();
 
         let ext_measured = ext.map(|e| {
-            prepare_custom(
-                ui.ctx(),
-                e,
-                font_sz,
-                line_h,
-                Weight::Regular,
-                meta_col,
-                72.0,
-                1,
-                false,
-                false,
-            )
+            prepare_custom(ui.ctx(), e, font_sz, line_h, Weight::Regular, 72.0, 1, false)
         });
-        let ext_w = ext_measured
-            .as_ref()
-            .map_or(0.0, |(_, m)| m.box_rect.width());
+        let ext_w = ext_measured.as_ref().map_or(0.0, |m| m.width());
         let stem_budget = (text_w - ext_w).max(18.0);
-        let (stem_sh, stem_m) = prepare_custom(
-            ui.ctx(),
-            stem,
-            font_sz,
-            line_h,
-            name_weight,
-            title_col,
-            stem_budget,
-            1,
-            false,
-            false,
-        );
+        let stem_sh =
+            prepare_custom(ui.ctx(), stem, font_sz, line_h, name_weight, stem_budget, 1, false);
         let sub_prepared = self.subtitle.map(|sub| {
             prepare_custom(
                 ui.ctx(),
@@ -1623,32 +1594,30 @@ impl<'a> FileRow<'a> {
                 TextRole::Caption.size(),
                 TextRole::Caption.line_height(),
                 Weight::Regular,
-                sub_col,
                 text_w,
                 1,
-                false,
                 false,
             )
         });
 
-        let (name_base_y, sub_base_y) = if let Some((_, s_m)) = &sub_prepared {
+        let (name_base_y, sub_base_y) = if let Some(s_sh) = &sub_prepared {
             // Center the two-line optical stack around `cy` so it balances the centered icon.
             let line_gap = self.file_style.subtitle_gap.row_pts();
-            let stack_h = stem_m.ascender_h + line_gap + s_m.ascender_h;
+            let stack_h = stem_sh.metrics.ascender_h + line_gap + s_sh.metrics.ascender_h;
             let top = cy - stack_h * 0.5;
-            let nb = top + stem_m.ascender_h;
-            (nb, nb + line_gap + s_m.ascender_h)
+            let nb = top + stem_sh.metrics.ascender_h;
+            (nb, nb + line_gap + s_sh.metrics.ascender_h)
         } else {
-            (cy + stem_m.ascender_h * 0.5, 0.0)
+            (cy + stem_sh.metrics.ascender_h * 0.5, 0.0)
         };
 
-        let placed_stem = paint_on_baseline(ui.painter(), stem_sh, stem_m, x, name_base_y);
-        if let Some((e_sh, e_m)) = ext_measured {
-            paint_on_baseline(ui.painter(), e_sh, e_m, placed_stem.box_rect.right(), name_base_y);
+        let placed_stem = paint_on_baseline(ui.painter(), &stem_sh, x, name_base_y, title_col);
+        if let Some(e_sh) = &ext_measured {
+            paint_on_baseline(ui.painter(), e_sh, placed_stem.right(), name_base_y, meta_col);
         }
 
-        if let Some((s_sh, s_m)) = sub_prepared {
-            paint_on_baseline(ui.painter(), s_sh, s_m, x, sub_base_y);
+        if let Some(s_sh) = &sub_prepared {
+            paint_on_baseline(ui.painter(), s_sh, x, sub_base_y, sub_col);
         }
 
         FileRowResponse { resp, chevron_clicked, hover_action_clicked, hover_action_rect }
@@ -1762,36 +1731,36 @@ impl<'a> FileChip<'a> {
             match el.selection_surface {
                 SelectionSurface::AccentTint => (
                     lerp_color(
-                        lerp_color(acc.ui_bg(), acc.ui_bg_hover(), hover_t),
-                        acc.ui_bg_active(),
+                        lerp_color(acc.tint_fill, acc.tint_hover, hover_t),
+                        acc.tint_active,
                         press_t,
                     ),
                     match el.selection_border {
                         SelectionBorder::None => Stroke::NONE,
-                        SelectionBorder::Subtle => Stroke::new(1.0, acc.border_subtle()),
-                        SelectionBorder::Crisp => Stroke::new(1.0, acc.border()),
+                        SelectionBorder::Subtle => Stroke::new(1.0, acc.border),
+                        SelectionBorder::Crisp => Stroke::new(1.0, acc.border_strong),
                     },
-                    acc.text_high(),
-                    acc.text_low(),
+                    acc.ink,
+                    acc.ink,
                 ),
                 SelectionSurface::NeutralStep => (
                     lerp_color(
-                        lerp_color(neu.ui_bg_hover(), neu.ui_bg_active(), hover_t * 0.6),
-                        neu.ui_bg_active(),
+                        lerp_color(neu.fill_hover, neu.fill_active, hover_t * 0.6),
+                        neu.fill_active,
                         press_t,
                     ),
                     match el.selection_border {
                         SelectionBorder::None => Stroke::NONE,
-                        SelectionBorder::Subtle => Stroke::new(1.0, neu.border_subtle()),
-                        SelectionBorder::Crisp => Stroke::new(1.0, neu.border()),
+                        SelectionBorder::Subtle => Stroke::new(1.0, neu.border_subtle),
+                        SelectionBorder::Crisp => Stroke::new(1.0, neu.border),
                     },
-                    neu.text_high(),
-                    neu.text_low(),
+                    neu.text_primary,
+                    neu.text_secondary,
                 ),
                 SelectionSurface::AccentSolid => {
-                    let base = acc.solid();
-                    let hov = acc.solid_hover();
-                    let act = solid_press_fill(base, hov, acc.border_hover(), acc.text_low());
+                    let base = acc.solid;
+                    let hov = acc.solid_hover;
+                    let act = acc.solid_active;
                     solid_icon_ink = Some(acc.on_solid);
                     (
                         lerp_color(lerp_color(base, hov, hover_t), act, press_t),
@@ -1803,20 +1772,20 @@ impl<'a> FileChip<'a> {
             }
         } else {
             let rest = match cs.mode {
-                Mode::Light => neu.app_bg(),
-                Mode::Dark => neu.ui_bg(),
+                Mode::Light => neu.canvas,
+                Mode::Dark => neu.fill,
             };
             let hov = match cs.mode {
-                Mode::Light => neu.subtle_bg(),
-                Mode::Dark => neu.ui_bg_hover(),
+                Mode::Light => neu.subtle,
+                Mode::Dark => neu.fill_hover,
             };
             let act = match cs.mode {
-                Mode::Light => neu.ui_bg(),
-                Mode::Dark => neu.ui_bg_active(),
+                Mode::Light => neu.fill,
+                Mode::Dark => neu.fill_active,
             };
             let fill = lerp_color(lerp_color(rest, hov, hover_t), act, press_t);
-            let bdr = lerp_color(neu.border_subtle(), neu.border(), eng);
-            (fill, el.surface.stroke(bdr), neu.text_high(), cs.muted_text)
+            let bdr = lerp_color(neu.border_subtle, neu.border, eng);
+            (fill, el.surface.stroke(bdr), neu.text_primary, neu.text_muted)
         };
 
         ui.painter().rect_filled(paint_rect, paint_r, fill);
@@ -1849,50 +1818,46 @@ impl<'a> FileChip<'a> {
             Weight::Regular
         };
         let ext_m = ext.map(|e| {
-            prepare_custom(ui.ctx(), e, 13.0, 18.0, Weight::Regular, sub_col, 48.0, 1, false, false)
+            prepare_custom(ui.ctx(), e, 13.0, 18.0, Weight::Regular, 48.0, 1, false)
         });
-        let ext_w = ext_m.as_ref().map_or(0.0, |(_, m)| m.box_rect.width());
-        let (sh, m) = prepare_custom(
+        let ext_w = ext_m.as_ref().map_or(0.0, |m| m.width());
+        let sh = prepare_custom(
             ui.ctx(),
             stem,
             13.0,
             18.0,
             w,
-            title_col,
             (text_w - ext_w).max(16.0),
             1,
-            false,
             false,
         );
         let folder_prepared = self.folder.map(|folder| {
             prepare_custom(
                 ui.ctx(),
                 folder,
-                TextRole::Kicker.size(),
-                TextRole::Kicker.line_height(),
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Regular,
-                sub_col,
                 text_w,
                 1,
                 false,
-                false,
             )
         });
-        let (base_y, folder_base_y) = if let Some((_, f_m)) = &folder_prepared {
+        let (base_y, folder_base_y) = if let Some(f_sh) = &folder_prepared {
             let line_gap = self.file_style.subtitle_gap.chip_pts();
-            let stack_h = m.ascender_h + line_gap + f_m.ascender_h;
+            let stack_h = sh.metrics.ascender_h + line_gap + f_sh.metrics.ascender_h;
             let top = cy - stack_h * 0.5;
-            let nb = top + m.ascender_h;
-            (nb, nb + line_gap + f_m.ascender_h)
+            let nb = top + sh.metrics.ascender_h;
+            (nb, nb + line_gap + f_sh.metrics.ascender_h)
         } else {
-            (cy + m.ascender_h * 0.5, 0.0)
+            (cy + sh.metrics.ascender_h * 0.5, 0.0)
         };
-        let placed = paint_on_baseline(ui.painter(), sh, m, x, base_y);
-        if let Some((e_sh, e_m)) = ext_m {
-            paint_on_baseline(ui.painter(), e_sh, e_m, placed.box_rect.right(), base_y);
+        let placed = paint_on_baseline(ui.painter(), &sh, x, base_y, title_col);
+        if let Some(e_sh) = &ext_m {
+            paint_on_baseline(ui.painter(), e_sh, placed.right(), base_y, sub_col);
         }
-        if let Some((f_sh, f_m)) = folder_prepared {
-            paint_on_baseline(ui.painter(), f_sh, f_m, x, folder_base_y);
+        if let Some(f_sh) = &folder_prepared {
+            paint_on_baseline(ui.painter(), f_sh, x, folder_base_y, sub_col);
         }
 
         resp
@@ -2016,19 +1981,19 @@ impl<'a> FileCard<'a> {
         let rest_fill = el.surface.card_fill(cs);
         let hov_fill = el.surface.card_hover_fill(cs);
         let act_fill = match cs.mode {
-            Mode::Light => neu.ui_bg(),
-            Mode::Dark => neu.ui_bg_hover(),
+            Mode::Light => neu.fill,
+            Mode::Dark => neu.fill_hover,
         };
         let fill = if self.selected {
             match el.selection_surface {
                 SelectionSurface::AccentTint | SelectionSurface::AccentSolid => lerp_color(
-                    lerp_color(acc.subtle_bg(), acc.ui_bg(), hover_t),
-                    acc.ui_bg_hover(),
+                    lerp_color(acc.tint_bg, acc.tint_fill, hover_t),
+                    acc.tint_hover,
                     press_t,
                 ),
                 SelectionSurface::NeutralStep => lerp_color(
-                    lerp_color(neu.ui_bg(), neu.ui_bg_hover(), hover_t),
-                    neu.ui_bg_active(),
+                    lerp_color(neu.fill, neu.fill_hover, hover_t),
+                    neu.fill_active,
                     press_t,
                 ),
             }
@@ -2039,12 +2004,12 @@ impl<'a> FileCard<'a> {
         let stroke = if self.selected {
             match el.selection_border {
                 SelectionBorder::None => Stroke::NONE,
-                SelectionBorder::Subtle => Stroke::new(1.0, acc.border_subtle()),
-                SelectionBorder::Crisp => Stroke::new(1.0, acc.border()),
+                SelectionBorder::Subtle => Stroke::new(1.0, acc.border),
+                SelectionBorder::Crisp => Stroke::new(1.0, acc.border_strong),
             }
         } else {
             el.surface
-                .stroke(lerp_color(neu.border_subtle(), neu.border(), eng))
+                .stroke(lerp_color(neu.border_subtle, neu.border, eng))
         };
 
         ui.painter().rect_filled(paint_rect, paint_r, fill);
@@ -2078,71 +2043,63 @@ impl<'a> FileCard<'a> {
             prepare_custom(
                 ui.ctx(),
                 e,
-                TextRole::Ui.size(),
+                TextRole::Body.size(),
                 18.0,
                 Weight::Regular,
-                cs.muted_text,
                 56.0,
                 1,
                 false,
-                false,
             )
         });
-        let ext_w = ext_m.as_ref().map_or(0.0, |(_, m)| m.box_rect.width());
-        let (sh, m) = prepare_custom(
+        let ext_w = ext_m.as_ref().map_or(0.0, |m| m.width());
+        let sh = prepare_custom(
             ui.ctx(),
             stem,
-            TextRole::Ui.size(),
+            TextRole::Body.size(),
             18.0,
             Weight::Strong,
-            neu.text_high(),
             (tw - ext_w).max(16.0),
             1,
             false,
-            false,
         );
-        let base_y = top_cy + m.ascender_h * 0.5;
-        let placed = paint_on_baseline(ui.painter(), sh, m, tx, base_y);
-        if let Some((e_sh, e_m)) = ext_m {
-            paint_on_baseline(ui.painter(), e_sh, e_m, placed.box_rect.right(), base_y);
+        let base_y = top_cy + sh.metrics.ascender_h * 0.5;
+        let placed = paint_on_baseline(ui.painter(), &sh, tx, base_y, neu.text_primary);
+        if let Some(e_sh) = &ext_m {
+            paint_on_baseline(ui.painter(), e_sh, placed.right(), base_y, neu.text_muted);
         }
 
         // Excerpt / body preview (up to 2 lines)
-        let (ex_sh, ex_m) = prepare_custom(
+        let ex_sh = prepare_custom(
             ui.ctx(),
             self.excerpt,
             13.0,
             18.0,
             Weight::Regular,
-            neu.text_low(),
             inner_w,
             2,
-            false,
             false,
         );
         paint_on_baseline(
             ui.painter(),
-            ex_sh,
-            ex_m,
+            &ex_sh,
             x0,
-            top_cy + 14.0 + ex_m.first_baseline_offset,
+            top_cy + 14.0 + ex_sh.metrics.first_baseline_offset,
+            neu.text_secondary,
         );
 
         // Footer metadata + optional share mark
         let foot_y = paint_rect.bottom() - pad + press_dy;
-        let (f_sh, f_m) = prepare_custom(
+        let f_sh = prepare_custom(
             ui.ctx(),
             self.footer_meta,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
-            cs.muted_text,
             inner_w - 18.0,
             1,
             true,
-            false,
         );
-        paint_on_baseline(ui.painter(), f_sh, f_m, x0, foot_y);
+        paint_on_baseline(ui.painter(), &f_sh, x0, foot_y, neu.text_muted);
         if self.shared {
             paint_icon_centered(
                 ui.painter(),
@@ -2150,7 +2107,7 @@ impl<'a> FileCard<'a> {
                 phosphor::USERS,
                 13.5,
                 el.icon_style,
-                cs.muted_text,
+                neu.text_muted,
             );
         }
 
