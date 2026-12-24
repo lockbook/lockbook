@@ -45,6 +45,7 @@ pub enum ComponentId {
     // Tier 4 — Compositions
     Composer,
     ToolActivity,
+    ToolPermissions,
     FileTree,
     Sidebar,
     CommandPalette,
@@ -85,6 +86,7 @@ impl ComponentId {
         Self::Dnd,
         Self::Composer,
         Self::ToolActivity,
+        Self::ToolPermissions,
         Self::FileTree,
         Self::Sidebar,
         Self::CommandPalette,
@@ -864,6 +866,37 @@ pub const CATALOG: &[ComponentSpec] = &[
         references: &["Claude Desktop", "Linear", "Zed", "GitHub Actions"],
     },
     ComponentSpec {
+        id: ComponentId::ToolPermissions,
+        tier: Tier::Composition,
+        status: ComponentStatus::Unreviewed,
+        name: "Tool Permissions",
+        tagline: "Grouped 3-way (Allow / Ask / Deny) policy matrix for the lb.* TypeScript API with mixed-group summaries and mobile-first stacking.",
+        module_path: "lb_ui::compositions::tool_permissions",
+        requires: &[
+            ComponentId::Surface,
+            ComponentId::Typography,
+            ComponentId::Controls,
+            ComponentId::Status,
+            ComponentId::Picker,
+            ComponentId::Disclosure,
+        ],
+        design: DesignRecord {
+            points: 3,
+            goals: Some(
+                "Lockbook's TypeScript agent API maps 1:1 onto logical lb-rs capabilities, each needing an Allow, Ask, or Deny policy (plus an is_admin-gated section). Users shouldn't have to scroll 25 raw toggles on a 390pt phone screen, nor fight a confusing indeterminate 4th state on a 3-way segmented bar when functions inside a group have mixed settings.",
+            ),
+            alternatives: Some(
+                "Putting a 3-way Allow/Ask/Deny segmented control directly on each group header forces an awkward indeterminate state whenever children disagree and cramps mobile row labels.\n\nShowing a compact summary trigger on multi-function group headers (`Allow`, `Ask`, `Deny`, or explicit counts like `1 Allow · 3 Ask` / `Mixed`) that opens a 3-choice bulk menu, flattening single-function groups like `Delete`, and stacking full-width segmented bars on mobile keeps every state unambiguous.",
+            ),
+            approach: Some(
+                "Group logical lb.* methods into scannable collapsible sections on a raised surface card. Multi-function headers separate row-tap expand/collapse from a right-aligned policy dropdown (`Allow all`, `Ask for all`, `Deny all`, unchecked when mixed). Single-function groups skip the chevron entirely. Below 430pt, expanded child rows stack a thumb-friendly full-width `Allow | Ask | Deny` bar below each method's signature and description. A permanent footer anchors the hard security floor (private keys and recovery phrases are never toggleable).",
+            ),
+            implementation: "Pure 3-phase handle_input -> layout -> paint_body + paint_overlays keeps group bulk popovers floating above ScrollView clips while computing GroupSummary purely from child policies.",
+            code: "let out = tool_permissions::handle_input(&mut state, &props, lay.as_ref(), input);\nlet lay = tool_permissions::layout(&state, &props, origin, width, m);\ntool_permissions::paint_body(&state, &props, &lay, cs, p);\ntool_permissions::paint_overlays(&state, &props, &lay, cs, p);",
+        },
+        references: &["iOS Privacy Settings", "macOS Privacy & Security", "GitHub Permissions", "Linear"],
+    },
+    ComponentSpec {
         id: ComponentId::FileTree,
         tier: Tier::Composition,
         status: ComponentStatus::Planned,
@@ -983,6 +1016,7 @@ pub const CATALOG: &[ComponentSpec] = &[
         requires: &[
             ComponentId::Composer,
             ComponentId::ToolActivity,
+            ComponentId::ToolPermissions,
             ComponentId::Callout,
             ComponentId::ScrollView,
             ComponentId::Overlay,

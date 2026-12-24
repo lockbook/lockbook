@@ -440,6 +440,12 @@ pub enum NodeMiniature {
         header: ShapedText,
         badge: ShapedText,
     },
+    ToolPermissions {
+        row1: ShapedText,
+        pill1: ShapedText,
+        row2: ShapedText,
+        pill2: ShapedText,
+    },
 }
 
 pub struct MapNodeLayout {
@@ -1092,6 +1098,13 @@ fn layout_node_miniature(state: &State, id: ComponentId, tile: Rect, z: f32, m: 
             let badge = shape_role_scaled(m, TextRole::Mono, Some(Weight::Regular), "4×", 24.0 * z, 1, z);
             NodeMiniature::ToolActivity { header, badge }
         }
+        ComponentId::ToolPermissions => {
+            let row1 = shape_role_scaled(m, TextRole::Caption, Some(Weight::Strong), "Sync", 48.0 * z, 1, z);
+            let pill1 = shape_role_scaled(m, TextRole::Caption, Some(Weight::Regular), "Allow", 36.0 * z, 1, z);
+            let row2 = shape_role_scaled(m, TextRole::Caption, Some(Weight::Strong), "Share", 48.0 * z, 1, z);
+            let pill2 = shape_role_scaled(m, TextRole::Caption, Some(Weight::Regular), "Mixed", 38.0 * z, 1, z);
+            NodeMiniature::ToolPermissions { row1, pill1, row2, pill2 }
+        }
         _ => NodeMiniature::None,
     }
 }
@@ -1564,6 +1577,39 @@ fn paint_node_miniature(
                         Radii::pill(bh),
                         if done { cs.neutral.border } else { cs.accent().tint_fill },
                     );
+                }
+            });
+        }
+        (ComponentId::ToolPermissions, NodeMiniature::ToolPermissions { row1, pill1, row2, pill2 }) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let row_h = (inner.height() - 4.0 * z) * 0.5;
+                let pill_h = (13.0 * z).clamp(9.0, 16.0);
+                for (i, (lbl, pill, tone)) in [
+                    (row1, pill1, status::Tone::Success),
+                    (row2, pill2, status::Tone::Accent),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let ry = inner.top() + i as f32 * (row_h + 4.0 * z);
+                    let row_r = Rect::from_min_size(pos2(inner.left(), ry), vec2(inner.width(), row_h));
+                    p.rect_filled(row_r, (4.0 * z).max(2.0), cs.neutral.subtle);
+                    let dot_r = (2.2 * z).clamp(1.5, 3.0);
+                    paint_status_dot(p, pos2(row_r.left() + 7.0 * z, row_r.center().y), dot_r, tone, cs);
+                    let ty = lbl.metrics.box_top_for_optical_center(row_r.center().y);
+                    lbl.paint_at(p, pos2(row_r.left() + 14.0 * z, ty), Ink::Primary.resolve(cs));
+                    let pw = (pill.width() + 8.0 * z).max(24.0 * z);
+                    let pr = Rect::from_min_size(
+                        pos2(row_r.right() - pw - 4.0 * z, row_r.center().y - pill_h * 0.5),
+                        vec2(pw, pill_h),
+                    );
+                    let (bg, fg) = match tone {
+                        status::Tone::Success => (cs.success().tint_fill, cs.success().ink),
+                        _ => (cs.accent().tint_fill, cs.accent().ink),
+                    };
+                    p.rect_filled(pr, Radii::pill(pill_h), bg);
+                    pill.paint_centered(p, pr, fg);
                 }
             });
         }

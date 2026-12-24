@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use egui::{CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;
 
-use lb_ui::compositions::{composer, tool_activity};
+use lb_ui::compositions::{composer, tool_activity, tool_permissions};
 use lb_ui::containers::{
     disclosure,
     overlay::{dialog, option_list, popover, tooltip},
@@ -464,6 +464,213 @@ impl Default for ToolActivityDemoState {
     }
 }
 
+pub struct ToolPermissionsDemoState {
+    pub viewport_seg: segmented::State,
+    /// 0 = Mobile (390pt), 1 = Desktop (wide)
+    pub viewport_idx: usize,
+    pub admin_switch: switch::State,
+    pub is_admin: bool,
+    pub reset_btn: button::State,
+    pub matrix: tool_permissions::State,
+    /// Per-function policies indexed by `TP_FUNCTIONS` order.
+    pub policies: Vec<tool_permissions::Policy>,
+    pub dts_disc: disclosure::State,
+    pub dts_open: bool,
+    pub last_event: String,
+}
+
+#[derive(Clone, Copy)]
+struct TpFnSpec {
+    id: usize,
+    group_id: usize,
+    method: &'static str,
+    sig: &'static str,
+    detail: &'static str,
+    default_policy: tool_permissions::Policy,
+}
+
+#[derive(Clone, Copy)]
+struct TpGroupSpec {
+    id: usize,
+    title: &'static str,
+    icon: &'static str,
+    admin_only: bool,
+}
+
+const TP_VIEWPORTS: [&str; 2] = ["Mobile · 390pt", "Desktop"];
+
+const TP_GROUPS: &[TpGroupSpec] = &[
+    TpGroupSpec { id: 6, title: "Sharing", icon: phosphor::CHATS, admin_only: false },
+    TpGroupSpec { id: 5, title: "Delete", icon: phosphor::TRASH, admin_only: false },
+    TpGroupSpec { id: 1, title: "Read & search", icon: phosphor::SEARCH, admin_only: false },
+    TpGroupSpec { id: 2, title: "Create & edit", icon: phosphor::NOTE_PENCIL, admin_only: false },
+    TpGroupSpec { id: 3, title: "Organize", icon: phosphor::FOLDERS, admin_only: false },
+    TpGroupSpec { id: 4, title: "Vault status & sync", icon: phosphor::ARROWS_CLOCKWISE, admin_only: false },
+    TpGroupSpec { id: 7, title: "Account & billing", icon: phosphor::GEAR, admin_only: false },
+    TpGroupSpec { id: 8, title: "Admin", icon: phosphor::WARNING, admin_only: true },
+];
+
+const TP_FUNCTIONS: &[TpFnSpec] = &[
+    // 1: Read & search (default Allow)
+    TpFnSpec { id: 0, group_id: 1, method: "lb.list", sig: "list(path?, opts?): Promise<Entry[]>", detail: "List notes & folders (supports recursive)", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 1, group_id: 1, method: "lb.stat", sig: "stat(path): Promise<FileInfo>", detail: "Inspect metadata, id, shares, and attachments", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 2, group_id: 1, method: "lb.read", sig: "read(path, opts?): Promise<string>", detail: "Read note text, sections, or past versions", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 3, group_id: 1, method: "lb.search", sig: "search(query, opts?): Promise<SearchHit[]>", detail: "Search paths and note contents", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 4, group_id: 1, method: "lb.history", sig: "history(path): Promise<VersionInfo[]>", detail: "Inspect v3 document revision history", default_policy: tool_permissions::Policy::Allow },
+    // 2: Create & edit (default Allow)
+    TpFnSpec { id: 5, group_id: 2, method: "lb.create", sig: "create(path, text?): Promise<string>", detail: "Create a new note or folder", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 6, group_id: 2, method: "lb.write", sig: "write(path, text): Promise<string>", detail: "Write or overwrite a note's contents", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 7, group_id: 2, method: "lb.edit", sig: "edit(path, oldText, newText, opts?): Promise<void>", detail: "Replace targeted text inside a note", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 8, group_id: 2, method: "lb.duplicate", sig: "duplicate(path): Promise<FileInfo>", detail: "Clone a note in the same folder", default_policy: tool_permissions::Policy::Allow },
+    // 3: Organize (default Allow)
+    TpFnSpec { id: 9, group_id: 3, method: "lb.move", sig: "move(path, to): Promise<void>", detail: "Move or rename a note or folder", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 10, group_id: 3, method: "lb.archive", sig: "archive(path, archived?): Promise<void>", detail: "Archive or restore a note (reversible)", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 11, group_id: 3, method: "lb.pin", sig: "pin(path, pinned?): Promise<void>", detail: "Pin or unpin a file in the sidebar", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 12, group_id: 3, method: "lb.setColor", sig: "setColor(path, color): Promise<void>", detail: "Assign or clear a v3 file color", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 13, group_id: 3, method: "lb.link", sig: "link(path, targetId): Promise<FileInfo>", detail: "Create a vault link to another file", default_policy: tool_permissions::Policy::Allow },
+    // 4: Vault status & sync (default Allow — including sync!)
+    TpFnSpec { id: 14, group_id: 4, method: "lb.sync", sig: "sync(): Promise<SyncSummary>", detail: "Sync local edits with the Lockbook server", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 15, group_id: 4, method: "lb.usage", sig: "usage(): Promise<UsageMetrics>", detail: "Read storage usage and cap", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 16, group_id: 4, method: "lb.localChanges", sig: "localChanges(): Promise<string[]>", detail: "List paths with unsynced local edits", default_policy: tool_permissions::Policy::Allow },
+    // 5: Delete (single-item flat row! default Ask)
+    TpFnSpec { id: 17, group_id: 5, method: "lb.delete", sig: "delete(path): Promise<void>", detail: "Permanently delete a note or empty folder", default_policy: tool_permissions::Policy::Ask },
+    // 6: Sharing (starts mixed by default: pendingShares = Allow, mutations = Ask)
+    TpFnSpec { id: 18, group_id: 6, method: "lb.pendingShares", sig: "pendingShares(): Promise<FileInfo[]>", detail: "List incoming shares awaiting acceptance", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 19, group_id: 6, method: "lb.share", sig: "share(path, user, mode): Promise<void>", detail: "Share a note or folder with another user", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 20, group_id: 6, method: "lb.unshare", sig: "unshare(path, user): Promise<void>", detail: "Revoke a collaborator's access", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 21, group_id: 6, method: "lb.rejectShare", sig: "rejectShare(id): Promise<void>", detail: "Discard an incoming pending share", default_policy: tool_permissions::Policy::Ask },
+    // 7: Account & billing (default Deny)
+    TpFnSpec { id: 22, group_id: 7, method: "lb.subscription", sig: "subscription(): Promise<SubscriptionInfo | null>", detail: "Read current plan and renewal info", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 23, group_id: 7, method: "lb.subAccounts", sig: "subAccounts(): Promise<SubAccountInfo[]>", detail: "List or manage sub-accounts", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 24, group_id: 7, method: "lb.deleteAccount", sig: "deleteAccount(): Promise<void>", detail: "Permanently delete your Lockbook account", default_policy: tool_permissions::Policy::Deny },
+    // 8: Admin (gated behind is_admin)
+    TpFnSpec { id: 25, group_id: 8, method: "lb.admin.listUsers", sig: "admin.listUsers(filter?): Promise<string[]>", detail: "List accounts matching an admin filter", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 26, group_id: 8, method: "lb.admin.accountInfo", sig: "admin.accountInfo(id): Promise<AccountInfo>", detail: "Inspect server account diagnostics", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 27, group_id: 8, method: "lb.admin.rebuildIndex", sig: "admin.rebuildIndex(index): Promise<void>", detail: "Rebuild a server search/metadata index", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 28, group_id: 8, method: "lb.admin.disappearFile", sig: "admin.disappearFile(id): Promise<void>", detail: "Server-side remove a file record", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 29, group_id: 8, method: "lb.admin.disappearAccount", sig: "admin.disappearAccount(user): Promise<void>", detail: "Server-side remove an account", default_policy: tool_permissions::Policy::Deny },
+];
+
+impl Default for ToolPermissionsDemoState {
+    fn default() -> Self {
+        Self {
+            viewport_seg: segmented::State::settled(0),
+            viewport_idx: 0, // Start on Mobile · 390pt so Travis sees mobile-first ergonomics right away!
+            admin_switch: switch::State::settled(false),
+            is_admin: false,
+            reset_btn: button::State::new(),
+            // Pre-expand "Sharing" (index 0) so the Mixed state (`1 Allow · 3 Ask` / `Mixed` + 2 dots) is immediately visible above the fold!
+            matrix: tool_permissions::State::with_expanded(&[0]),
+            policies: TP_FUNCTIONS.iter().map(|f| f.default_policy).collect(),
+            dts_disc: disclosure::State::new(),
+            dts_open: false,
+            last_event: "Sharing starts mixed (1 Allow · 3 Ask) · tap its right pill to snap all, or toggle any fn".to_owned(),
+        }
+    }
+}
+
+impl ToolPermissionsDemoState {
+    fn is_modified(&self) -> bool {
+        self.policies
+            .iter()
+            .zip(TP_FUNCTIONS.iter())
+            .any(|(cur, spec)| *cur != spec.default_policy)
+    }
+
+    fn reset_defaults(&mut self) {
+        for (cur, spec) in self.policies.iter_mut().zip(TP_FUNCTIONS.iter()) {
+            *cur = spec.default_policy;
+        }
+    }
+
+    fn visible_counts(&self) -> (usize, usize, usize) {
+        let mut allow = 0;
+        let mut ask = 0;
+        let mut deny = 0;
+        for spec in TP_FUNCTIONS {
+            let group_admin = TP_GROUPS
+                .iter()
+                .find(|g| g.id == spec.group_id)
+                .is_some_and(|g| g.admin_only);
+            if group_admin && !self.is_admin {
+                continue;
+            }
+            match self.policies[spec.id] {
+                tool_permissions::Policy::Allow => allow += 1,
+                tool_permissions::Policy::Ask => ask += 1,
+                tool_permissions::Policy::Deny => deny += 1,
+            }
+        }
+        (allow, ask, deny)
+    }
+
+    fn build_dts_preview(&self) -> String {
+        let mut lines = vec!["declare namespace lb {".to_owned()];
+        for spec in TP_FUNCTIONS {
+            let group_admin = TP_GROUPS
+                .iter()
+                .find(|g| g.id == spec.group_id)
+                .is_some_and(|g| g.admin_only);
+            if group_admin && !self.is_admin {
+                continue;
+            }
+            match self.policies[spec.id] {
+                tool_permissions::Policy::Allow => {
+                    lines.push(format!("  function {};", spec.sig));
+                }
+                tool_permissions::Policy::Ask => {
+                    lines.push(format!("  /** asks approval */ function {};", spec.sig));
+                }
+                tool_permissions::Policy::Deny => {} // Omitted from agent's API surface
+            }
+        }
+        lines.push("}".to_owned());
+        lines.join("\n")
+    }
+}
+
+fn build_tp_items_and_groups(
+    d: &ToolPermissionsDemoState,
+) -> (Vec<Vec<tool_permissions::FunctionItem<'static>>>, Vec<TpGroupSpec>) {
+    let mut visible_groups = Vec::new();
+    let mut group_items = Vec::new();
+    for &g in TP_GROUPS {
+        if g.admin_only && !d.is_admin {
+            continue;
+        }
+        let items: Vec<tool_permissions::FunctionItem<'static>> = TP_FUNCTIONS
+            .iter()
+            .filter(|f| f.group_id == g.id)
+            .map(|f| tool_permissions::FunctionItem {
+                id: f.id,
+                method: f.method,
+                detail: f.detail,
+                policy: d.policies[f.id],
+            })
+            .collect();
+        visible_groups.push(g);
+        group_items.push(items);
+    }
+    (group_items, visible_groups)
+}
+
+fn assemble_tp_groups<'a>(
+    specs: &[TpGroupSpec],
+    item_vecs: &'a [Vec<tool_permissions::FunctionItem<'a>>],
+) -> Vec<tool_permissions::Group<'a>> {
+    specs
+        .iter()
+        .zip(item_vecs.iter())
+        .map(|(g, items)| tool_permissions::Group {
+            id: g.id,
+            title: g.title,
+            icon: g.icon,
+            badge: g.admin_only.then_some(("Admin", status::Tone::Accent)),
+            items: items.as_slice(),
+        })
+        .collect()
+}
+
 pub struct State {
     pub scroll_y: f32,
     pub recipe_hovered: Option<ComponentId>,
@@ -521,6 +728,7 @@ pub struct State {
     pub disclosure_demo: DisclosureDemoState,
     pub composer_demo: ComposerDemoState,
     pub tool_activity_demo: ToolActivityDemoState,
+    pub tool_permissions_demo: ToolPermissionsDemoState,
 
     pub event_log: VecDeque<String>,
 }
@@ -586,6 +794,7 @@ impl Default for State {
             disclosure_demo: DisclosureDemoState::default(),
             composer_demo: ComposerDemoState::default(),
             tool_activity_demo: ToolActivityDemoState::default(),
+            tool_permissions_demo: ToolPermissionsDemoState::default(),
             event_log,
         }
     }
@@ -858,6 +1067,22 @@ pub struct ToolActivitySpecimenLayout {
     pub status_line: (ShapedText, Pos2),
 }
 
+pub struct ToolPermissionsSpecimenLayout {
+    pub controls_kicker: (ShapedText, Pos2),
+    pub viewport_seg: segmented::Layout,
+    pub admin_switch: (switch::Props<'static>, switch::Layout),
+    pub reset_btn: (button::Props<'static>, button::Layout),
+    pub summary_line: (ShapedText, Pos2),
+    pub stage_frame: Rect,
+    pub overlay_viewport: Rect,
+    pub matrix: tool_permissions::Layout,
+    pub dts_disc: disclosure::Layout,
+    pub dts_meta: String,
+    pub dts_card: Option<Rect>,
+    pub dts_code: Option<(ShapedText, Pos2)>,
+    pub status_line: (ShapedText, Pos2),
+}
+
 pub enum SpecimenLayout {
     Button(Box<ButtonSpecimenLayout>),
     Checkbox(Box<CheckboxSpecimenLayout>),
@@ -870,6 +1095,7 @@ pub enum SpecimenLayout {
     Disclosure(Box<DisclosureSpecimenLayout>),
     Composer(Box<ComposerSpecimenLayout>),
     ToolActivity(Box<ToolActivitySpecimenLayout>),
+    ToolPermissions(Box<ToolPermissionsSpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -1460,6 +1686,7 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
         let mut overlay_handled_select = false;
         let mut overlay_handled_combo = false;
         let mut overlay_handled_composer = false;
+        let mut overlay_handled_tp = false;
         let mut slash_input_override: Option<FrameInput> = None;
 
         match &lay.specimen {
@@ -1676,6 +1903,29 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                 if let Some(sc_id) = c_out.selected_scope {
                     d.selected_scope = sc_id;
                     d.last_event = format!("Scope option #{sc_id}");
+                }
+            }
+            SpecimenLayout::ToolPermissions(tp)
+                if state.tool_permissions_demo.matrix.has_open_overlay() =>
+            {
+                overlay_handled_tp = true;
+                let d = &mut state.tool_permissions_demo;
+                let (item_vecs, group_specs) = build_tp_items_and_groups(d);
+                let groups = assemble_tp_groups(&group_specs, &item_vecs);
+                let props = tool_permissions::Props::new(&groups, tp.overlay_viewport);
+                let tp_out =
+                    tool_permissions::handle_input(&mut d.matrix, &props, Some(&tp.matrix), input);
+                out.effects.merge(tp_out.effects);
+                overlay_occludes_pointer |= tp_out.occludes_pointer;
+                if let Some((gid, policy)) = tp_out.changed_group {
+                    for spec in TP_FUNCTIONS.iter().filter(|f| f.group_id == gid) {
+                        d.policies[spec.id] = policy;
+                    }
+                    let title = TP_GROUPS
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map_or("Group", |g| g.title);
+                    d.last_event = format!("{title} -> all {}", policy.label());
                 }
             }
             _ => {}
@@ -2711,6 +2961,104 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                     d.last_event = format!("Parallel batch -> {}", if d.activity.batch_open { "expanded" } else { "collapsed" });
                 } else if let Some(idx) = a_out.toggled_item {
                     d.last_event = format!("Toggled tool row #{idx} detail");
+                }
+            }
+            SpecimenLayout::ToolPermissions(tp) => {
+                let d = &mut state.tool_permissions_demo;
+                let vp_props = segmented::Props::new(&TP_VIEWPORTS)
+                    .selected(d.viewport_idx)
+                    .compact(true);
+                let r_vp = segmented::handle_input(
+                    &mut d.viewport_seg,
+                    &vp_props,
+                    Some(&tp.viewport_seg),
+                    &panel_input,
+                );
+                out.effects.merge(r_vp.effects);
+                if r_vp.changed {
+                    d.viewport_idx = r_vp.selected;
+                    d.last_event = format!(
+                        "Viewport -> {} (child controls {})",
+                        TP_VIEWPORTS[d.viewport_idx],
+                        if d.viewport_idx == 0 { "stack full-width" } else { "inline right" }
+                    );
+                }
+
+                let r_adm = switch::handle_input(
+                    &mut d.admin_switch,
+                    &tp.admin_switch.0,
+                    Some(&tp.admin_switch.1),
+                    &panel_input,
+                );
+                out.effects.merge(r_adm.effects);
+                if r_adm.toggled {
+                    d.is_admin = !d.is_admin;
+                    d.matrix.close_overlays(input.time);
+                    d.last_event = format!(
+                        "is_admin -> {} ({})",
+                        d.is_admin,
+                        if d.is_admin { "Admin group unlocked" } else { "Admin group hidden" }
+                    );
+                }
+
+                let r_reset = button::handle_input(
+                    &mut d.reset_btn,
+                    &tp.reset_btn.0,
+                    Some(&tp.reset_btn.1),
+                    &panel_input,
+                );
+                out.effects.merge(r_reset.effects);
+                if r_reset.clicked {
+                    d.reset_defaults();
+                    d.last_event = "Reset all lb.* functions to defaults".to_owned();
+                }
+
+                if !overlay_handled_tp {
+                    let (item_vecs, group_specs) = build_tp_items_and_groups(d);
+                    let groups = assemble_tp_groups(&group_specs, &item_vecs);
+                    let props = tool_permissions::Props::new(&groups, tp.overlay_viewport);
+                    let tp_out = tool_permissions::handle_input(
+                        &mut d.matrix,
+                        &props,
+                        Some(&tp.matrix),
+                        &panel_input,
+                    );
+                    out.effects.merge(tp_out.effects);
+                    if let Some((fid, policy)) = tp_out.changed_function {
+                        d.policies[fid] = policy;
+                        let method = TP_FUNCTIONS[fid].method;
+                        d.last_event = format!("{method} -> {} (applies on next turn)", policy.label());
+                    } else if let Some((gid, policy)) = tp_out.changed_group {
+                        for spec in TP_FUNCTIONS.iter().filter(|f| f.group_id == gid) {
+                            d.policies[spec.id] = policy;
+                        }
+                        let title = TP_GROUPS
+                            .iter()
+                            .find(|g| g.id == gid)
+                            .map_or("Group", |g| g.title);
+                        d.last_event = format!("{title} -> all {}", policy.label());
+                    } else if let Some((gid, open)) = tp_out.toggled_group {
+                        let title = TP_GROUPS
+                            .iter()
+                            .find(|g| g.id == gid)
+                            .map_or("Group", |g| g.title);
+                        d.last_event = format!("{title} -> {}", if open { "expanded" } else { "collapsed" });
+                    }
+                }
+
+                let dts_props = disclosure::Props::new("Generated lb.d.ts (next turn)", d.dts_open)
+                    .leading(disclosure::Leading::Icon(phosphor::CODE, status::Tone::Neutral))
+                    .meta(&tp.dts_meta)
+                    .compact();
+                let r_dts = disclosure::handle_input(
+                    &mut d.dts_disc,
+                    &dts_props,
+                    Some(&tp.dts_disc),
+                    &panel_input,
+                );
+                out.effects.merge(r_dts.effects);
+                if r_dts.toggled {
+                    d.dts_open = r_dts.next_open;
                 }
             }
             _ => {}
@@ -4860,6 +5208,135 @@ fn layout_specimen(
                 y - origin.y,
             )
         }
+        ComponentId::ToolPermissions => {
+            let d = &state.tool_permissions_demo;
+            let mut y = origin.y;
+
+            let ck = shape_role(
+                m,
+                TextRole::Caption,
+                Some(Weight::Strong),
+                "LIVE LB.* POLICY MATRIX · MOBILE & DESKTOP",
+                width,
+                1,
+            );
+            let controls_kicker = (ck, pos2(origin.x, y));
+            y += controls_kicker.0.height() + Space::S8.pts();
+
+            let vp_props = segmented::Props::new(&TP_VIEWPORTS)
+                .selected(d.viewport_idx)
+                .compact(true);
+            let viewport_seg = segmented::layout(&vp_props, pos2(origin.x, y), m);
+
+            let reset_props = button::Props::ghost("Reset defaults")
+                .compact()
+                .disabled(!d.is_modified());
+            let reset_m = button::measure(&reset_props, m);
+            let reset_w = reset_m.rect.width();
+            let reset_h = reset_m.rect.height();
+            let reset_x = (origin.x + width - reset_w)
+                .max(viewport_seg.rect.right() + Space::S8.pts());
+            let reset_lay = reset_m.at(pos2(
+                reset_x,
+                viewport_seg.rect.center().y - reset_h * 0.5,
+            ));
+            y = viewport_seg.rect.bottom().max(reset_lay.rect.bottom()) + Space::S8.pts();
+
+            let adm_props = switch::Props::new(d.is_admin).label("Show admin tools (is_admin)");
+            let adm_lay = switch::layout(&adm_props, pos2(origin.x, y), m);
+            y = adm_lay.rect.bottom() + Space::S8.pts();
+
+            let (allow_n, ask_n, deny_n) = d.visible_counts();
+            let summary_txt = format!(
+                "Next turn API: {allow_n} Allow · {ask_n} Ask (approval card) · {deny_n} Deny (omitted)"
+            );
+            let summary_line = (
+                shape_role(m, TextRole::Caption, Some(Weight::Regular), &summary_txt, width, 2),
+                pos2(origin.x, y),
+            );
+            y += summary_line.0.height() + Space::S8.pts();
+
+            // Mobile preview constrains the stage to 366pt (390pt iPhone minus 12pt margins),
+            // centered inside the dossier column so Travis can judge real mobile ergonomics.
+            let target_w = if d.viewport_idx == 0 {
+                width.min(366.0)
+            } else {
+                width
+            };
+            let stage_pad = Space::S8.pts();
+            let stage_x = origin.x + ((width - target_w) * 0.5).max(0.0);
+            let (item_vecs, group_specs) = build_tp_items_and_groups(d);
+            let groups = assemble_tp_groups(&group_specs, &item_vecs);
+            let tp_props = tool_permissions::Props::new(&groups, overlay_viewport);
+            let matrix = tool_permissions::layout(
+                &d.matrix,
+                &tp_props,
+                pos2(stage_x + stage_pad, y + stage_pad),
+                (target_w - stage_pad * 2.0).max(260.0),
+                m,
+            );
+            let stage_frame = Rect::from_min_size(
+                pos2(stage_x, y),
+                vec2(target_w, matrix.rect.height() + stage_pad * 2.0),
+            );
+            y = stage_frame.bottom() + Space::S12.pts();
+
+            // Live generated lb.d.ts preview disclosure
+            let exposed = allow_n + ask_n;
+            let dts_meta = format!("{exposed} exposed · {deny_n} hidden");
+            let dts_props = disclosure::Props::new("Generated lb.d.ts (next turn)", d.dts_open)
+                .leading(disclosure::Leading::Icon(phosphor::CODE, status::Tone::Neutral))
+                .meta(&dts_meta)
+                .compact();
+            let dts_disc = disclosure::layout(&dts_props, pos2(origin.x, y), width, 0.0, m);
+            y = dts_disc.rect.bottom() + Space::S4.pts();
+
+            let (dts_card, dts_code) = if d.dts_open {
+                let code_pad = Space::S8.pts();
+                let preview_text = d.build_dts_preview();
+                let sh = shape_role(
+                    m,
+                    TextRole::Mono,
+                    Some(Weight::Regular),
+                    &preview_text,
+                    (width - code_pad * 2.0).max(160.0),
+                    40,
+                );
+                let code_pos = pos2(origin.x + code_pad, y + code_pad);
+                let card = Rect::from_min_size(
+                    pos2(origin.x, y),
+                    vec2(width, sh.height() + code_pad * 2.0),
+                );
+                y = card.bottom() + Space::S12.pts();
+                (Some(card), Some((sh, code_pos)))
+            } else {
+                y += Space::S8.pts();
+                (None, None)
+            };
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::ToolPermissions(Box::new(ToolPermissionsSpecimenLayout {
+                    controls_kicker,
+                    viewport_seg,
+                    admin_switch: (adm_props, adm_lay),
+                    reset_btn: (reset_props, reset_lay),
+                    summary_line,
+                    stage_frame,
+                    overlay_viewport,
+                    matrix,
+                    dts_disc,
+                    dts_meta,
+                    dts_card,
+                    dts_code,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
         _ => {
             let reqs = reduced_built_from(selected);
             let ready = reqs.iter().filter(|id| id.spec().status.is_built()).count();
@@ -5601,6 +6078,35 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             tool_activity::paint(&d.activity, &props, &ta.activity, cs, p);
             ta.status_line.0.paint_at(p, ta.status_line.1, Ink::Tertiary.resolve(cs));
         }
+        SpecimenLayout::ToolPermissions(tp) => {
+            let d = &state.tool_permissions_demo;
+            tp.controls_kicker.0.paint_at(p, tp.controls_kicker.1, Ink::Tertiary.resolve(cs));
+            let vp_props = segmented::Props::new(&TP_VIEWPORTS)
+                .selected(d.viewport_idx)
+                .compact(true);
+            segmented::paint(&d.viewport_seg, &vp_props, &tp.viewport_seg, cs, p);
+            button::paint(&d.reset_btn, &tp.reset_btn.0, &tp.reset_btn.1, cs, p);
+            switch::paint(&d.admin_switch, &tp.admin_switch.0, &tp.admin_switch.1, cs, p);
+            tp.summary_line.0.paint_at(p, tp.summary_line.1, Ink::Secondary.resolve(cs));
+
+            paint_card(p, tp.stage_frame, Radii::SURFACE, SurfaceGround::Chrome.fill(cs), true, cs);
+            let (item_vecs, group_specs) = build_tp_items_and_groups(d);
+            let groups = assemble_tp_groups(&group_specs, &item_vecs);
+            let props = tool_permissions::Props::new(&groups, tp.overlay_viewport);
+            tool_permissions::paint_body(&d.matrix, &props, &tp.matrix, cs, p);
+
+            let dts_props = disclosure::Props::new("Generated lb.d.ts (next turn)", d.dts_open)
+                .leading(disclosure::Leading::Icon(phosphor::CODE, status::Tone::Neutral))
+                .meta(&tp.dts_meta)
+                .compact();
+            disclosure::paint_header(&d.dts_disc, &dts_props, &tp.dts_disc, cs, p);
+            if let (Some(card), Some((code_sh, code_pos))) = (tp.dts_card, &tp.dts_code) {
+                paint_card(p, card, Radii::control(28.0), SurfaceGround::Chrome.fill(cs), true, cs);
+                code_sh.paint_at(p, *code_pos, Ink::Secondary.resolve(cs));
+            }
+
+            tp.status_line.0.paint_at(p, tp.status_line.1, Ink::Tertiary.resolve(cs));
+        }
         SpecimenLayout::Planned { title, rows } => {
             title.0.paint_at(p, title.1, Ink::Primary.resolve(cs));
             for (name, bp, bl, pos) in rows {
@@ -5694,6 +6200,13 @@ fn paint_specimen_overlay(
             let c_props = build_composer_props(d, &models, &caps, &scopes, comp.overlay_viewport);
             composer::paint_overlays(&d.composer, &c_props, &comp.composer, cs, p);
         }
+        SpecimenLayout::ToolPermissions(tp) => {
+            let d = &state.tool_permissions_demo;
+            let (item_vecs, group_specs) = build_tp_items_and_groups(d);
+            let groups = assemble_tp_groups(&group_specs, &item_vecs);
+            let props = tool_permissions::Props::new(&groups, tp.overlay_viewport);
+            tool_permissions::paint_overlays(&d.matrix, &props, &tp.matrix, cs, p);
+        }
         _ => {}
     }
 }
@@ -5732,12 +6245,13 @@ mod tests {
             ComponentId::Picker,
             ComponentId::Composer,
             ComponentId::ToolActivity,
+            ComponentId::ToolPermissions,
         ];
 
         for id in targets {
             assert_eq!(id.spec().status, ComponentStatus::Unreviewed, "{id:?} must stay Unreviewed");
             let mut st = State::default();
-            // Exercise open floating overlays on Overlay, Picker, & Composer too.
+            // Exercise open floating overlays on Overlay, Picker, Composer, & ToolPermissions too.
             if id == ComponentId::Overlay {
                 st.overlay_demo.pop.open_instant();
             } else if id == ComponentId::Picker {
@@ -5745,6 +6259,9 @@ mod tests {
                 st.picker_demo.model_select.popover.open_instant();
             } else if id == ComponentId::Composer {
                 st.composer_demo.composer.tools_popover.open_instant();
+            } else if id == ComponentId::ToolPermissions {
+                st.tool_permissions_demo.is_admin = true;
+                st.tool_permissions_demo.dts_open = true;
             }
 
             for mode in [Mode::Dark, Mode::Light] {
@@ -5781,6 +6298,7 @@ mod tests {
             ("picker", ComponentId::Picker),
             ("composer", ComponentId::Composer),
             ("tool_activity", ComponentId::ToolActivity),
+            ("tool_permissions", ComponentId::ToolPermissions),
         ];
 
         for (slug, id) in targets {
