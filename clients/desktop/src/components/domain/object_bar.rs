@@ -744,9 +744,9 @@ fn paint_breadcrumbs(
                 let edit_id = crate::shell::InlineRenameState::edit_id(ren.id);
                 let req_focus = ren.need_focus;
 
-                // Check Escape and outside-click BEFORE `TextInput::show` so `GlyphonTextEdit`
-                // cannot swallow Escape and clicking away (e.g. straight into a thread composer)
-                // surrenders focus and unlocks keyboard input on this exact same frame.
+                // Check Escape and outside-click BEFORE `TextInput::show` so clicking away
+                // (e.g. straight into a thread composer) surrenders focus and unlocks keyboard
+                // input on this exact same frame.
                 let esc = ui
                     .ctx()
                     .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));

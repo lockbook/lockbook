@@ -4,15 +4,14 @@
 //!    cells mask to `•••••`, while invalid cells stay readable in `t.danger()`).
 //! 2. Secret key backup (display all 24 masked or revealed).
 
-use egui::text::{CCursor, CCursorRange};
-use egui::text_edit::TextEditState;
 use egui::{
-    Align, Align2, Color32, Context, Event, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+    Align2, Context, CursorIcon, Event, EventFilter, Id, Key, Modifiers, Rect, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use lb::model::account::{PhrasePrefixMatch, is_valid_phrase_word, match_phrase_prefix};
+use lb_ui::controls::text_input;
 
-use crate::components::ds::DesktopDs;
+use crate::components::ds::{DesktopDs, kit::input as kit_input};
 use crate::components::{STROKE_HAIRLINE, Theme, TypeRole, ui_width};
 
 pub const GRID_COLS: usize = 3;
@@ -133,27 +132,8 @@ fn slot_edit_id(grid_id: Id, idx: usize) -> Id {
     grid_id.with(("slot", idx))
 }
 
-fn pending_caret_key(edit_id: Id) -> Id {
-    edit_id.with("pending_caret")
-}
-
 fn set_edit_caret(ctx: &Context, edit_id: Id, char_pos: usize) {
-    let mut state = TextEditState::load(ctx, edit_id).unwrap_or_default();
-    state
-        .cursor
-        .set_char_range(Some(CCursorRange::one(CCursor::new(char_pos))));
-    state.store(ctx, edit_id);
-    ctx.data_mut(|d| d.insert_temp(pending_caret_key(edit_id), char_pos));
-}
-
-fn apply_pending_caret(ctx: &Context, edit_id: Id) {
-    if let Some(pos) = ctx.data_mut(|d| d.remove_temp::<usize>(pending_caret_key(edit_id))) {
-        let mut state = TextEditState::load(ctx, edit_id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(pos))));
-        state.store(ctx, edit_id);
-    }
+    kit_input::place_cursor_ctx(ctx, edit_id, char_pos, char_pos);
 }
 
 /// Schedule placing the caret at the end of a Sign in phrase slot.
@@ -175,8 +155,7 @@ fn consume_any_backspace(ui: &Ui) -> bool {
 
 /// Current collapsed caret char index inside `edit_id` (None if text is selected).
 fn collapsed_caret_pos(ctx: &Context, edit_id: Id) -> Option<usize> {
-    let range = TextEditState::load(ctx, edit_id)?.cursor.char_range()?;
-    (range.primary.index == range.secondary.index).then_some(range.primary.index.into())
+    kit_input::collapsed_caret_pos(ctx, edit_id)
 }
 
 /// True when `words` has all 24 slots filled with valid English BIP-39 words.
@@ -404,60 +383,38 @@ pub fn show_import_grid(
             );
 
             if is_active {
-                apply_pending_caret(ui.ctx(), edit_id);
-                let before = words[idx].clone();
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(text_rect)
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                let resp = child.add(
-                    TextEdit::singleline(&mut words[idx])
-                        .id(edit_id)
-                        .frame(Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .min_size(text_rect.size())
-                        .align(Align2::LEFT_CENTER)
-                        .font(TypeRole::Mono.font_id())
-                        .text_color(t.neutral_fg())
-                        .desired_width(text_rect.width())
-                        .lock_focus(true),
-                );
-
-                // Inline ghost completion when typed prefix uniquely identifies one BIP-39 word.
-                if let PhrasePrefixMatch::Unique(full) = match_phrase_prefix(&words[idx]) {
-                    let typed_len = words[idx].len();
-                    if full.len() > typed_len && full.starts_with(words[idx].as_str()) {
-                        let suffix = &full[typed_len..];
-                        let typed_w = ui
-                            .painter()
-                            .layout_no_wrap(
-                                words[idx].clone(),
-                                TypeRole::Mono.font_id(),
-                                Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x;
-                        let gx = text_rect.left() + typed_w;
-                        if gx < text_rect.right() - 4.0 {
-                            ui.painter()
-                                .with_clip_rect(text_rect.intersect(ui.clip_rect()))
-                                .text(
-                                    pos2(gx, cell.center().y),
-                                    Align2::LEFT_CENTER,
-                                    suffix,
-                                    TypeRole::Mono.font_id(),
-                                    t.neutral_fg_secondary().gamma_multiply(0.55),
-                                );
-                        }
-                    }
-                }
-
+                let now = ui.ctx().input(|i| i.time);
+                let cell_resp = ui.interact(cell, grid_id.with(("cell_hit", idx)), Sense::click());
+                let req_focus_now = *request_focus;
                 if *request_focus {
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     if ui.memory(|m| m.has_focus(edit_id)) {
                         *request_focus = false;
                     }
+                }
+
+                let (mut st, applied_pending) =
+                    kit_input::load_synced_state(ui.ctx(), edit_id, &words[idx]);
+                let mut real_focused = ui.memory(|m| m.has_focus(edit_id));
+                let before = words[idx].clone();
+
+                let phase1_props = text_input::Props::new("")
+                    .claim_tab_when_nonempty(false)
+                    .select_all_on_focus(false);
+                let (_, next_focused) = kit_input::run_text_input_phase1(
+                    ui,
+                    edit_id,
+                    &mut st,
+                    &phase1_props,
+                    real_focused,
+                    req_focus_now,
+                    false,
+                    applied_pending,
+                    true,
+                );
+                real_focused = next_focused;
+                if words[idx] != st.text {
+                    words[idx] = st.text.clone();
                 }
 
                 if words[idx] != before {
@@ -515,13 +472,68 @@ pub fn show_import_grid(
                             }
                         }
                     }
+                    kit_input::sync_external_text(&mut st, &words[idx]);
                 }
 
-                // Clicking outside the text inner area but inside the cell still keeps focus.
-                let cell_resp = ui.interact(cell, grid_id.with(("cell_hit", idx)), Sense::click());
-                if cell_resp.clicked() && !resp.has_focus() {
+                // Register `edit_id` for egui focus/click tracking; clicking anywhere in
+                // the cell keeps focus on the active slot.
+                let edit_resp = ui.interact(text_rect, edit_id, Sense::click_and_drag());
+                if (edit_resp.clicked() || edit_resp.drag_started() || cell_resp.clicked())
+                    && !real_focused
+                {
+                    st.focus(now);
+                    real_focused = true;
                     ui.memory_mut(|m| m.request_focus(edit_id));
                 }
+                if edit_resp.hovered() || st.dragging {
+                    ui.ctx().set_cursor_icon(CursorIcon::Text);
+                }
+
+                st.focused = real_focused;
+                if real_focused {
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            edit_id,
+                            EventFilter {
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                tab: true,
+                                escape: false,
+                            },
+                        );
+                    });
+                }
+
+                // Inline ghost completion when typed prefix uniquely identifies one BIP-39 word.
+                let ghost_full = match match_phrase_prefix(&words[idx]) {
+                    PhrasePrefixMatch::Unique(full)
+                        if full.len() > words[idx].len() && full.starts_with(words[idx].as_str()) =>
+                    {
+                        Some(full)
+                    }
+                    _ => None,
+                };
+                let paint_props = text_input::Props::new("")
+                    .completion(ghost_full)
+                    .claim_tab_when_nonempty(false)
+                    .select_all_on_focus(false);
+                let caret_col = if is_invalid {
+                    ds.cs.danger().solid()
+                } else {
+                    ds.cs.accent().solid()
+                };
+                kit_input::layout_and_paint_text_input(
+                    ui,
+                    edit_id,
+                    &mut st,
+                    &paint_props,
+                    text_rect,
+                    cell,
+                    t.neutral_fg(),
+                    t.neutral_fg_secondary().gamma_multiply(0.55),
+                    ds.cs.accent().ui_bg_hover(),
+                    caret_col,
+                );
             } else {
                 // Unfocused cell: mask valid words as •••••; keep invalid words readable in danger ink.
                 if is_filled {
@@ -632,6 +644,7 @@ mod tests {
             .enumerate()
         {
             let ctx = Context::default();
+            let _ = lb_ui::register_font_system(&ctx);
             let grid_id = Id::unique(("test_bs_grid", case_idx));
             let mut words: [String; 24] = Default::default();
             words[0] = "turkey".into();
@@ -686,6 +699,7 @@ mod tests {
     #[test]
     fn import_grid_auto_advances_on_complete_unique_word_but_not_prefix_word() {
         let ctx = Context::default();
+        let _ = lb_ui::register_font_system(&ctx);
         let grid_id = Id::unique("test_auto_adv_grid");
         let mut words: [String; 24] = Default::default();
         words[0] = "turke".into();

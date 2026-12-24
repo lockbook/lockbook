@@ -3,8 +3,8 @@
 
 use egui::{Align, Event, Id, Layout, Rect, Sense, Ui, pos2, vec2};
 use lb::model::account::{is_valid_compact_key, is_valid_phrase_word};
-use workspace_rs::widgets::GlyphonTextEdit;
 
+use crate::components::ds::kit::input as kit_input;
 use crate::components::{
     Button, Field, Radius, Space, Spacer, Theme, TypeRole, control_height, icon_button, phosphor,
     shortcut_enter, shortcut_esc, ui_width,
@@ -168,12 +168,12 @@ fn show_compact(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A>) 
             if let Some(state) = &mut app.onboard {
                 if is_valid_compact_key(&pasted) || looks_like_compact_key(&pasted) {
                     let compact: String = pasted.split_whitespace().collect();
-                    let len = compact.len();
+                    let char_len = compact.chars().count();
                     state.pending_cross_import = None;
                     state.last_auto_submit_hash = Some(super::secret_hash(&compact));
                     state.compact_key = compact;
                     state.err = None;
-                    GlyphonTextEdit::place_cursor(ui, edit_id, len, len);
+                    kit_input::place_cursor(ui, edit_id, char_len, char_len);
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     pasted_secret = true;
                     queue.push(A::OnboardSubmit);

@@ -1137,7 +1137,7 @@ impl ShellApp {
         egui::Id::unique("shell_sidebar_tree_focus")
     }
 
-    /// Persistent egui focus id of the Folder View search `GlyphonTextEdit`.
+    /// Persistent egui focus id of the Folder View search `TextInput`.
     pub fn folder_search_edit_id() -> egui::Id {
         egui::Id::unique("folder_tab_search_input").with("edit")
     }

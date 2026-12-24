@@ -1,13 +1,12 @@
 //! Desktop single-line field adapter backed by Lockbook's Design System
-//! (`design_lab::kit::input::TextInput` via [`DesktopDs`]).
+//! (`kit::input::TextInput` via [`DesktopDs`]).
 //!
 //! Preserves the existing desktop sheet / settings / onboarding `Field` API
-//! while rendering every input with `GlyphonTextEdit` baseline centering,
-//! `InputFrame` × `InputFocus` rings, and DS clear/password/completion slots.
+//! while rendering every input with `lb_ui::controls::text_input` baseline
+//! centering, `InputFrame` × `InputFocus` rings, and DS clear/password/completion slots.
 
 use egui::{Color32, Id, Response, Ui};
 use workspace_rs::style::color::Theme;
-use workspace_rs::widgets::GlyphonTextEdit;
 
 use crate::components::ds::{
     DesktopDs,
@@ -133,24 +132,9 @@ impl<'a> Field<'a> {
             ui.skip_ahead_auto_ids(1);
             id
         });
-        let edit_id = host.with("edit");
         let width = self
             .width
             .unwrap_or_else(|| crate::components::ui_width(ui).max(1.0));
-
-        // If a caller provides a post-event rewrite (e.g. card number grouping),
-        // pre-drain and rewrite right before `TextInput` paints so invalid chars
-        // never flash for a frame.
-        if let Some(rewrite) = self.rewrite {
-            let _ = GlyphonTextEdit::process_events_ex(
-                ui,
-                edit_id,
-                self.text,
-                self.completion_full.as_deref(),
-                true,
-            );
-            GlyphonTextEdit::rewrite_buffer(ui, edit_id, self.text, rewrite);
-        }
 
         // Derive full completion string from either `completion_full` or `completion_suffix`.
         let derived_full: Option<String> = self.completion_full.or_else(|| {
@@ -172,6 +156,10 @@ impl<'a> Field<'a> {
             .password(self.password)
             .select_all_on_focus(self.select_all_on_focus)
             .request_focus(self.request_focus);
+
+        if let Some(rewrite) = self.rewrite {
+            inp = inp.rewrite_boxed(rewrite);
+        }
 
         if let Some(icon) = self.leading {
             inp = inp.leading(icon);

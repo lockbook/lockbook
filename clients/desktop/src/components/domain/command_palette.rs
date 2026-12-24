@@ -485,8 +485,8 @@ pub fn show(
                     ui.set_max_width(card_w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                    // Top input band (`F1`): full-bleed DS `TextInput` (`GlyphonTextEdit` centered
-                    // baseline, leading search icon, clear ×, and trailing ⌘K keycap).
+                    // Top input band (`F1`): full-bleed DS `TextInput` (centered baseline,
+                    // leading search icon, clear ×, and trailing ⌘K keycap).
                     let input_id = Id::unique("shell_cmdk_input");
                     let prev_query = state.query.clone();
                     // Wait until the opening click has finished before claiming focus so egui

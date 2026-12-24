@@ -1,23 +1,419 @@
 //! Token-driven single-line [`TextInput`] primitive and input design tokens
 //! (`InputFrame`, `InputFocus`, `MaskGlyph`, `InputSize`, `InputValidation`),
-//! powered directly by Lockbook's real [`GlyphonTextEdit`] engine.
+//! powered directly by Lockbook's [`lb_ui::controls::text_input`] engine.
 //!
 //! Governs every text input across Design Lab — including `FolderPicker`,
 //! `QuickOpen`, and inline tree rename on the `Files` page — so framing,
 //! focus ring, masking glyph, motion, and slot geometry stay unified.
 
+use std::time::Duration;
+
 use egui::{
-    Color32, CursorIcon, Id, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Color32, Context, CursorIcon, Event, EventFilter, Id, Key, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
+use lb_ui::controls::text_input;
+use lb_ui::core::{FrameInput, KeyPress, MeasureCtx, PaintCtx};
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
-use workspace_rs::widgets::GlyphonTextEdit;
 
 use super::button::{AnimChannel, SurfaceGround, lerp_color};
 use super::color::ColorSystem;
 use super::elements::{DesignElements, KbdStyle, paint_focus_halo, paint_icon_centered};
 use super::space::Space;
 use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
+
+type InputRewrite<'a> = dyn FnOnce(&str, usize, usize) -> (String, usize, usize) + 'a;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingCursor {
+    cursor: usize,
+    anchor: usize,
+}
+
+fn state_key(edit_id: Id) -> Id {
+    edit_id.with("lb_ui_text_input_state")
+}
+
+fn layout_key(edit_id: Id) -> Id {
+    edit_id.with("lb_ui_text_input_layout")
+}
+
+fn outer_rect_key(edit_id: Id) -> Id {
+    edit_id.with("lb_ui_text_input_outer_rect")
+}
+
+fn last_pass_key(edit_id: Id) -> Id {
+    edit_id.with("lb_ui_text_input_last_pass")
+}
+
+fn pending_cursor_key(edit_id: Id) -> Id {
+    edit_id.with("lb_ui_text_input_pending_cursor")
+}
+
+/// Set caret + selection anchor (Unicode scalar `char` indices) for `edit_id`.
+///
+/// Updates stored [`text_input::State`] immediately and queues a pending
+/// placement so it is cleanly clamped/snapped after any external buffer sync
+/// on the next frame.
+pub fn place_cursor_ctx(ctx: &Context, edit_id: Id, cursor: usize, anchor: usize) {
+    let now = ctx.input(|i| i.time);
+    let mut st = ctx
+        .data(|d| d.get_temp::<text_input::State>(state_key(edit_id)))
+        .unwrap_or_default();
+    st.preedit = None;
+    st.cursor = cursor;
+    st.selection_anchor = (anchor != cursor).then_some(anchor);
+    st.caret_reset_time = now;
+    ctx.data_mut(|d| {
+        d.insert_temp(state_key(edit_id), st);
+        d.insert_temp(pending_cursor_key(edit_id), PendingCursor { cursor, anchor });
+    });
+}
+
+/// Set caret + selection anchor (Unicode scalar `char` indices) for `edit_id`.
+pub fn place_cursor(ui: &Ui, edit_id: Id, cursor: usize, anchor: usize) {
+    place_cursor_ctx(ui.ctx(), edit_id, cursor, anchor);
+}
+
+/// Current collapsed caret `char` index for `edit_id`, or `None` if text is
+/// selected or no state has been initialized yet.
+pub fn collapsed_caret_pos(ctx: &Context, edit_id: Id) -> Option<usize> {
+    if let Some(pending) = ctx.data(|d| d.get_temp::<PendingCursor>(pending_cursor_key(edit_id))) {
+        return (pending.cursor == pending.anchor).then_some(pending.cursor);
+    }
+    let st = ctx.data(|d| d.get_temp::<text_input::State>(state_key(edit_id)))?;
+    st.selection_range().is_none().then_some(st.cursor)
+}
+
+/// Rewrite the buffer and remap `(cursor, anchor)` char indices for `edit_id`.
+pub fn rewrite_buffer(
+    ui: &Ui, edit_id: Id, text: &mut String,
+    rewrite: impl FnOnce(&str, usize, usize) -> (String, usize, usize),
+) {
+    let now = ui.ctx().input(|i| i.time);
+    let (mut st, _) = load_synced_state(ui.ctx(), edit_id, text);
+    if st.rewrite(rewrite) {
+        st.caret_reset_time = now;
+        *text = st.text.clone();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(state_key(edit_id), st));
+}
+
+pub(crate) fn sync_external_text(st: &mut text_input::State, text: &str) {
+    if st.text != text {
+        let was_at_end = st.cursor >= st.char_len() && st.selection_anchor.is_none();
+        st.text = text.to_owned();
+        st.preedit = None;
+        let new_len = st.char_len();
+        if was_at_end {
+            st.place_cursor(new_len, new_len);
+        } else {
+            let cur = st.cursor.min(new_len);
+            let anc = st.selection_anchor.map_or(cur, |a| a.min(new_len));
+            st.place_cursor(cur, anc);
+        }
+    }
+}
+
+pub(crate) fn load_synced_state(ctx: &Context, edit_id: Id, text: &str) -> (text_input::State, bool) {
+    let mut st = ctx
+        .data(|d| d.get_temp::<text_input::State>(state_key(edit_id)))
+        .unwrap_or_else(|| text_input::State::with_text(text));
+    sync_external_text(&mut st, text);
+    let applied_pending = if let Some(pending) =
+        ctx.data_mut(|d| d.remove_temp::<PendingCursor>(pending_cursor_key(edit_id)))
+    {
+        st.place_cursor(pending.cursor, pending.anchor);
+        true
+    } else {
+        false
+    };
+    (st, applied_pending)
+}
+
+pub(crate) fn store_state(ctx: &Context, edit_id: Id, st: text_input::State) {
+    ctx.data_mut(|d| d.insert_temp(state_key(edit_id), st));
+}
+
+fn should_drain_event(event: &Event, claim_tab: bool, composing: bool) -> bool {
+    match event {
+        Event::Text(_) | Event::Ime(_) | Event::Copy | Event::Cut | Event::Paste(_) => true,
+        Event::Key { key, modifiers, .. } => {
+            if *key == Key::Escape {
+                return composing;
+            }
+            if matches!(key, Key::ArrowUp | Key::ArrowDown) {
+                return false;
+            }
+            if *key == Key::Tab {
+                return claim_tab && modifiers.is_none();
+            }
+            if modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                return ((modifiers.command || modifiers.ctrl) && matches!(key, Key::A | Key::Z))
+                    || (modifiers.ctrl
+                        && !modifiers.mac_cmd
+                        && !modifiers.shift
+                        && *key == Key::Y)
+                    || matches!(
+                        key,
+                        Key::ArrowLeft | Key::ArrowRight | Key::Backspace | Key::Delete
+                    );
+            }
+            !matches!(
+                key,
+                Key::F1
+                    | Key::F2
+                    | Key::F3
+                    | Key::F4
+                    | Key::F5
+                    | Key::F6
+                    | Key::F7
+                    | Key::F8
+                    | Key::F9
+                    | Key::F10
+                    | Key::F11
+                    | Key::F12
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Phase 1 bridge: synchronize egui focus + drained input into [`text_input::handle_input`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_text_input_phase1(
+    ui: &mut Ui, edit_id: Id, st: &mut text_input::State, props: &text_input::Props<'_>,
+    mut real_focused: bool, suppress_pointer: bool, select_all_active: bool,
+    applied_pending_cursor: bool, lock_tab_always: bool,
+) -> (text_input::Output, bool) {
+    let now = ui.ctx().input(|i| i.time);
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let last_pass = ui.ctx().data(|d| d.get_temp::<u64>(last_pass_key(edit_id)));
+    let was_unmounted = last_pass.is_none_or(|p| p + 1 < cur_pass);
+
+    let (prev_lay, prev_outer) = if was_unmounted {
+        // Reset stale focus/drag state across unmount -> remount (e.g. reopening a
+        // Rename/Create sheet) so `select_all_on_focus` fires cleanly and stale
+        // layout rects from earlier sessions never hijack pointer clicks.
+        let saved_anchor = applied_pending_cursor.then_some(st.selection_anchor).flatten();
+        st.blur();
+        if applied_pending_cursor {
+            st.selection_anchor = saved_anchor;
+        }
+        (None, None)
+    } else {
+        (
+            ui.ctx().data(|d| d.get_temp::<text_input::Layout>(layout_key(edit_id))),
+            ui.ctx().data(|d| d.get_temp::<Rect>(outer_rect_key(edit_id))),
+        )
+    };
+
+    let was_focused = st.focused;
+    st.focused = real_focused;
+    if real_focused && !was_focused {
+        st.caret_reset_time = now;
+        if !select_all_active && !st.text.is_empty() && !applied_pending_cursor {
+            let end = st.char_len();
+            st.place_cursor(end, end);
+        }
+    }
+
+    // If the caller explicitly placed the caret before focus (e.g. paste + place_cursor),
+    // don't let `select_all_on_focus` clobber that explicit placement on this frame.
+    let mut effective_props = *props;
+    if applied_pending_cursor {
+        effective_props.select_all_on_focus = false;
+    }
+
+    let claim_tab = props.claim_tab_when_nonempty && !st.text.trim().is_empty();
+    let lock_tab = lock_tab_always || claim_tab;
+    if real_focused {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                edit_id,
+                EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    tab: lock_tab,
+                    escape: false,
+                },
+            );
+        });
+    }
+
+    let mut frame_input =
+        FrameInput::from_egui(ui.ctx(), ui.ctx().content_rect().size(), false);
+    frame_input.keys.clear();
+    frame_input.text.clear();
+    frame_input.copy = false;
+    frame_input.cut = false;
+    frame_input.paste = None;
+    frame_input.ime.clear();
+
+    if real_focused {
+        let composing = st.is_composing();
+        let drained = ui.ctx().input_mut(|i| {
+            let (matching, remaining): (Vec<_>, Vec<_>) = std::mem::take(&mut i.events)
+                .into_iter()
+                .partition(|e| should_drain_event(e, claim_tab, composing));
+            i.events = remaining;
+            matching
+        });
+        for ev in drained {
+            match ev {
+                Event::Key { key, pressed: true, repeat, modifiers, .. } => {
+                    frame_input.keys.push(KeyPress { key, modifiers, repeat });
+                }
+                Event::Text(t) => frame_input.text.push_str(&t),
+                Event::Copy => frame_input.copy = true,
+                Event::Cut => frame_input.cut = true,
+                Event::Paste(s) => match &mut frame_input.paste {
+                    Some(existing) => existing.push_str(&s),
+                    None => frame_input.paste = Some(s),
+                },
+                Event::Ime(ime) => frame_input.ime.push(ime),
+                _ => {}
+            }
+        }
+    }
+
+    let other_drag = ui.ctx().dragged_id().is_some_and(|d| d != edit_id);
+    let ptr_over_chrome_slot = frame_input.pointer.pos.is_some_and(|p| {
+        prev_outer.is_some_and(|outer| outer.contains(p))
+            && prev_lay.as_ref().is_some_and(|l| !l.field_rect.contains(p))
+    });
+    let ptr_occluded_by_layer = frame_input.pointer.pos.is_some_and(|p| {
+        prev_lay.as_ref().is_some_and(|l| l.field_rect.contains(p))
+            && ui.ctx().layer_id_at(p).is_some_and(|top| top != ui.layer_id())
+    });
+
+    if suppress_pointer
+        || prev_lay.is_none()
+        || other_drag
+        || ptr_over_chrome_slot
+        || ptr_occluded_by_layer
+    {
+        frame_input = frame_input.occlude_pointer();
+    }
+
+    let out = text_input::handle_input(st, &effective_props, prev_lay.as_ref(), &frame_input);
+    out.effects.apply_to_egui(ui.ctx());
+    if out.effects.needs_repaint {
+        ui.ctx().request_repaint();
+    }
+
+    if out.submitted {
+        st.blur();
+        ui.memory_mut(|m| m.surrender_focus(edit_id));
+        real_focused = false;
+    } else if !real_focused && st.focused {
+        ui.memory_mut(|m| {
+            m.request_focus(edit_id);
+            m.set_focus_lock_filter(
+                edit_id,
+                EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    tab: lock_tab,
+                    escape: false,
+                },
+            );
+        });
+        real_focused = true;
+    } else if real_focused && !st.focused {
+        ui.memory_mut(|m| m.surrender_focus(edit_id));
+        real_focused = false;
+    }
+
+    (out, real_focused)
+}
+
+/// Phase 2 + Phase 3 bridge: lay out via [`text_input::layout_in`], paint text /
+/// selection / ghost completion / preedit / blinking caret inside `edit_rect`,
+/// schedule exact caret blink wakeups, forward [`text_input::ime_output`], and
+/// persist state + layout for next frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_and_paint_text_input(
+    ui: &mut Ui, edit_id: Id, st: &mut text_input::State, props: &text_input::Props<'_>,
+    edit_rect: Rect, outer_rect: Rect, text_col: Color32, muted_col: Color32,
+    selection_fill: Color32, caret_col: Color32,
+) {
+    let now = ui.ctx().input(|i| i.time);
+    let pad = lb_ui::tokens::Space::S12.pts();
+    let field_h = props.field_height();
+    let cy = edit_rect.center().y;
+    let layout_rect = Rect::from_min_max(
+        pos2(edit_rect.left() - pad, cy - field_h * 0.5),
+        pos2(edit_rect.right() + pad, cy + field_h * 0.5),
+    );
+    let m = MeasureCtx::new(ui.ctx(), now);
+    let mut lay = text_input::layout_in(st, props, layout_rect, &m);
+    lay.text_clip_rect = lay.text_clip_rect.intersect(Rect::from_min_max(
+        pos2(edit_rect.left(), outer_rect.top()),
+        pos2(edit_rect.right(), outer_rect.bottom()),
+    ));
+    lay.field_rect = Rect::from_min_max(
+        pos2(edit_rect.left(), outer_rect.top()),
+        pos2(edit_rect.right(), outer_rect.bottom()),
+    );
+
+    let mut p = PaintCtx::new(ui.painter().clone(), now);
+    p.with_clip(lay.text_clip_rect, |p| {
+        if st.focused && !props.disabled {
+            if let Some(sel_rect) = lay.selection_rect {
+                p.rect_filled(sel_rect, 2.0, selection_fill);
+            }
+        }
+
+        if let Some(sh) = &lay.text {
+            sh.paint_at(p, lay.text_origin, text_col);
+            if let Some((ghost, ghost_origin)) = &lay.completion_ghost {
+                ghost.paint_at(p, *ghost_origin, muted_col);
+            }
+            if let Some((x0, x1, y)) = lay.preedit_underline {
+                p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, text_col));
+            }
+        } else if let Some(ph) = &lay.placeholder {
+            ph.paint_at(p, lay.text_origin, muted_col);
+        }
+
+        if st.focused && !props.disabled {
+            let elapsed = (p.time - st.caret_reset_time).max(0.0);
+            let phase = (elapsed / text_input::CARET_BLINK_HALF_PERIOD).floor() as u64;
+            let next_toggle =
+                st.caret_reset_time + (phase + 1) as f64 * text_input::CARET_BLINK_HALF_PERIOD;
+            p.invalid_after(next_toggle);
+
+            if phase.is_multiple_of(2) {
+                p.line_segment(
+                    [
+                        pos2(lay.caret_x, lay.caret_y_range.0),
+                        pos2(lay.caret_x, lay.caret_y_range.1),
+                    ],
+                    Stroke::new(1.5, caret_col),
+                );
+            }
+        }
+    });
+
+    if let Some(until) = p.valid_until {
+        let delay = (until - now).max(0.001);
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(delay));
+    }
+
+    if let Some(ime) = text_input::ime_output(st, props, &lay) {
+        ui.output_mut(|o| o.ime = Some(ime));
+    }
+
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(state_key(edit_id), st.clone());
+        d.insert_temp(layout_key(edit_id), lay);
+        d.insert_temp(outer_rect_key(edit_id), outer_rect);
+        d.insert_temp(last_pass_key(edit_id), cur_pass);
+    });
+}
 
 /// Container framing model for text inputs — saved per Light / Dark mode.
 #[derive(
@@ -231,7 +627,7 @@ pub struct TextInputResponse {
 /// Unified single-line text input primitive for Lockbook Design Lab.
 ///
 /// Strict left-to-right internal slot grammar:
-/// `[ leading icon ] [ leading chip ] [ GlyphonTextEdit + ghost completion ] [ static suffix ] [ meta / kbd ] [ clear × / reveal 👁 / copy ]`
+/// `[ leading icon ] [ leading chip ] [ lb_ui::controls::text_input + ghost completion ] [ static suffix ] [ meta / kbd ] [ clear × / reveal 👁 / copy ]`
 pub struct TextInput<'a> {
     cs: &'a ColorSystem,
     el: DesignElements,
@@ -262,6 +658,7 @@ pub struct TextInput<'a> {
     static_preview: bool,
     force_focus_preview: bool,
     id_salt: Option<Id>,
+    rewrite: Option<Box<InputRewrite<'a>>>,
 }
 
 impl<'a> TextInput<'a> {
@@ -298,6 +695,7 @@ impl<'a> TextInput<'a> {
             static_preview: false,
             force_focus_preview: false,
             id_salt: None,
+            rewrite: None,
         }
     }
 
@@ -441,6 +839,11 @@ impl<'a> TextInput<'a> {
         self
     }
 
+    pub fn rewrite_boxed(mut self, f: Box<InputRewrite<'a>>) -> Self {
+        self.rewrite = Some(f);
+        self
+    }
+
     pub fn show(mut self, ui: &mut Ui, width: f32) -> TextInputResponse {
         let cs = self.cs;
         let el = self.el;
@@ -451,6 +854,7 @@ impl<'a> TextInput<'a> {
             .id_salt
             .unwrap_or_else(|| ui.make_persistent_id(("ds_text_input", self.hint)));
         let edit_id = host.with("edit");
+        let now = ui.ctx().input(|i| i.time);
 
         if self.request_focus && !self.disabled {
             ui.memory_mut(|m| m.request_focus(edit_id));
@@ -466,46 +870,57 @@ impl<'a> TextInput<'a> {
         let select_all_active =
             self.select_all_on_focus.unwrap_or(self.style.focus_entry == FocusEntry::SelectAll);
 
-        // Track focus acquisition BEFORE pre-draining keyboard events so typing
-        // immediately on the focus frame replaces the selection (or appends at
-        // the end) instead of inserting at byte 0.
-        let real_focused = !passive && ui.memory(|m| m.has_focus(edit_id));
-        let was_focused_id = host.with("was_focused");
-        let was_focused = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(was_focused_id).unwrap_or(false));
-        let gained_focus = real_focused && !was_focused;
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(was_focused_id, real_focused));
-
-        if gained_focus && !self.text.is_empty() {
-            let len = self.text.len();
-            if select_all_active {
-                GlyphonTextEdit::place_cursor(ui, edit_id, len, 0);
-            } else {
-                GlyphonTextEdit::place_cursor_at_end(ui, edit_id, len);
-            }
-        }
+        let (mut st, applied_pending) = load_synced_state(ui.ctx(), edit_id, self.text);
+        let mut real_focused = !passive && ui.memory(|m| m.has_focus(edit_id));
 
         let mut chip_dismissed = false;
         if !passive
             && real_focused
             && self.leading_chip.is_some()
-            && self.text.is_empty()
+            && st.text.is_empty()
+            && !st.is_composing()
             && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Backspace))
         {
             chip_dismissed = true;
         }
 
-        // 1. Pre-drain keyboard events when active (post-event ghost stays flicker-free)
+        // 1. Phase 1 (`lb_ui::controls::text_input::handle_input`): process keyboard/IME/
+        // clipboard/pointer events before trailing chrome layout so clear/kbd slots update
+        // on the exact same frame without 1-frame lag.
         if !passive {
-            submitted = GlyphonTextEdit::process_events_ex(
+            let ti_props = text_input::Props::new(self.hint)
+                .compact(self.size == InputSize::Compact)
+                .disabled(false)
+                .password(self.password)
+                .completion(self.completion_full)
+                .claim_tab_when_nonempty(self.claim_tab_when_nonempty)
+                .select_all_on_focus(select_all_active);
+            let (out, next_focused) = run_text_input_phase1(
                 ui,
                 edit_id,
-                self.text,
-                self.completion_full,
-                self.claim_tab_when_nonempty,
+                &mut st,
+                &ti_props,
+                real_focused,
+                self.request_focus,
+                select_all_active,
+                applied_pending,
+                false,
             );
+            real_focused = next_focused;
+            submitted = out.submitted;
+
+            if let Some(rewrite) = self.rewrite.take() {
+                if st.rewrite(rewrite) {
+                    st.caret_reset_time = now;
+                    ui.ctx().request_repaint();
+                }
+            }
+            if *self.text != st.text {
+                *self.text = st.text.clone();
+            }
+        } else if st.focused {
+            st.blur();
+            store_state(ui.ctx(), edit_id, st.clone());
         }
 
         let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
@@ -519,7 +934,6 @@ impl<'a> TextInput<'a> {
         let hovered = !passive && ui.rect_contains_pointer(rect);
 
         // Animate hover & focus smoothly using Elements motion tokens
-        let now = ui.ctx().input(|i| i.time);
         let h_id = host.with("h_anim");
         let f_id = host.with("f_anim");
         let mut hch = ui
@@ -672,6 +1086,8 @@ impl<'a> TextInput<'a> {
             if chip_resp.clicked() && !passive {
                 chip_dismissed = true;
                 action_clicked = true;
+                st.focus(now);
+                real_focused = true;
                 ui.memory_mut(|m| m.request_focus(edit_id));
             }
             x_left = chip_r.right() + 7.0;
@@ -769,6 +1185,9 @@ impl<'a> TextInput<'a> {
             );
             if a_resp.clicked() {
                 self.text.clear();
+                st.clear();
+                st.focus(now);
+                real_focused = true;
                 cleared = true;
                 action_clicked = true;
                 ui.memory_mut(|m| m.request_focus(edit_id));
@@ -829,11 +1248,19 @@ impl<'a> TextInput<'a> {
             }
         }
 
-        if resp.clicked() && !action_clicked && !self.disabled {
+        if resp.clicked() && !action_clicked && !passive && !real_focused {
+            st.focus(now);
+            if select_all_active && !st.text.is_empty() {
+                st.select_all();
+            } else if !st.text.is_empty() {
+                let end = st.char_len();
+                st.place_cursor(end, end);
+            }
+            real_focused = true;
             ui.memory_mut(|m| m.request_focus(edit_id));
         }
 
-        // 6. Real GlyphonTextEdit inside the remaining editable rect
+        // 6. Real `lb_ui::controls::text_input` inside the remaining editable rect
         let edit_w = (x_right - x_left).max(20.0);
         let lh = self.size.line_height();
         let edit_rect = Rect::from_min_size(pos2(x_left, cy - lh * 0.5), vec2(edit_w, lh));
@@ -887,39 +1314,60 @@ impl<'a> TextInput<'a> {
                 );
             }
         } else {
-            let ghost_suffix = self
-                .completion_full
-                .and_then(|full| completion_ghost_suffix(self.text, full));
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(edit_rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            {
-                let v = child.visuals_mut();
-                v.override_text_color = Some(text_col);
-                v.weak_text_color = Some(cs.muted_text);
-                v.selection.bg_fill = acc.ui_bg_hover();
+            let edit_hit =
+                Rect::from_min_max(pos2(x_left, rect.top()), pos2(x_right, rect.bottom()));
+            let edit_resp = ui.interact(edit_hit, edit_id, Sense::click_and_drag());
+            if (edit_resp.clicked() || edit_resp.drag_started()) && !real_focused {
+                st.focus(now);
+                if select_all_active && !st.text.is_empty() {
+                    st.select_all();
+                } else if !st.text.is_empty() {
+                    let end = st.char_len();
+                    st.place_cursor(end, end);
+                }
+                real_focused = true;
+                ui.memory_mut(|m| m.request_focus(edit_id));
             }
-            let _ = (self.mono, caret_col);
-            let mut edit = GlyphonTextEdit::new(self.text)
-                .id(edit_id)
-                .font_size(self.size.font_size())
-                .line_height(lh)
-                .password(self.password)
-                .claim_tab_when_nonempty(self.claim_tab_when_nonempty);
-            if !self.hint.is_empty() {
-                edit = edit.hint_text(self.hint);
+            if edit_resp.hovered() || st.dragging {
+                ui.ctx().set_cursor_icon(CursorIcon::Text);
             }
-            if let Some(suf) = ghost_suffix {
-                edit = edit.completion_suffix(suf);
-            }
-            edit.show(&mut child);
-        }
 
-        // Also detect Enter press if user hit Return while focused
-        if real_focused && !submitted && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
-            submitted = true;
+            st.focused = real_focused;
+            if real_focused {
+                let claim_tab = self.claim_tab_when_nonempty && !st.text.trim().is_empty();
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        edit_id,
+                        EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: claim_tab,
+                            escape: false,
+                        },
+                    );
+                });
+            }
+
+            let ti_props = text_input::Props::new(self.hint)
+                .compact(self.size == InputSize::Compact)
+                .disabled(false)
+                .password(self.password)
+                .completion(self.completion_full)
+                .claim_tab_when_nonempty(self.claim_tab_when_nonempty)
+                .select_all_on_focus(select_all_active);
+
+            layout_and_paint_text_input(
+                ui,
+                edit_id,
+                &mut st,
+                &ti_props,
+                edit_rect,
+                rect,
+                text_col,
+                cs.muted_text,
+                acc.ui_bg_hover(),
+                caret_col,
+            );
         }
 
         let changed = *self.text != before;
