@@ -10,7 +10,12 @@
 //! - [`tool_permissions`] (`ComponentId::ToolPermissions`): Grouped 3-way
 //!   (`Allow` / `Ask` / `Deny`) policy matrix for Lockbook's `lb.*` TypeScript
 //!   API with mixed-group summary triggers, mobile-first stacking, and admin gate.
+//! - [`thread`]: Host-agnostic thread transcript compositions —
+//!   [`thread::message_bubble`], [`thread::work_trace`],
+//!   [`thread::assistant_reply`], [`thread::turn_minimap`],
+//!   [`thread::approval_deck`], and [`thread::status_banner`].
 
 pub mod composer;
+pub mod thread;
 pub mod tool_activity;
 pub mod tool_permissions;

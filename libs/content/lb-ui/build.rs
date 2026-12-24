@@ -53,11 +53,18 @@ const BUILT_MODULES: &[(&str, &str)] = &[
     ("CALLOUT", "src/controls/callout.rs"),
     ("DISCLOSURE", "src/containers/disclosure.rs"),
     ("SCROLL_VIEW", "src/containers/scroll.rs"),
+    ("STICKY_VIEWPORT", "src/containers/sticky_viewport.rs"),
     ("OVERLAY", "src/containers/overlay.rs"),
     ("PICKER", "src/containers/picker.rs"),
     ("COMPOSER", "src/compositions/composer.rs"),
     ("TOOL_ACTIVITY", "src/compositions/tool_activity.rs"),
     ("TOOL_PERMISSIONS", "src/compositions/tool_permissions.rs"),
+    ("MESSAGE_BUBBLE", "src/compositions/thread/message_bubble.rs"),
+    ("WORK_TRACE", "src/compositions/thread/work_trace.rs"),
+    ("ASSISTANT_REPLY", "src/compositions/thread/assistant_reply.rs"),
+    ("TURN_MINIMAP", "src/compositions/thread/turn_minimap.rs"),
+    ("APPROVAL_DECK", "src/compositions/thread/approval_deck.rs"),
+    ("STATUS_BANNER", "src/compositions/thread/status_banner.rs"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

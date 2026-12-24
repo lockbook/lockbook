@@ -446,6 +446,13 @@ pub enum NodeMiniature {
         row2: ShapedText,
         pill2: ShapedText,
     },
+    ApprovalDeck {
+        title: ShapedText,
+        allow: ShapedText,
+    },
+    StatusBanner {
+        label: ShapedText,
+    },
 }
 
 pub struct MapNodeLayout {
@@ -1105,6 +1112,15 @@ fn layout_node_miniature(state: &State, id: ComponentId, tile: Rect, z: f32, m: 
             let pill2 = shape_role_scaled(m, TextRole::Caption, Some(Weight::Regular), "Mixed", 38.0 * z, 1, z);
             NodeMiniature::ToolPermissions { row1, pill1, row2, pill2 }
         }
+        ComponentId::ApprovalDeck => {
+            let title = shape_role_scaled(m, TextRole::Caption, Some(Weight::Strong), "Edit note", (tile.width() - Space::S32.pts() * z).max(28.0), 1, z);
+            let allow = shape_role_scaled(m, TextRole::Caption, Some(Weight::Strong), "Allow", 40.0 * z, 1, z);
+            NodeMiniature::ApprovalDeck { title, allow }
+        }
+        ComponentId::StatusBanner => {
+            let label = shape_role_scaled(m, TextRole::Caption, Some(Weight::Strong), "Queued", (tile.width() - Space::S32.pts() * z).max(28.0), 1, z);
+            NodeMiniature::StatusBanner { label }
+        }
         _ => NodeMiniature::None,
     }
 }
@@ -1611,6 +1627,122 @@ fn paint_node_miniature(
                     p.rect_filled(pr, Radii::pill(pill_h), bg);
                     pill.paint_centered(p, pr, fg);
                 }
+            });
+        }
+        (ComponentId::StickyViewport, _) => {
+            let box_r = tile.shrink2(vec2(Space::S16.pts() * z, Space::S8.pts() * z));
+            let rad = (Radii::CHIP * z).max(3.0);
+            p.with_opacity(alpha, |p| {
+                p.rect_filled(box_r, rad, cs.neutral.subtle);
+                p.rect_stroke(box_r, rad, hairline(cs), StrokeKind::Inside);
+                let pill_s = (13.0 * z).clamp(9.0, 16.0);
+                let pill = Rect::from_min_size(
+                    pos2(box_r.center().x - pill_s * 0.5, box_r.bottom() - pill_s - 4.0 * z),
+                    vec2(pill_s, pill_s),
+                );
+                paint_card(p, pill, Radii::pill(pill_s), lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
+                paint_icon_centered(
+                    p,
+                    pill.center(),
+                    phosphor::ARROW_DOWN,
+                    (8.0 * z).clamp(6.0, 11.0),
+                    IconVariant::Regular,
+                    cs.accent().ink,
+                );
+            });
+        }
+        (ComponentId::MessageBubble, _) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S12.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let bw = inner.width() * 0.78;
+                let bh = (inner.height() * 0.62).max(16.0);
+                let bubble = Rect::from_min_size(pos2(inner.right() - bw, inner.top()), vec2(bw, bh));
+                p.rect_filled(bubble, (Radii::CHIP * z).max(4.0), cs.neutral.fill);
+                let lh = (4.0 * z).clamp(2.5, 5.0);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(bubble.left() + 6.0 * z, bubble.top() + 6.0 * z), vec2(bw * 0.72, lh)),
+                    Radii::pill(lh),
+                    cs.neutral.text_muted,
+                );
+                p.rect_filled(
+                    Rect::from_min_size(pos2(bubble.left() + 6.0 * z, bubble.top() + 13.0 * z), vec2(bw * 0.48, lh)),
+                    Radii::pill(lh),
+                    cs.neutral.border_strong,
+                );
+            });
+        }
+        (ComponentId::WorkTrace, _) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let gx = inner.left() + 5.0 * z;
+                p.line_segment([pos2(gx, inner.top() + 4.0 * z), pos2(gx, inner.bottom() - 4.0 * z)], hairline(cs));
+                for (i, tone) in [status::Tone::Success, status::Tone::Accent, status::Tone::Neutral].into_iter().enumerate() {
+                    let y = inner.top() + (8.0 + i as f32 * 13.0) * z;
+                    paint_status_dot(p, pos2(gx + 8.0 * z, y), (2.2 * z).clamp(1.5, 3.0), tone, cs);
+                    let bh = (4.0 * z).clamp(2.5, 5.0);
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(gx + 15.0 * z, y - bh * 0.5), vec2((inner.width() - 22.0 * z) * (0.8 - i as f32 * 0.14), bh)),
+                        Radii::pill(bh),
+                        cs.neutral.border,
+                    );
+                }
+            });
+        }
+        (ComponentId::AssistantReply, _) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S12.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let lh = (4.0 * z).clamp(2.5, 5.0);
+                for (i, frac) in [0.92_f32, 0.84, 0.62].into_iter().enumerate() {
+                    let y = inner.top() + i as f32 * 9.0 * z;
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width() * frac, lh)),
+                        Radii::pill(lh),
+                        cs.neutral.border_strong,
+                    );
+                }
+            });
+        }
+        (ComponentId::TurnMinimap, _) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let rx = inner.right() - 2.0 * z;
+                let widths = [8.0_f32, 12.0, 18.0, 12.0, 8.0];
+                for (i, tw) in widths.into_iter().enumerate() {
+                    let y = inner.top() + (6.0 + i as f32 * 8.0) * z;
+                    let w = (tw * z).max(4.0);
+                    let h = (2.5 * z).max(2.0);
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(rx - w, y), vec2(w, h)),
+                        Radii::pill(h),
+                        if i == 2 { cs.accent().solid } else { cs.neutral.border_strong },
+                    );
+                }
+                let pop = Rect::from_min_size(pos2(inner.left(), inner.center().y - 11.0 * z), vec2(inner.width() * 0.56, 22.0 * z));
+                paint_card(p, pop, (Radii::CHIP * z).max(3.0), lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
+            });
+        }
+        (ComponentId::ApprovalDeck, NodeMiniature::ApprovalDeck { title, allow }) => {
+            let card = tile.shrink2(vec2(Space::S8.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                paint_card(p, card, (Radii::CHIP * z).max(4.0), lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
+                title.paint_at(p, pos2(card.left() + 7.0 * z, card.top() + 6.0 * z), Ink::Primary.resolve(cs));
+                let bh = (12.0 * z).clamp(8.0, 15.0);
+                let bw = (allow.width() + 10.0 * z).max(24.0 * z);
+                let br = Rect::from_min_size(pos2(card.left() + 7.0 * z, card.bottom() - bh - 5.0 * z), vec2(bw, bh));
+                p.rect_filled(br, (3.0 * z).max(2.0), cs.neutral.text_primary);
+                allow.paint_centered(p, br, cs.neutral.canvas);
+            });
+        }
+        (ComponentId::StatusBanner, NodeMiniature::StatusBanner { label }) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let bar = Rect::from_min_size(inner.min, vec2(inner.width(), (18.0 * z).clamp(12.0, 22.0)));
+                paint_card(p, bar, (Radii::CHIP * z).max(3.0), lb_ui::tokens::SurfaceGround::Elevated.fill(cs), cs);
+                paint_status_dot(p, pos2(bar.left() + 7.0 * z, bar.center().y), (2.2 * z).clamp(1.5, 3.0), status::Tone::Accent, cs);
+                let ty = label.metrics.box_top_for_optical_center(bar.center().y);
+                label.paint_at(p, pos2(bar.left() + 14.0 * z, ty), Ink::Primary.resolve(cs));
+                let dy = inner.bottom() - 6.0 * z;
+                p.line_segment([pos2(inner.left(), dy), pos2(inner.right(), dy)], hairline(cs));
             });
         }
         _ => {}

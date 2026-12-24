@@ -11,11 +11,17 @@ use std::collections::VecDeque;
 use egui::{CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use lb_ui::phosphor;
 
-use lb_ui::compositions::{composer, tool_activity, tool_permissions};
+use lb_ui::compositions::{
+    composer,
+    thread::{
+        approval_deck, assistant_reply, message_bubble, status_banner, turn_minimap, work_trace,
+    },
+    tool_activity, tool_permissions,
+};
 use lb_ui::containers::{
     disclosure,
     overlay::{dialog, option_list, popover, tooltip},
-    picker, scroll,
+    picker, scroll, sticky_viewport,
 };
 use lb_ui::controls::{
     callout::{self, empty_state, property_sheet, toast},
@@ -300,6 +306,151 @@ impl Default for ScrollDemoState {
             btn_jump_18: button::State::new(),
             btn_top: button::State::new(),
             highlighted_item: Some(17),
+        }
+    }
+}
+
+pub struct StickyViewportDemoState {
+    pub viewport: sticky_viewport::State,
+    pub messages: Vec<String>,
+    pub btn_append: button::State,
+    pub btn_reveal: button::State,
+    pub last_event: String,
+}
+
+impl Default for StickyViewportDemoState {
+    fn default() -> Self {
+        let messages = (1..=12)
+            .map(|i| format!("Turn {i:02} · Streamed transcript line settled cleanly"))
+            .collect();
+        Self {
+            viewport: sticky_viewport::State::new(),
+            messages,
+            btn_append: button::State::new(),
+            btn_reveal: button::State::new(),
+            last_event: "Pinned to bottom · wheel up past 60pt detent or click Append".to_owned(),
+        }
+    }
+}
+
+pub struct MessageBubbleDemoState {
+    pub b1: message_bubble::State,
+    pub b2: message_bubble::State,
+    pub touch_sw: switch::State,
+    pub touch_reveal: bool,
+    pub last_event: String,
+}
+
+impl Default for MessageBubbleDemoState {
+    fn default() -> Self {
+        Self {
+            b1: message_bubble::State::new(),
+            b2: message_bubble::State::new(),
+            touch_sw: switch::State::settled(false),
+            touch_reveal: false,
+            last_event: "Hover a bubble or enable Touch reveal to inspect Copy / Edit / Fork".to_owned(),
+        }
+    }
+}
+
+pub struct WorkTraceDemoState {
+    pub mode_seg: segmented::State,
+    /// 0 = Running, 1 = Settled
+    pub mode_idx: usize,
+    pub trace: work_trace::State,
+    pub last_event: String,
+}
+
+impl Default for WorkTraceDemoState {
+    fn default() -> Self {
+        let mut trace = work_trace::State::expanded();
+        trace.set_step_expanded(0, false);
+        Self {
+            mode_seg: segmented::State::settled(0),
+            mode_idx: 0,
+            trace,
+            last_event: "Click header to fold trace · click Read row to expand details".to_owned(),
+        }
+    }
+}
+
+pub struct AssistantReplyDemoState {
+    pub mode_seg: segmented::State,
+    /// 0 = Complete, 1 = With Error, 2 = Streaming
+    pub mode_idx: usize,
+    pub touch_sw: switch::State,
+    pub touch_reveal: bool,
+    pub reply: assistant_reply::State,
+    pub last_event: String,
+}
+
+impl Default for AssistantReplyDemoState {
+    fn default() -> Self {
+        Self {
+            mode_seg: segmented::State::settled(0),
+            mode_idx: 0,
+            touch_sw: switch::State::settled(false),
+            touch_reveal: false,
+            reply: assistant_reply::State::new(),
+            last_event: "Hover reply for Copy / Fork · switch to With Error to test Retry".to_owned(),
+        }
+    }
+}
+
+pub struct TurnMinimapDemoState {
+    pub minimap: turn_minimap::State,
+    pub active_turn: usize,
+    pub last_event: String,
+}
+
+impl Default for TurnMinimapDemoState {
+    fn default() -> Self {
+        Self {
+            minimap: turn_minimap::State::new(),
+            active_turn: 5,
+            last_event: "Sweep pointer along right tick rail · click a tick to jump".to_owned(),
+        }
+    }
+}
+
+pub struct ApprovalDeckDemoState {
+    pub deck: approval_deck::State,
+    pub queue_idx: usize,
+    pub reset_btn: button::State,
+    pub last_event: String,
+}
+
+impl Default for ApprovalDeckDemoState {
+    fn default() -> Self {
+        Self {
+            deck: approval_deck::State::new(),
+            queue_idx: 0,
+            reset_btn: button::State::new(),
+            last_event: "Queued 1 of 3 · click Allow, Allow folder, or Deny".to_owned(),
+        }
+    }
+}
+
+pub struct StatusBannerDemoState {
+    pub queued: status_banner::State,
+    pub queued_visible: bool,
+    pub offline: status_banner::State,
+    pub offline_visible: bool,
+    pub auth: status_banner::State,
+    pub restore_btn: button::State,
+    pub last_event: String,
+}
+
+impl Default for StatusBannerDemoState {
+    fn default() -> Self {
+        Self {
+            queued: status_banner::State::new(),
+            queued_visible: true,
+            offline: status_banner::State::new(),
+            offline_visible: true,
+            auth: status_banner::State::new(),
+            restore_btn: button::State::new(),
+            last_event: "Test Send now / Remove on Queued bar or Retry / Dismiss on notices".to_owned(),
         }
     }
 }
@@ -723,12 +874,19 @@ pub struct State {
     pub controls_demo: ControlsDemoState,
     pub callout_demo: CalloutDemoState,
     pub scroll_demo: ScrollDemoState,
+    pub sticky_demo: StickyViewportDemoState,
     pub overlay_demo: OverlayDemoState,
     pub picker_demo: PickerDemoState,
     pub disclosure_demo: DisclosureDemoState,
     pub composer_demo: ComposerDemoState,
     pub tool_activity_demo: ToolActivityDemoState,
     pub tool_permissions_demo: ToolPermissionsDemoState,
+    pub message_bubble_demo: MessageBubbleDemoState,
+    pub work_trace_demo: WorkTraceDemoState,
+    pub assistant_reply_demo: AssistantReplyDemoState,
+    pub turn_minimap_demo: TurnMinimapDemoState,
+    pub approval_deck_demo: ApprovalDeckDemoState,
+    pub status_banner_demo: StatusBannerDemoState,
 
     pub event_log: VecDeque<String>,
 }
@@ -789,12 +947,19 @@ impl Default for State {
             controls_demo: ControlsDemoState::default(),
             callout_demo: CalloutDemoState::default(),
             scroll_demo: ScrollDemoState::default(),
+            sticky_demo: StickyViewportDemoState::default(),
             overlay_demo: OverlayDemoState::default(),
             picker_demo: PickerDemoState::default(),
             disclosure_demo: DisclosureDemoState::default(),
             composer_demo: ComposerDemoState::default(),
             tool_activity_demo: ToolActivityDemoState::default(),
             tool_permissions_demo: ToolPermissionsDemoState::default(),
+            message_bubble_demo: MessageBubbleDemoState::default(),
+            work_trace_demo: WorkTraceDemoState::default(),
+            assistant_reply_demo: AssistantReplyDemoState::default(),
+            turn_minimap_demo: TurnMinimapDemoState::default(),
+            approval_deck_demo: ApprovalDeckDemoState::default(),
+            status_banner_demo: StatusBannerDemoState::default(),
             event_log,
         }
     }
@@ -994,6 +1159,69 @@ pub struct ScrollViewSpecimenLayout {
     pub rows: Vec<(usize, Rect, ShapedText, Pos2, ShapedText, Pos2)>,
 }
 
+pub struct StickyViewportSpecimenLayout {
+    pub btn_append: (button::Props<'static>, button::Layout),
+    pub btn_reveal: (button::Props<'static>, button::Layout),
+    pub header_meta: (ShapedText, Pos2),
+    pub frame_rect: Rect,
+    pub viewport: sticky_viewport::Layout,
+    pub rows: Vec<(usize, Rect, ShapedText, Pos2)>,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct MessageBubbleSpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub touch_sw: (switch::Props<'static>, switch::Layout),
+    pub stage_rect: Rect,
+    pub b1: message_bubble::Layout,
+    pub b2: message_bubble::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct WorkTraceSpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub mode_seg: segmented::Layout,
+    pub stage_card: Rect,
+    pub trace: work_trace::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct AssistantReplySpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub mode_seg: segmented::Layout,
+    pub touch_sw: (switch::Props<'static>, switch::Layout),
+    pub stage_card: Rect,
+    pub reply: assistant_reply::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct TurnMinimapSpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub stage_rect: Rect,
+    pub active_heading: (ShapedText, Pos2),
+    pub active_body: (ShapedText, Pos2),
+    pub minimap: turn_minimap::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct ApprovalDeckSpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub reset_btn: (button::Props<'static>, button::Layout),
+    pub deck: approval_deck::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct StatusBannerSpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub restore_btn: Option<(button::Props<'static>, button::Layout)>,
+    pub queued: Option<status_banner::Layout>,
+    pub offline: Option<status_banner::Layout>,
+    pub auth: status_banner::Layout,
+    pub divider_props: status_banner::divider::Props<'static>,
+    pub divider: status_banner::divider::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
 pub struct OverlayPopoverDemoLayout {
     pub popover: popover::Layout,
     pub title: (ShapedText, Pos2),
@@ -1090,12 +1318,19 @@ pub enum SpecimenLayout {
     Controls(Box<ControlsSpecimenLayout>),
     Callout(Box<CalloutSpecimenLayout>),
     ScrollView(Box<ScrollViewSpecimenLayout>),
+    StickyViewport(Box<StickyViewportSpecimenLayout>),
     Overlay(Box<OverlaySpecimenLayout>),
     Picker(Box<PickerSpecimenLayout>),
     Disclosure(Box<DisclosureSpecimenLayout>),
     Composer(Box<ComposerSpecimenLayout>),
     ToolActivity(Box<ToolActivitySpecimenLayout>),
     ToolPermissions(Box<ToolPermissionsSpecimenLayout>),
+    MessageBubble(Box<MessageBubbleSpecimenLayout>),
+    WorkTrace(Box<WorkTraceSpecimenLayout>),
+    AssistantReply(Box<AssistantReplySpecimenLayout>),
+    TurnMinimap(Box<TurnMinimapSpecimenLayout>),
+    ApprovalDeck(Box<ApprovalDeckSpecimenLayout>),
+    StatusBanner(Box<StatusBannerSpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -1170,6 +1405,118 @@ pub struct FocusDemoActionRow {
 const COMPOSER_STATES: [&str; 5] = ["Idle", "Draft", "Code", "Running", "Queue"];
 const COMPOSER_AGENTS: [&str; 2] = ["Lockbook", "Harness"];
 const TOOL_SCENARIOS: [&str; 4] = ["In-Flight 4×", "Settled", "TS Script", "Barrier"];
+const WORK_TRACE_MODES: [&str; 2] = ["Running", "Settled"];
+const REPLY_MODES: [&str; 3] = ["Complete", "With Error", "Streaming"];
+const STICKY_ROW_H: f32 = 34.0;
+const STICKY_VIEWPORT_H: f32 = 196.0;
+
+const MINIMAP_MARKS: [turn_minimap::TurnMark<'static>; 7] = [
+    turn_minimap::TurnMark::new(0, "Summarize Q4 sync architecture notes").meta("9:01 AM").weight(1.0),
+    turn_minimap::TurnMark::new(1, "Compare conflict resolution strategies across desktop & mobile").meta("9:04 AM").weight(1.8),
+    turn_minimap::TurnMark::new(2, "Draft the sandboxed TypeScript runner schema").meta("9:08 AM").weight(1.4),
+    turn_minimap::TurnMark::new(3, "Implement StickyViewport with zero-bounce single-frame settle").meta("9:11 AM").weight(1.2),
+    turn_minimap::TurnMark::new(4, "Add right-aligned MessageBubble with hover Copy/Edit/Fork").meta("9:14 AM").weight(1.0),
+    turn_minimap::TurnMark::new(5, "Wire TurnMinimap radial hover reach and preview popover").meta("9:17 AM").weight(1.6).running(true),
+    turn_minimap::TurnMark::new(6, "Verify light/dark and High Contrast rendering").meta("9:20 AM").weight(1.0),
+];
+
+fn work_trace_steps(mode_idx: usize) -> Vec<work_trace::Step<'static>> {
+    if mode_idx == 0 {
+        vec![
+            work_trace::Step::tool_call("Read", "/engineering/q4/sync-architecture.md", work_trace::StepStatus::Done)
+                .icon(phosphor::FILE_TEXT)
+                .duration("18 ms")
+                .detail_text("read 142 lines · checksum ok"),
+            work_trace::Step::subagent("Researcher", "Audit retry backoff & conflict logs", work_trace::StepStatus::Running)
+                .duration("3 tools"),
+            work_trace::Step::remark("Comparing vector-clock merges against last-write-wins before proposing edits."),
+        ]
+    } else {
+        vec![
+            work_trace::Step::tool_call("Read", "/engineering/q4/sync-architecture.md", work_trace::StepStatus::Done)
+                .icon(phosphor::FILE_TEXT)
+                .duration("18 ms")
+                .detail_text("read 142 lines · checksum ok"),
+            work_trace::Step::tool_call("Searched", "INDEX_TTL search cache", work_trace::StepStatus::Done)
+                .icon(phosphor::SEARCH)
+                .duration("29 ms")
+                .detail_text("3 matches in /engineering/rfcs/015-ts-runner.md"),
+            work_trace::Step::subagent("Researcher", "Audited retry backoff & conflict logs", work_trace::StepStatus::Done)
+                .duration("1.4 s"),
+            work_trace::Step::remark("All invariants verified; drafting final summary."),
+        ]
+    }
+}
+
+fn approval_deck_props(queue_idx: usize) -> approval_deck::Props<'static> {
+    match queue_idx % 3 {
+        0 => approval_deck::Props::new("Edit note")
+            .scope("/engineering/q4/sync-architecture.md")
+            .icon(phosphor::PENCIL)
+            .queue(0, 3)
+            .code_preview_text("- const TTL_SECS = 15;\n+ const TTL_SECS = 30; // avoid cold index churn")
+            .allow_always_label("Allow folder"),
+        1 => approval_deck::Props::new("Share folder")
+            .scope("/engineering/rfcs → @sam (Read)")
+            .icon(phosphor::CHATS)
+            .queue(1, 3)
+            .allow_always_label("Allow always"),
+        _ => approval_deck::Props::new("Delete note")
+            .scope("/engineering/drafts/old-notes.md")
+            .icon(phosphor::TRASH)
+            .queue(2, 3)
+            .code_preview_text("await lb.delete(\"/engineering/drafts/old-notes.md\");"),
+    }
+}
+
+fn message_bubble_props_1(touch_reveal: bool) -> message_bubble::Props<'static> {
+    message_bubble::Props::new(vec2(0.0, 0.0))
+        .sender("You")
+        .timestamp("9:14 AM")
+        .preview_text("Compare our Q4 sync architecture notes and list the key latency bottlenecks.")
+        .touch_reveal(touch_reveal)
+}
+
+fn message_bubble_props_2(touch_reveal: bool) -> message_bubble::Props<'static> {
+    message_bubble::Props::new(vec2(0.0, 0.0))
+        .timestamp("Edited · 9:16 AM")
+        .preview_text("Can you check High Contrast borders too?")
+        .touch_reveal(touch_reveal)
+}
+
+fn assistant_reply_props(mode_idx: usize, touch_reveal: bool) -> assistant_reply::Props<'static> {
+    let base = assistant_reply::Props::new(0.0)
+        .preview_text("The Q4 sync benchmark shows p99 latency dropped from 210 ms to 147.6 ms after batching metadata reads through Promise.all. Remaining spikes trace back to cold search-index rebuilds every 15s.")
+        .touch_reveal(touch_reveal);
+    match mode_idx {
+        0 => base.timestamp("9:14 AM"),
+        1 => base
+            .error(
+                "Response interrupted",
+                Some("Upstream stream closed before the final paragraph finished."),
+                Some("Retry"),
+            )
+            .timestamp("9:14 AM"),
+        _ => base.streaming(true),
+    }
+}
+
+fn status_queued_props() -> status_banner::Props<'static> {
+    status_banner::Props::queued("Also include the 30-second search cache TTL rationale.")
+}
+
+fn status_offline_props() -> status_banner::Props<'static> {
+    status_banner::Props::notice(status::Tone::Warning, "Offline — 2 messages waiting to send")
+        .detail("Changes stay local and will send automatically once reconnected.")
+        .primary_action("Retry")
+        .dismissible(true)
+}
+
+fn status_auth_props() -> status_banner::Props<'static> {
+    status_banner::Props::notice(status::Tone::Danger, "Provider session expired")
+        .detail("Sign in again to continue streaming agent turns.")
+        .primary_action("Sign in")
+}
 
 const COMPOSER_ATT_CHIPS: [composer::AttachmentChip<'static>; 2] = [
     composer::AttachmentChip { id: 1, label: "sync-architecture.md", icon: phosphor::FILE_TEXT },
@@ -1947,10 +2294,13 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
             return out;
         }
 
-        // 2. Vertical scroll inside panel (1:1 trackpad wheel; yield when pointer is inside inner ScrollView demo)
+        // 2. Vertical scroll inside panel (1:1 trackpad wheel; yield when pointer is inside inner ScrollView/StickyViewport demo)
         let pointer_in_inner_scroll = matches!(
             &lay.specimen,
             SpecimenLayout::ScrollView(sv) if base_input.pointer.pos.is_some_and(|p| sv.frame_rect.contains(p))
+        ) || matches!(
+            &lay.specimen,
+            SpecimenLayout::StickyViewport(sv) if base_input.pointer.pos.is_some_and(|p| sv.frame_rect.contains(p))
         );
         let in_scroll = base_input.pointer.pos.is_some_and(|p| lay.scroll_viewport.contains(p));
         if in_scroll && !pointer_in_inner_scroll && base_input.pointer.wheel_delta.y.abs() > 0.01 {
@@ -2651,6 +3001,48 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                     out.effects.request_repaint();
                 }
             }
+            SpecimenLayout::StickyViewport(sv) => {
+                let d = &mut state.sticky_demo;
+                let content_h = d.messages.len() as f32 * STICKY_ROW_H;
+                let sv_props = sticky_viewport::Props::new(sv.frame_rect, content_h).bottom_pad(16.0);
+                let sv_out = sticky_viewport::handle_input(
+                    &mut d.viewport,
+                    &sv_props,
+                    Some(&sv.viewport),
+                    &panel_input,
+                );
+                out.effects.merge(sv_out.effects);
+                if sv_out.jumped_to_bottom {
+                    d.last_event = "Clicked Jump pill -> re-engaged bottom-following".to_owned();
+                } else if sv_out.scrolled {
+                    d.last_event = if sv_out.following {
+                        "Scrolled back within detent -> pinned to bottom".to_owned()
+                    } else {
+                        format!("Reading scrollback at y={:.0} (following=false)", sv_out.effective_scroll_y)
+                    };
+                }
+
+                let r_app = button::handle_input(&mut d.btn_append, &sv.btn_append.0, Some(&sv.btn_append.1), &panel_input);
+                out.effects.merge(r_app.effects);
+                if r_app.clicked {
+                    let n = d.messages.len() + 1;
+                    d.messages.push(format!("Turn {n:02} · Streamed chunk settled on the same frame"));
+                    d.last_event = if d.viewport.following {
+                        format!("Appended Turn {n:02} -> pinned in same frame (zero bounce)")
+                    } else {
+                        format!("Appended Turn {n:02} -> scrollback held steady")
+                    };
+                    out.effects.request_repaint();
+                }
+
+                let r_rev = button::handle_input(&mut d.btn_reveal, &sv.btn_reveal.0, Some(&sv.btn_reveal.1), &panel_input);
+                out.effects.merge(r_rev.effects);
+                if r_rev.clicked {
+                    d.viewport.reveal_y(2.0 * STICKY_ROW_H);
+                    d.last_event = "Programmatic reveal_y(Turn 03) -> disengaged following".to_owned();
+                    out.effects.request_repaint();
+                }
+            }
             SpecimenLayout::Overlay(ov) => {
                 let d = &mut state.overlay_demo;
                 let r_pop = button::handle_input(&mut d.pop_trigger, &ov.pop_trigger.0, Some(&ov.pop_trigger.1), &panel_input);
@@ -3059,6 +3451,163 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                 out.effects.merge(r_dts.effects);
                 if r_dts.toggled {
                     d.dts_open = r_dts.next_open;
+                }
+            }
+            SpecimenLayout::MessageBubble(mb) => {
+                let d = &mut state.message_bubble_demo;
+                let r_sw = switch::handle_input(&mut d.touch_sw, &mb.touch_sw.0, Some(&mb.touch_sw.1), &panel_input);
+                out.effects.merge(r_sw.effects);
+                if r_sw.toggled {
+                    d.touch_reveal = r_sw.next_on;
+                    d.last_event = format!("Touch reveal -> {}", d.touch_reveal);
+                }
+
+                let p1 = message_bubble_props_1(d.touch_reveal);
+                let o1 = message_bubble::handle_input(&mut d.b1, &p1, Some(&mb.b1), &panel_input);
+                out.effects.merge(o1.effects);
+                if o1.copy_clicked {
+                    d.last_event = "Bubble #1 -> Copied prompt".to_owned();
+                } else if o1.edit_clicked {
+                    d.last_event = "Bubble #1 -> Edit prompt".to_owned();
+                } else if o1.fork_clicked {
+                    d.last_event = "Bubble #1 -> Fork thread from turn".to_owned();
+                }
+
+                let p2 = message_bubble_props_2(d.touch_reveal);
+                let o2 = message_bubble::handle_input(&mut d.b2, &p2, Some(&mb.b2), &panel_input);
+                out.effects.merge(o2.effects);
+                if o2.copy_clicked {
+                    d.last_event = "Bubble #2 -> Copied prompt".to_owned();
+                } else if o2.edit_clicked {
+                    d.last_event = "Bubble #2 -> Edit prompt".to_owned();
+                } else if o2.fork_clicked {
+                    d.last_event = "Bubble #2 -> Fork thread from turn".to_owned();
+                }
+            }
+            SpecimenLayout::WorkTrace(wt) => {
+                let d = &mut state.work_trace_demo;
+                let seg_p = segmented::Props::new(&WORK_TRACE_MODES).selected(d.mode_idx).compact(true);
+                let r_seg = segmented::handle_input(&mut d.mode_seg, &seg_p, Some(&wt.mode_seg), &panel_input);
+                out.effects.merge(r_seg.effects);
+                if r_seg.changed {
+                    d.mode_idx = r_seg.selected;
+                    d.last_event = format!("WorkTrace mode -> {}", WORK_TRACE_MODES[d.mode_idx]);
+                }
+
+                let steps = work_trace_steps(d.mode_idx);
+                let wt_props = if d.mode_idx == 0 {
+                    work_trace::Props::new("Working for 12s", &steps).running(true).meta_badge("3 steps")
+                } else {
+                    work_trace::Props::new("Worked for 4s · 9:12 AM", &steps).meta("4 steps")
+                };
+                let o = work_trace::handle_input(&mut d.trace, &wt_props, Some(&wt.trace), &panel_input);
+                out.effects.merge(o.effects);
+                if o.toggled_open {
+                    d.last_event = format!("WorkTrace -> {}", if d.trace.open { "expanded" } else { "collapsed" });
+                } else if let Some(idx) = o.toggled_step {
+                    d.last_event = format!("Toggled step #{idx} detail slot");
+                }
+            }
+            SpecimenLayout::AssistantReply(ar) => {
+                let d = &mut state.assistant_reply_demo;
+                let seg_p = segmented::Props::new(&REPLY_MODES).selected(d.mode_idx).compact(true);
+                let r_seg = segmented::handle_input(&mut d.mode_seg, &seg_p, Some(&ar.mode_seg), &panel_input);
+                out.effects.merge(r_seg.effects);
+                if r_seg.changed {
+                    d.mode_idx = r_seg.selected;
+                    d.last_event = format!("Reply state -> {}", REPLY_MODES[d.mode_idx]);
+                }
+
+                let r_sw = switch::handle_input(&mut d.touch_sw, &ar.touch_sw.0, Some(&ar.touch_sw.1), &panel_input);
+                out.effects.merge(r_sw.effects);
+                if r_sw.toggled {
+                    d.touch_reveal = r_sw.next_on;
+                    d.last_event = format!("Touch reveal -> {}", d.touch_reveal);
+                }
+
+                let rp = assistant_reply_props(d.mode_idx, d.touch_reveal);
+                let o = assistant_reply::handle_input(&mut d.reply, &rp, Some(&ar.reply), &panel_input);
+                out.effects.merge(o.effects);
+                if o.copy_clicked {
+                    d.last_event = "AssistantReply -> Copied markdown".to_owned();
+                } else if o.fork_clicked {
+                    d.last_event = "AssistantReply -> Forked thread".to_owned();
+                } else if o.retry_clicked {
+                    d.mode_idx = 0;
+                    d.last_event = "AssistantReply -> Retried failed turn".to_owned();
+                }
+            }
+            SpecimenLayout::TurnMinimap(tm) => {
+                let d = &mut state.turn_minimap_demo;
+                let props = turn_minimap::Props::new(tm.minimap.rail_rect, tm.stage_rect, &MINIMAP_MARKS)
+                    .active_turn(Some(d.active_turn));
+                let o = turn_minimap::handle_input(&mut d.minimap, &props, Some(&tm.minimap), &panel_input);
+                out.effects.merge(o.effects);
+                if let Some(turn) = o.jump_to_turn {
+                    d.active_turn = turn;
+                    d.last_event = format!("Jumped to Turn {} · {}", turn + 1, MINIMAP_MARKS[turn].summary);
+                }
+            }
+            SpecimenLayout::ApprovalDeck(ad) => {
+                let d = &mut state.approval_deck_demo;
+                let r_res = button::handle_input(&mut d.reset_btn, &ad.reset_btn.0, Some(&ad.reset_btn.1), &panel_input);
+                out.effects.merge(r_res.effects);
+                if r_res.clicked {
+                    d.queue_idx = 0;
+                    d.last_event = "Reset approval queue to 1 of 3".to_owned();
+                }
+
+                let props = approval_deck_props(d.queue_idx);
+                let o = approval_deck::handle_input(&mut d.deck, &props, Some(&ad.deck), &panel_input);
+                out.effects.merge(o.effects);
+                if let Some(dec) = o.decision {
+                    let action_title = props.title;
+                    d.queue_idx = (d.queue_idx + 1) % 3;
+                    d.last_event = format!(
+                        "{action_title} -> {dec:?} (next: {} of 3)",
+                        d.queue_idx + 1
+                    );
+                }
+            }
+            SpecimenLayout::StatusBanner(sb) => {
+                let d = &mut state.status_banner_demo;
+                if let Some((rp, rl)) = &sb.restore_btn {
+                    let r = button::handle_input(&mut d.restore_btn, rp, Some(rl), &panel_input);
+                    out.effects.merge(r.effects);
+                    if r.clicked {
+                        d.queued_visible = true;
+                        d.offline_visible = true;
+                        d.last_event = "Restored all status banners".to_owned();
+                    }
+                }
+                if let Some(q_lay) = &sb.queued {
+                    let qp = status_queued_props();
+                    let o = status_banner::handle_input(&mut d.queued, &qp, Some(q_lay), &panel_input);
+                    out.effects.merge(o.effects);
+                    if o.primary_clicked {
+                        d.queued_visible = false;
+                        d.last_event = "Queued -> Sent immediately".to_owned();
+                    } else if o.secondary_clicked {
+                        d.queued_visible = false;
+                        d.last_event = "Queued -> Removed from queue".to_owned();
+                    }
+                }
+                if let Some(o_lay) = &sb.offline {
+                    let op = status_offline_props();
+                    let o = status_banner::handle_input(&mut d.offline, &op, Some(o_lay), &panel_input);
+                    out.effects.merge(o.effects);
+                    if o.primary_clicked {
+                        d.last_event = "Offline banner -> Retry requested".to_owned();
+                    } else if o.dismissed {
+                        d.offline_visible = false;
+                        d.last_event = "Offline banner -> Dismissed".to_owned();
+                    }
+                }
+                let ap = status_auth_props();
+                let oa = status_banner::handle_input(&mut d.auth, &ap, Some(&sb.auth), &panel_input);
+                out.effects.merge(oa.effects);
+                if oa.primary_clicked {
+                    d.last_event = "Auth banner -> Opening sign-in flow".to_owned();
                 }
             }
             _ => {}
@@ -5337,6 +5886,305 @@ fn layout_specimen(
                 y - origin.y,
             )
         }
+        ComponentId::StickyViewport => {
+            let d = &state.sticky_demo;
+            let mut y = origin.y;
+
+            let p_app = button::Props::secondary("Append line").compact().icon(phosphor::FILE_PLUS);
+            let l_app = button::measure(&p_app, m).at(pos2(origin.x, y));
+            let p_rev = button::Props::ghost("Reveal Turn 03").compact();
+            let l_rev = button::measure(&p_rev, m).at(pos2(l_app.rect.right() + Space::S4.pts(), y));
+
+            let meta_str = format!(
+                "{} · y={:.0}",
+                if d.viewport.following { "Following" } else { "Scrollback" },
+                d.viewport.scroll_y
+            );
+            let meta_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &meta_str, 150.0, 1);
+            let meta_pos = pos2(
+                (origin.x + width - meta_sh.width()).max(l_rev.rect.right() + Space::S8.pts()),
+                meta_sh.metrics.box_top_for_optical_center(l_app.rect.center().y),
+            );
+            y = l_app.rect.bottom() + Space::S8.pts();
+
+            let frame_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, STICKY_VIEWPORT_H));
+            let content_h = d.messages.len() as f32 * STICKY_ROW_H;
+            let sv_props = sticky_viewport::Props::new(frame_rect, content_h).bottom_pad(16.0);
+            let viewport = sticky_viewport::layout(&d.viewport, &sv_props);
+
+            let mut rows = Vec::with_capacity(d.messages.len());
+            for (i, msg) in d.messages.iter().enumerate() {
+                let row_y = frame_rect.top() + i as f32 * STICKY_ROW_H;
+                let rect = Rect::from_min_size(pos2(frame_rect.left(), row_y), vec2(width, STICKY_ROW_H));
+                let sh = shape_role(m, TextRole::Caption, Some(Weight::Regular), msg, (width - Space::S32.pts()).max(80.0), 1);
+                let pos = pos2(rect.left() + Space::S12.pts(), sh.metrics.box_top_for_optical_center(rect.center().y));
+                rows.push((i, rect, sh, pos));
+            }
+            y = frame_rect.bottom() + Space::S8.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::StickyViewport(Box::new(StickyViewportSpecimenLayout {
+                    btn_append: (p_app, l_app),
+                    btn_reveal: (p_rev, l_rev),
+                    header_meta: (meta_sh, meta_pos),
+                    frame_rect,
+                    viewport,
+                    rows,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::MessageBubble => {
+            let d = &state.message_bubble_demo;
+            let mut y = origin.y;
+            let kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "RIGHT-ALIGNED USER PROMPT BUBBLES", width, 1),
+                pos2(origin.x, y),
+            );
+            y += kicker.0.height() + Space::S8.pts();
+
+            let sw_p = switch::Props::new(d.touch_reveal).label("Touch reveal (always show actions)");
+            let sw_l = switch::layout(&sw_p, pos2(origin.x, y), m);
+            y = sw_l.rect.bottom() + Space::S12.pts();
+
+            let pad = Space::S12.pts();
+            let col_w = (width - pad * 2.0).max(160.0);
+            let p1 = message_bubble_props_1(d.touch_reveal);
+            let b1 = message_bubble::layout(&p1, pos2(origin.x + pad, y + pad), col_w, m);
+            let p2 = message_bubble_props_2(d.touch_reveal);
+            let b2 = message_bubble::layout(&p2, pos2(origin.x + pad, b1.rect.bottom() + Space::S12.pts()), col_w, m);
+            let stage_rect = Rect::from_min_max(pos2(origin.x, y), pos2(origin.x + width, b2.rect.bottom() + pad));
+            y = stage_rect.bottom() + Space::S8.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::MessageBubble(Box::new(MessageBubbleSpecimenLayout {
+                    kicker,
+                    touch_sw: (sw_p, sw_l),
+                    stage_rect,
+                    b1,
+                    b2,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::WorkTrace => {
+            let d = &state.work_trace_demo;
+            let mut y = origin.y;
+            let kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "COLLAPSIBLE TURN WORK TRACE", width, 1),
+                pos2(origin.x, y),
+            );
+            y += kicker.0.height() + Space::S8.pts();
+
+            let seg_p = segmented::Props::new(&WORK_TRACE_MODES).selected(d.mode_idx).compact(true);
+            let mode_seg = segmented::layout(&seg_p, pos2(origin.x, y), m);
+            y = mode_seg.rect.bottom() + Space::S12.pts();
+
+            let pad = Space::S12.pts();
+            let steps = work_trace_steps(d.mode_idx);
+            let wt_props = if d.mode_idx == 0 {
+                work_trace::Props::new("Working for 12s", &steps).running(true).meta_badge("3 steps")
+            } else {
+                work_trace::Props::new("Worked for 4s · 9:12 AM", &steps).meta("4 steps")
+            };
+            let trace = work_trace::layout(&d.trace, &wt_props, pos2(origin.x + pad, y + pad), (width - pad * 2.0).max(160.0), m);
+            let stage_card = Rect::from_min_size(pos2(origin.x, y), vec2(width, trace.rect.height() + pad * 2.0));
+            y = stage_card.bottom() + Space::S8.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::WorkTrace(Box::new(WorkTraceSpecimenLayout {
+                    kicker,
+                    mode_seg,
+                    stage_card,
+                    trace,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::AssistantReply => {
+            let d = &state.assistant_reply_demo;
+            let mut y = origin.y;
+            let kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "ASSISTANT REPLY FRAME", width, 1),
+                pos2(origin.x, y),
+            );
+            y += kicker.0.height() + Space::S8.pts();
+
+            let seg_p = segmented::Props::new(&REPLY_MODES).selected(d.mode_idx).compact(true);
+            let mode_seg = segmented::layout(&seg_p, pos2(origin.x, y), m);
+            y = mode_seg.rect.bottom() + Space::S8.pts();
+
+            let sw_p = switch::Props::new(d.touch_reveal).label("Touch reveal");
+            let sw_l = switch::layout(&sw_p, pos2(origin.x, y), m);
+            y = sw_l.rect.bottom() + Space::S12.pts();
+
+            let pad = Space::S12.pts();
+            let rp = assistant_reply_props(d.mode_idx, d.touch_reveal);
+            let reply = assistant_reply::layout(&rp, pos2(origin.x + pad, y + pad), (width - pad * 2.0).max(160.0), m);
+            let stage_card = Rect::from_min_size(pos2(origin.x, y), vec2(width, reply.rect.height() + pad * 2.0));
+            y = stage_card.bottom() + Space::S8.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::AssistantReply(Box::new(AssistantReplySpecimenLayout {
+                    kicker,
+                    mode_seg,
+                    touch_sw: (sw_p, sw_l),
+                    stage_card,
+                    reply,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::TurnMinimap => {
+            let d = &state.turn_minimap_demo;
+            let mut y = origin.y;
+            let kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "RADIAL TICK RAIL & PREVIEW POPOVER", width, 1),
+                pos2(origin.x, y),
+            );
+            y += kicker.0.height() + Space::S8.pts();
+
+            let stage_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, 220.0));
+            let rail_rect = Rect::from_min_size(
+                pos2(stage_rect.right() - turn_minimap::RAIL_WIDTH, stage_rect.top()),
+                vec2(turn_minimap::RAIL_WIDTH, stage_rect.height()),
+            );
+            let mm_props = turn_minimap::Props::new(rail_rect, stage_rect, &MINIMAP_MARKS)
+                .active_turn(Some(d.active_turn));
+            let minimap = turn_minimap::layout(&d.minimap, &mm_props, m);
+
+            let active = &MINIMAP_MARKS[d.active_turn.min(MINIMAP_MARKS.len() - 1)];
+            let body_w = (rail_rect.left() - stage_rect.left() - Space::S32.pts()).max(120.0);
+            let ah_str = format!("Active · Turn {} ({})", d.active_turn + 1, active.meta.unwrap_or(""));
+            let ah = shape_role(m, TextRole::Caption, Some(Weight::Strong), &ah_str, body_w, 1);
+            let ah_pos = pos2(stage_rect.left() + Space::S16.pts(), stage_rect.top() + Space::S16.pts());
+            let ab = shape_role(m, TextRole::Body, Some(Weight::Regular), active.summary, body_w, 4);
+            let ab_pos = pos2(ah_pos.x, ah_pos.y + ah.height() + Space::S8.pts());
+            y = stage_rect.bottom() + Space::S8.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::TurnMinimap(Box::new(TurnMinimapSpecimenLayout {
+                    kicker,
+                    stage_rect,
+                    active_heading: (ah, ah_pos),
+                    active_body: (ab, ab_pos),
+                    minimap,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::ApprovalDeck => {
+            let d = &state.approval_deck_demo;
+            let mut y = origin.y;
+            let kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "FLOATING TOOL APPROVAL DECK", width - 100.0, 1),
+                pos2(origin.x, y),
+            );
+            let reset_p = button::Props::ghost("Reset queue").compact();
+            let reset_m = button::measure(&reset_p, m);
+            let reset_w = reset_m.rect.width();
+            let reset_l = reset_m.at(pos2(
+                (origin.x + width - reset_w).max(origin.x + 120.0),
+                y - 6.0,
+            ));
+            y = reset_l.rect.bottom().max(y + kicker.0.height()) + Space::S8.pts();
+
+            let props = approval_deck_props(d.queue_idx);
+            let deck = approval_deck::layout(&props, pos2(origin.x, y), width, m);
+            y = deck.rect.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::ApprovalDeck(Box::new(ApprovalDeckSpecimenLayout {
+                    kicker,
+                    reset_btn: (reset_p, reset_l),
+                    deck,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::StatusBanner => {
+            let d = &state.status_banner_demo;
+            let mut y = origin.y;
+            let kicker = (
+                shape_role(m, TextRole::Caption, Some(Weight::Strong), "QUEUED BAR, NOTICES & SESSION DIVIDER", width - 90.0, 1),
+                pos2(origin.x, y),
+            );
+            let restore_btn = if !d.queued_visible || !d.offline_visible {
+                let p = button::Props::ghost("Restore").compact();
+                let bm = button::measure(&p, m);
+                let bw = bm.rect.width();
+                let l = bm.at(pos2(origin.x + width - bw, y - 6.0));
+                Some((p, l))
+            } else {
+                None
+            };
+            y += kicker.0.height().max(restore_btn.as_ref().map_or(0.0, |(_, l)| l.rect.height() - 6.0)) + Space::S8.pts();
+
+            let queued = d.queued_visible.then(|| {
+                let lay = status_banner::layout(&status_queued_props(), pos2(origin.x, y), width, m);
+                y = lay.rect.bottom() + Space::S8.pts();
+                lay
+            });
+            let offline = d.offline_visible.then(|| {
+                let lay = status_banner::layout(&status_offline_props(), pos2(origin.x, y), width, m);
+                y = lay.rect.bottom() + Space::S8.pts();
+                lay
+            });
+            let auth = status_banner::layout(&status_auth_props(), pos2(origin.x, y), width, m);
+            y = auth.rect.bottom() + Space::S12.pts();
+
+            let divider_props = status_banner::divider::Props::new("New session · Claude Sonnet 4.6").icon(phosphor::CHATS);
+            let divider = status_banner::divider::layout(&divider_props, pos2(origin.x, y), width, m);
+            y = divider.rect.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::StatusBanner(Box::new(StatusBannerSpecimenLayout {
+                    kicker,
+                    restore_btn,
+                    queued,
+                    offline,
+                    auth,
+                    divider_props,
+                    divider,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
         _ => {
             let reqs = reduced_built_from(selected);
             let ready = reqs.iter().filter(|id| id.spec().status.is_built()).count();
@@ -5954,6 +6802,32 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             scroll::paint_chrome(&d.scroll, &sc_props, &sv.scroll, SurfaceGround::Chrome, cs, p);
             p.rect_stroke(sv.frame_rect, Radii::SURFACE, hairline(cs), StrokeKind::Inside);
         }
+        SpecimenLayout::StickyViewport(sv) => {
+            let d = &state.sticky_demo;
+            button::paint(&d.btn_append, &sv.btn_append.0, &sv.btn_append.1, cs, p);
+            button::paint(&d.btn_reveal, &sv.btn_reveal.0, &sv.btn_reveal.1, cs, p);
+            sv.header_meta.0.paint_at(p, sv.header_meta.1, Ink::Tertiary.resolve(cs));
+
+            p.rect_filled(sv.frame_rect, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
+            sticky_viewport::paint_clipped(&sv.viewport, p, |p| {
+                for (i, rect, sh, pos) in &sv.rows {
+                    if *i > 0 {
+                        p.line_segment(
+                            [pos2(rect.left() + Space::S12.pts(), rect.top()), pos2(rect.right() - Space::S12.pts(), rect.top())],
+                            hairline(cs),
+                        );
+                    }
+                    sh.paint_at(p, *pos, Ink::Primary.resolve(cs));
+                }
+            });
+            let content_h = d.messages.len() as f32 * STICKY_ROW_H;
+            let sv_props = sticky_viewport::Props::new(sv.frame_rect, content_h).bottom_pad(16.0);
+            sticky_viewport::paint_chrome(&d.viewport, &sv_props, &sv.viewport, SurfaceGround::Chrome, cs, p);
+            if cs.contrast == lb_ui::tokens::Contrast::High {
+                p.rect_stroke(sv.frame_rect, Radii::SURFACE, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
+            }
+            sv.status_line.0.paint_at(p, sv.status_line.1, Ink::Tertiary.resolve(cs));
+        }
         SpecimenLayout::Overlay(ov) => {
             let d = &state.overlay_demo;
             ov.triggers_kicker.0.paint_at(p, ov.triggers_kicker.1, Ink::Tertiary.resolve(cs));
@@ -6116,6 +6990,75 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
 
             tp.status_line.0.paint_at(p, tp.status_line.1, Ink::Tertiary.resolve(cs));
         }
+        SpecimenLayout::MessageBubble(mb) => {
+            let d = &state.message_bubble_demo;
+            mb.kicker.0.paint_at(p, mb.kicker.1, Ink::Tertiary.resolve(cs));
+            switch::paint(&d.touch_sw, &mb.touch_sw.0, &mb.touch_sw.1, cs, p);
+            p.rect_filled(mb.stage_rect, Radii::SURFACE, SurfaceGround::Canvas.fill(cs));
+            message_bubble::paint(&d.b1, &message_bubble_props_1(d.touch_reveal), &mb.b1, cs, p);
+            message_bubble::paint(&d.b2, &message_bubble_props_2(d.touch_reveal), &mb.b2, cs, p);
+            mb.status_line.0.paint_at(p, mb.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::WorkTrace(wt) => {
+            let d = &state.work_trace_demo;
+            wt.kicker.0.paint_at(p, wt.kicker.1, Ink::Tertiary.resolve(cs));
+            let seg_p = segmented::Props::new(&WORK_TRACE_MODES).selected(d.mode_idx).compact(true);
+            segmented::paint(&d.mode_seg, &seg_p, &wt.mode_seg, cs, p);
+            paint_card(p, wt.stage_card, Radii::SURFACE, SurfaceGround::Canvas.fill(cs), cs);
+            let steps = work_trace_steps(d.mode_idx);
+            let wt_props = if d.mode_idx == 0 {
+                work_trace::Props::new("Working for 12s", &steps).running(true).meta_badge("3 steps")
+            } else {
+                work_trace::Props::new("Worked for 4s · 9:12 AM", &steps).meta("4 steps")
+            };
+            work_trace::paint(&d.trace, &wt_props, &wt.trace, cs, p);
+            wt.status_line.0.paint_at(p, wt.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::AssistantReply(ar) => {
+            let d = &state.assistant_reply_demo;
+            ar.kicker.0.paint_at(p, ar.kicker.1, Ink::Tertiary.resolve(cs));
+            let seg_p = segmented::Props::new(&REPLY_MODES).selected(d.mode_idx).compact(true);
+            segmented::paint(&d.mode_seg, &seg_p, &ar.mode_seg, cs, p);
+            switch::paint(&d.touch_sw, &ar.touch_sw.0, &ar.touch_sw.1, cs, p);
+            paint_card(p, ar.stage_card, Radii::SURFACE, SurfaceGround::Canvas.fill(cs), cs);
+            assistant_reply::paint(&d.reply, &assistant_reply_props(d.mode_idx, d.touch_reveal), &ar.reply, cs, p);
+            ar.status_line.0.paint_at(p, ar.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::TurnMinimap(tm) => {
+            let d = &state.turn_minimap_demo;
+            tm.kicker.0.paint_at(p, tm.kicker.1, Ink::Tertiary.resolve(cs));
+            p.rect_filled(tm.stage_rect, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
+            if cs.contrast == lb_ui::tokens::Contrast::High {
+                p.rect_stroke(tm.stage_rect, Radii::SURFACE, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
+            }
+            tm.active_heading.0.paint_at(p, tm.active_heading.1, cs.accent().ink);
+            tm.active_body.0.paint_at(p, tm.active_body.1, Ink::Primary.resolve(cs));
+            turn_minimap::paint_rail(&d.minimap, &tm.minimap, cs, p);
+            tm.status_line.0.paint_at(p, tm.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::ApprovalDeck(ad) => {
+            let d = &state.approval_deck_demo;
+            ad.kicker.0.paint_at(p, ad.kicker.1, Ink::Tertiary.resolve(cs));
+            button::paint(&d.reset_btn, &ad.reset_btn.0, &ad.reset_btn.1, cs, p);
+            approval_deck::paint(&d.deck, &approval_deck_props(d.queue_idx), &ad.deck, cs, p);
+            ad.status_line.0.paint_at(p, ad.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::StatusBanner(sb) => {
+            let d = &state.status_banner_demo;
+            sb.kicker.0.paint_at(p, sb.kicker.1, Ink::Tertiary.resolve(cs));
+            if let Some((rp, rl)) = &sb.restore_btn {
+                button::paint(&d.restore_btn, rp, rl, cs, p);
+            }
+            if let Some(q_lay) = &sb.queued {
+                status_banner::paint(&d.queued, &status_queued_props(), q_lay, cs, p);
+            }
+            if let Some(o_lay) = &sb.offline {
+                status_banner::paint(&d.offline, &status_offline_props(), o_lay, cs, p);
+            }
+            status_banner::paint(&d.auth, &status_auth_props(), &sb.auth, cs, p);
+            status_banner::divider::paint(&sb.divider_props, &sb.divider, cs, p);
+            sb.status_line.0.paint_at(p, sb.status_line.1, Ink::Tertiary.resolve(cs));
+        }
         SpecimenLayout::Planned { title, rows } => {
             title.0.paint_at(p, title.1, Ink::Primary.resolve(cs));
             for (name, bp, bl, pos) in rows {
@@ -6216,6 +7159,9 @@ fn paint_specimen_overlay(
             let props = tool_permissions::Props::new(&groups, tp.overlay_viewport);
             tool_permissions::paint_overlays(&d.matrix, &props, &tp.matrix, cs, p);
         }
+        SpecimenLayout::TurnMinimap(tm) => {
+            turn_minimap::paint_popover(&state.turn_minimap_demo.minimap, &tm.minimap, cs, p);
+        }
         _ => {}
     }
 }
@@ -6250,11 +7196,18 @@ mod tests {
             ComponentId::Callout,
             ComponentId::Disclosure,
             ComponentId::ScrollView,
+            ComponentId::StickyViewport,
             ComponentId::Overlay,
             ComponentId::Picker,
             ComponentId::Composer,
             ComponentId::ToolActivity,
             ComponentId::ToolPermissions,
+            ComponentId::MessageBubble,
+            ComponentId::WorkTrace,
+            ComponentId::AssistantReply,
+            ComponentId::TurnMinimap,
+            ComponentId::ApprovalDeck,
+            ComponentId::StatusBanner,
         ];
 
         for id in targets {
@@ -6303,11 +7256,18 @@ mod tests {
             ("callout", ComponentId::Callout),
             ("disclosure", ComponentId::Disclosure),
             ("scroll_view", ComponentId::ScrollView),
+            ("sticky_viewport", ComponentId::StickyViewport),
             ("overlay", ComponentId::Overlay),
             ("picker", ComponentId::Picker),
             ("composer", ComponentId::Composer),
             ("tool_activity", ComponentId::ToolActivity),
             ("tool_permissions", ComponentId::ToolPermissions),
+            ("message_bubble", ComponentId::MessageBubble),
+            ("work_trace", ComponentId::WorkTrace),
+            ("assistant_reply", ComponentId::AssistantReply),
+            ("turn_minimap", ComponentId::TurnMinimap),
+            ("approval_deck", ComponentId::ApprovalDeck),
+            ("status_banner", ComponentId::StatusBanner),
         ];
 
         for (slug, id) in targets {
