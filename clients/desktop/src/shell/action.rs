@@ -665,6 +665,8 @@ pub enum Action {
         doc_id: Uuid,
         enabled: bool,
     },
+    /// Execute a context-sensitive command on the active `.thread` tab.
+    ThreadCommand(lb_ui::compositions::thread::machine::ThreadCommand),
     SaveAll,
 }
 
@@ -852,6 +854,7 @@ impl Action {
             Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
             Self::ImportThreadArtifacts { .. } => "ImportThreadArtifacts",
             Self::SetThreadAutoAttachEmbeds { .. } => "SetThreadAutoAttachEmbeds",
+            Self::ThreadCommand(_) => "ThreadCommand",
             Self::SaveAll => "SaveAll",
         }
     }

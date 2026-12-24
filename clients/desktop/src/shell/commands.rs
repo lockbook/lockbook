@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use egui::{Context, Key, Modifiers};
 use lb::Uuid;
+use lb_ui::compositions::thread::machine::ThreadCommand;
 use serde::{Deserialize, Serialize};
 use workspace_rs::tab::{Destination, Place};
 
@@ -56,6 +57,21 @@ pub enum CommandId {
     ViewToggleOutline,
     ViewToggleSource,
 
+    // ── Active Thread ──
+    ThreadStopGeneration,
+    ThreadSendQueuedNow,
+    ThreadJumpToBottom,
+    ThreadCollapseAllTraces,
+    ThreadExpandAllTraces,
+    ThreadCopyLastReply,
+    ThreadPreviousTurn,
+    ThreadNextTurn,
+    ThreadApproveRequest,
+    ThreadDenyRequest,
+    ThreadOpenSessions,
+    ThreadImportLocalArtifacts,
+    ThreadToggleAutoAttachEmbeds,
+
     // ── Navigation / Tabs / App ──
     NavSearch,
     NavRecents,
@@ -78,7 +94,7 @@ pub enum CommandId {
 
 impl CommandId {
     /// Ordered list of commands shown in Settings → Shortcuts (`K1`).
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 56] = [
         Self::NavCommandPalette,
         Self::NavSearch,
         Self::AppNewNote,
@@ -111,6 +127,19 @@ impl CommandId {
         Self::ViewToggleSidebar,
         Self::ViewToggleOutline,
         Self::ViewToggleSource,
+        Self::ThreadStopGeneration,
+        Self::ThreadSendQueuedNow,
+        Self::ThreadJumpToBottom,
+        Self::ThreadCollapseAllTraces,
+        Self::ThreadExpandAllTraces,
+        Self::ThreadCopyLastReply,
+        Self::ThreadPreviousTurn,
+        Self::ThreadNextTurn,
+        Self::ThreadApproveRequest,
+        Self::ThreadDenyRequest,
+        Self::ThreadOpenSessions,
+        Self::ThreadImportLocalArtifacts,
+        Self::ThreadToggleAutoAttachEmbeds,
         Self::NavRecents,
         Self::NavShared,
         Self::NavArchive,
@@ -153,6 +182,19 @@ impl CommandId {
             Self::ViewToggleSidebar
             | Self::ViewToggleOutline
             | Self::ViewToggleSource => "View",
+            Self::ThreadStopGeneration
+            | Self::ThreadSendQueuedNow
+            | Self::ThreadJumpToBottom
+            | Self::ThreadCollapseAllTraces
+            | Self::ThreadExpandAllTraces
+            | Self::ThreadCopyLastReply
+            | Self::ThreadPreviousTurn
+            | Self::ThreadNextTurn
+            | Self::ThreadApproveRequest
+            | Self::ThreadDenyRequest
+            | Self::ThreadOpenSessions
+            | Self::ThreadImportLocalArtifacts
+            | Self::ThreadToggleAutoAttachEmbeds => "Thread",
             Self::NavSearch
             | Self::NavRecents
             | Self::NavShared
@@ -202,6 +244,19 @@ impl CommandId {
             Self::ViewToggleSidebar => "Toggle sidebar",
             Self::ViewToggleOutline => "Toggle outline",
             Self::ViewToggleSource => "Toggle Markdown source",
+            Self::ThreadStopGeneration => "Stop Generation",
+            Self::ThreadSendQueuedNow => "Send Queued Message Now",
+            Self::ThreadJumpToBottom => "Jump to Latest Message",
+            Self::ThreadCollapseAllTraces => "Collapse All Work Traces",
+            Self::ThreadExpandAllTraces => "Expand All Work Traces",
+            Self::ThreadCopyLastReply => "Copy Last Assistant Reply",
+            Self::ThreadPreviousTurn => "Previous Turn",
+            Self::ThreadNextTurn => "Next Turn",
+            Self::ThreadApproveRequest => "Approve Tool Request",
+            Self::ThreadDenyRequest => "Deny Tool Request",
+            Self::ThreadOpenSessions => "Switch Session…",
+            Self::ThreadImportLocalArtifacts => "Import Local Artifacts…",
+            Self::ThreadToggleAutoAttachEmbeds => "Toggle Auto-Attach Embedded Files",
             Self::NavSearch => "Search vault",
             Self::NavRecents => "Open Recents",
             Self::NavShared => "Open Shared with me",
@@ -252,6 +307,19 @@ impl CommandId {
             Self::ViewToggleSidebar => "view.toggle_sidebar",
             Self::ViewToggleOutline => "view.toggle_outline",
             Self::ViewToggleSource => "view.toggle_source",
+            Self::ThreadStopGeneration => "thread.stop_generation",
+            Self::ThreadSendQueuedNow => "thread.send_queued_now",
+            Self::ThreadJumpToBottom => "thread.jump_to_bottom",
+            Self::ThreadCollapseAllTraces => "thread.collapse_all_traces",
+            Self::ThreadExpandAllTraces => "thread.expand_all_traces",
+            Self::ThreadCopyLastReply => "thread.copy_last_reply",
+            Self::ThreadPreviousTurn => "thread.previous_turn",
+            Self::ThreadNextTurn => "thread.next_turn",
+            Self::ThreadApproveRequest => "thread.approve_request",
+            Self::ThreadDenyRequest => "thread.deny_request",
+            Self::ThreadOpenSessions => "thread.open_sessions",
+            Self::ThreadImportLocalArtifacts => "thread.import_local_artifacts",
+            Self::ThreadToggleAutoAttachEmbeds => "thread.toggle_auto_attach_embeds",
             Self::NavSearch => "nav.search",
             Self::NavRecents => "nav.recents",
             Self::NavShared => "nav.shared",
@@ -272,6 +340,26 @@ impl CommandId {
         }
     }
 
+    /// Corresponding [`ThreadCommand`] when this identifier is a Thread command.
+    pub const fn thread_command(self) -> Option<ThreadCommand> {
+        match self {
+            Self::ThreadStopGeneration => Some(ThreadCommand::StopGeneration),
+            Self::ThreadSendQueuedNow => Some(ThreadCommand::SendQueuedNow),
+            Self::ThreadJumpToBottom => Some(ThreadCommand::JumpToBottom),
+            Self::ThreadCollapseAllTraces => Some(ThreadCommand::CollapseAllTraces),
+            Self::ThreadExpandAllTraces => Some(ThreadCommand::ExpandAllTraces),
+            Self::ThreadCopyLastReply => Some(ThreadCommand::CopyLastReply),
+            Self::ThreadPreviousTurn => Some(ThreadCommand::PreviousTurn),
+            Self::ThreadNextTurn => Some(ThreadCommand::NextTurn),
+            Self::ThreadApproveRequest => Some(ThreadCommand::ApproveRequest),
+            Self::ThreadDenyRequest => Some(ThreadCommand::DenyRequest),
+            Self::ThreadOpenSessions => Some(ThreadCommand::OpenSessions),
+            Self::ThreadImportLocalArtifacts => Some(ThreadCommand::ImportLocalArtifacts),
+            Self::ThreadToggleAutoAttachEmbeds => Some(ThreadCommand::ToggleAutoAttachEmbeds),
+            _ => None,
+        }
+    }
+
     /// Whether this command supports assigning/rebinding a keyboard shortcut.
     pub const fn is_rebindable(self) -> bool {
         !matches!(self, Self::FileSetColor)
@@ -288,6 +376,16 @@ impl CommandId {
             Self::FolderOpenParent => Some(KeyChord::cmd("ArrowUp")),
             Self::ViewToggleSidebar => Some(KeyChord::cmd("Backslash")),
             Self::ViewToggleOutline => Some(KeyChord::cmd_shift("O")),
+            Self::ThreadStopGeneration => Some(KeyChord::cmd("Period")),
+            Self::ThreadSendQueuedNow => Some(KeyChord::cmd_shift("Enter")),
+            Self::ThreadJumpToBottom => Some(KeyChord::cmd_shift("J")),
+            Self::ThreadCollapseAllTraces => Some(KeyChord::cmd_alt("OpenBracket")),
+            Self::ThreadExpandAllTraces => Some(KeyChord::cmd_alt("CloseBracket")),
+            Self::ThreadCopyLastReply => Some(KeyChord::cmd_shift("L")),
+            Self::ThreadPreviousTurn => Some(KeyChord::cmd_alt("P")),
+            Self::ThreadNextTurn => Some(KeyChord::cmd_alt("N")),
+            Self::ThreadApproveRequest => Some(KeyChord::cmd_shift("Y")),
+            Self::ThreadDenyRequest => Some(KeyChord::cmd_shift("R")),
             Self::NavSearch => Some(KeyChord::cmd("O")),
             Self::NavCommandPalette => Some(KeyChord::cmd("K")),
             Self::NavBack => {
@@ -339,6 +437,10 @@ impl KeyChord {
 
     pub fn cmd_shift(key: &str) -> Self {
         Self { key: key.to_string(), cmd: true, shift: true, alt: false }
+    }
+
+    pub fn cmd_alt(key: &str) -> Self {
+        Self { key: key.to_string(), cmd: true, shift: false, alt: true }
     }
 
     pub fn alt(key: &str) -> Self {
@@ -424,6 +526,7 @@ impl KeyChord {
             "Backslash" => "\\",
             "Slash" => "/",
             "Comma" => ",",
+            "Period" => ".",
             "OpenBracket" => "[",
             "CloseBracket" => "]",
             "Backspace" => if cfg!(target_os = "macos") { "⌫" } else { "Bksp" },
@@ -1027,6 +1130,104 @@ pub fn file_lifecycle_commands(
     cmds
 }
 
+/// Map a [`ThreadCommand`] from `lb-ui`'s thread state machine to its desktop [`CommandId`].
+pub fn command_id_for_thread(cmd: ThreadCommand) -> CommandId {
+    match cmd {
+        ThreadCommand::StopGeneration => CommandId::ThreadStopGeneration,
+        ThreadCommand::SendQueuedNow => CommandId::ThreadSendQueuedNow,
+        ThreadCommand::JumpToBottom => CommandId::ThreadJumpToBottom,
+        ThreadCommand::CollapseAllTraces => CommandId::ThreadCollapseAllTraces,
+        ThreadCommand::ExpandAllTraces => CommandId::ThreadExpandAllTraces,
+        ThreadCommand::CopyLastReply => CommandId::ThreadCopyLastReply,
+        ThreadCommand::PreviousTurn => CommandId::ThreadPreviousTurn,
+        ThreadCommand::NextTurn => CommandId::ThreadNextTurn,
+        ThreadCommand::ApproveRequest => CommandId::ThreadApproveRequest,
+        ThreadCommand::DenyRequest => CommandId::ThreadDenyRequest,
+        ThreadCommand::OpenSessions => CommandId::ThreadOpenSessions,
+        ThreadCommand::ImportLocalArtifacts => CommandId::ThreadImportLocalArtifacts,
+        ThreadCommand::ToggleAutoAttachEmbeds => CommandId::ThreadToggleAutoAttachEmbeds,
+    }
+}
+
+/// Build `"Thread"` scope entries directly from [`workspace_rs::tab::thread::Thread::available_commands`].
+pub fn thread_commands(available: &[ThreadCommand]) -> Vec<Command> {
+    available
+        .iter()
+        .copied()
+        .map(|cmd| {
+            let (icon, landmark, keywords) = match cmd {
+                ThreadCommand::StopGeneration => (
+                    phosphor::SQUARE,
+                    true,
+                    "stop cancel abort halt interrupt generation turn",
+                ),
+                ThreadCommand::SendQueuedNow => (
+                    phosphor::PAPER_PLANE_TILT,
+                    true,
+                    "send queued message now promote steer deliver",
+                ),
+                ThreadCommand::JumpToBottom => (
+                    phosphor::ARROW_DOWN,
+                    true,
+                    "jump scroll bottom latest newest message end follow",
+                ),
+                ThreadCommand::CollapseAllTraces => (
+                    phosphor::ARROWS_IN_SIMPLE,
+                    false,
+                    "collapse fold hide close all work traces thinking tools",
+                ),
+                ThreadCommand::ExpandAllTraces => (
+                    phosphor::ARROWS_OUT_SIMPLE,
+                    false,
+                    "expand unfold show open all work traces thinking tools",
+                ),
+                ThreadCommand::CopyLastReply => (
+                    phosphor::COPY,
+                    true,
+                    "copy last assistant reply answer response clipboard",
+                ),
+                ThreadCommand::PreviousTurn => {
+                    (phosphor::ARROW_UP, false, "previous prev up turn message navigate")
+                }
+                ThreadCommand::NextTurn => {
+                    (phosphor::ARROW_DOWN, false, "next down turn message navigate")
+                }
+                ThreadCommand::ApproveRequest => (
+                    phosphor::CHECK_CIRCLE,
+                    true,
+                    "approve allow accept permit tool permission request",
+                ),
+                ThreadCommand::DenyRequest => (
+                    phosphor::X_CIRCLE,
+                    true,
+                    "deny reject decline refuse block tool permission request",
+                ),
+                ThreadCommand::OpenSessions => {
+                    (phosphor::CHATS, false, "switch open sessions history harness resume")
+                }
+                ThreadCommand::ImportLocalArtifacts => (
+                    phosphor::DOWNLOAD_SIMPLE,
+                    false,
+                    "import local artifacts files images attach thread",
+                ),
+                ThreadCommand::ToggleAutoAttachEmbeds => (
+                    phosphor::PAPERCLIP,
+                    false,
+                    "toggle auto attach embedded files images markdown",
+                ),
+            };
+            Command::new(
+                command_id_for_thread(cmd),
+                cmd.label(),
+                Some(icon),
+                landmark,
+                keywords,
+                Action::ThreadCommand(cmd),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,5 +1367,128 @@ mod tests {
         assert_eq!(fuzzy_match_ranges("note", "New Note in Home"), vec![(4, 8)]);
         assert_eq!(fuzzy_match_ranges("nf", "New Folder"), vec![(0, 1), (4, 5)]);
         assert!(fuzzy_match_ranges("xyz", "New Folder").is_empty());
+    }
+
+    #[test]
+    fn thread_scope_ranks_ahead_of_workspace_and_global_scopes() {
+        let doc_id = Uuid::new_v4();
+        let mut stack = CommandScopeStack::default();
+        stack.push_outer(CommandScope {
+            title: "Lockbook".into(),
+            tag: "App".into(),
+            commands: vec![Command::new(
+                CommandId::AppNewThread,
+                "New Thread",
+                None,
+                true,
+                "thread copy",
+                Action::Create,
+            )],
+        });
+        stack.push_inner(CommandScope {
+            title: "Agent Session".into(),
+            tag: "File".into(),
+            commands: vec![Command::new(
+                CommandId::FileCopyLink,
+                "Copy Link",
+                None,
+                false,
+                "copy url link",
+                Action::CopyLink(Place::new(Destination::File(doc_id))),
+            )],
+        });
+        stack.push_inner(CommandScope {
+            title: "Thread".into(),
+            tag: "Thread".into(),
+            commands: thread_commands(&[
+                ThreadCommand::StopGeneration,
+                ThreadCommand::CopyLastReply,
+                ThreadCommand::JumpToBottom,
+            ]),
+        });
+
+        let all = stack.ranked_matches("");
+        assert_eq!(all[0].scope_tag, "Thread");
+        assert_eq!(all[1].scope_tag, "Thread");
+        assert_eq!(all[2].scope_tag, "Thread");
+        assert_eq!(all[3].scope_tag, "File");
+        assert_eq!(all[4].scope_tag, "App");
+
+        let copy_hits = stack.ranked_matches("copy");
+        assert!(copy_hits.len() >= 2);
+        assert_eq!(copy_hits[0].command.id, CommandId::ThreadCopyLastReply);
+        assert_eq!(copy_hits[0].scope_tag, "Thread");
+        assert_eq!(copy_hits[1].command.id, CommandId::FileCopyLink);
+        assert_eq!(copy_hits[1].scope_tag, "File");
+    }
+
+    #[test]
+    fn thread_commands_map_every_variant_with_valid_labels_and_actions() {
+        const ALL_THREAD_CMDS: [ThreadCommand; 13] = [
+            ThreadCommand::StopGeneration,
+            ThreadCommand::SendQueuedNow,
+            ThreadCommand::JumpToBottom,
+            ThreadCommand::CollapseAllTraces,
+            ThreadCommand::ExpandAllTraces,
+            ThreadCommand::CopyLastReply,
+            ThreadCommand::PreviousTurn,
+            ThreadCommand::NextTurn,
+            ThreadCommand::ApproveRequest,
+            ThreadCommand::DenyRequest,
+            ThreadCommand::OpenSessions,
+            ThreadCommand::ImportLocalArtifacts,
+            ThreadCommand::ToggleAutoAttachEmbeds,
+        ];
+
+        let cmds = thread_commands(&ALL_THREAD_CMDS);
+        assert_eq!(cmds.len(), ALL_THREAD_CMDS.len());
+
+        for (expected, built) in ALL_THREAD_CMDS.iter().copied().zip(cmds.iter()) {
+            let id = command_id_for_thread(expected);
+            assert_eq!(built.id, id);
+            assert_eq!(id.category(), "Thread");
+            assert_eq!(id.thread_command(), Some(expected));
+            assert_eq!(id.title(), expected.label());
+            assert!(!built.label.is_empty());
+            assert_eq!(built.label, expected.label());
+            assert!(built.icon.is_some());
+            assert!(
+                matches!(built.action, Action::ThreadCommand(actual) if actual == expected),
+                "expected Action::ThreadCommand({expected:?}), got {:?}",
+                built.action
+            );
+            assert!(
+                CommandId::ALL.contains(&id),
+                "{id:?} must be listed in CommandId::ALL"
+            );
+        }
+    }
+
+    #[test]
+    fn default_chords_have_no_duplicates_and_valid_egui_keys() {
+        use std::collections::{HashMap, HashSet};
+
+        let mut unique_ids = HashSet::new();
+        let mut seen_chords: HashMap<KeyChord, CommandId> = HashMap::new();
+
+        for id in CommandId::ALL {
+            assert!(
+                unique_ids.insert(id),
+                "duplicate entry in CommandId::ALL: {id:?}"
+            );
+            if let Some(chord) = id.default_chord() {
+                assert!(
+                    chord.egui_key().is_some(),
+                    "default chord for {id:?} has unrecognized egui key {:?}",
+                    chord.key
+                );
+                if let Some(existing) = seen_chords.insert(chord.clone(), id) {
+                    panic!(
+                        "duplicate default chord {:?} shared by {existing:?} and {id:?}",
+                        chord.display_label()
+                    );
+                }
+            }
+        }
     }
 }

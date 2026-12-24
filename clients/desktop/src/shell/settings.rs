@@ -991,7 +991,7 @@ fn page_shortcuts(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
 
     let q = filter.trim().to_ascii_lowercase();
     let keymap = Keymap::with_overrides(&app.settings.keymap);
-    let categories = ["Navigation & App", "Files", "Folder", "View"];
+    let categories = ["Navigation & App", "Files", "Folder", "Thread", "View"];
     let mut any_shown = false;
 
     let is_beta = app.is_beta();

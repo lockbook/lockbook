@@ -1801,6 +1801,22 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 let mut prefs = r.workspace.cfg.get_thread_prefs(doc_id);
                 prefs.auto_attach_embeds = enabled;
                 r.workspace.cfg.set_thread_prefs(doc_id, &prefs);
+                for tab in r.workspace.tabs.values_mut() {
+                    if let Some(thread) = tab.thread_mut() {
+                        if thread.id == doc_id {
+                            thread.set_auto_attach_embeds(enabled);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+        A::ThreadCommand(cmd) => {
+            if let Some(r) = app.session.ready_mut() {
+                if let Some(thread) = r.workspace.current_tab_mut().and_then(|t| t.thread_mut()) {
+                    thread.apply_command(cmd);
+                    ctx.request_repaint();
+                }
             }
         }
         A::SaveAll => {

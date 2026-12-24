@@ -776,8 +776,10 @@ impl ShellApp {
 
         titlebar::show(self, ctx, &t, &ds, &mut queue);
 
-        // Push outer Window & App scope for `⌘K` (always lowest priority after active object/selection).
+        // Push innermost Thread scope when a live thread tab is active, then outer
+        // Window & App scope for `⌘K` (always lowest priority after active object/selection).
         if self.product_open() {
+            self.push_thread_command_scope();
             self.push_app_command_scope();
         }
 
@@ -842,6 +844,27 @@ impl ShellApp {
             toast_left_inset,
             &mut self.queue,
         );
+    }
+
+    fn push_thread_command_scope(&mut self) {
+        if self.workspace_view.is_some() {
+            return;
+        }
+        let Some(available) = self
+            .session
+            .ready()
+            .and_then(|r| r.workspace.current_tab())
+            .and_then(|tab| tab.thread())
+            .map(|thread| thread.available_commands())
+        else {
+            return;
+        };
+        let cmds = commands::thread_commands(&available);
+        self.command_scopes.push_inner(commands::CommandScope {
+            title: "Thread".to_string(),
+            tag: "Thread".to_string(),
+            commands: cmds,
+        });
     }
 
     fn push_app_command_scope(&mut self) {
@@ -1759,6 +1782,37 @@ impl ShellApp {
             let focused_id = ctx.memory(|m| m.focused());
             let text_editing = focused_id.is_some_and(|id| id != sb_focus_id)
                 || (focused_id != Some(sb_focus_id) && ctx.egui_wants_keyboard_input());
+
+            // Active Thread commands: only when no smart view overlays the tab, sidebar
+            // does not own focus, and each command is currently available in the thread.
+            // Bare / shift-only custom chords yield while text input (e.g. composer) is active.
+            if self.workspace_view.is_none() && !self.sidebar_focused {
+                let available_thread_cmds = self
+                    .session
+                    .ready()
+                    .and_then(|r| r.workspace.current_tab())
+                    .and_then(|tab| tab.thread())
+                    .map(|thread| thread.available_commands())
+                    .unwrap_or_default();
+                for cmd in available_thread_cmds {
+                    let cmd_id = commands::command_id_for_thread(cmd);
+                    let Some(chord) = keymap.chord(cmd_id) else {
+                        continue;
+                    };
+                    let safe_in_text = chord.cmd
+                        || chord.alt
+                        || chord.egui_key().is_some_and(|k| {
+                            commands::KeyChord::is_valid_binding(k, egui::Modifiers::NONE)
+                        });
+                    if text_editing && !safe_in_text {
+                        continue;
+                    }
+                    if keymap.consume(ctx, cmd_id) {
+                        self.queue.push(A::ThreadCommand(cmd));
+                        break;
+                    }
+                }
+            }
 
             if !active_targets.is_empty() {
                 let primary = active_targets[0];
