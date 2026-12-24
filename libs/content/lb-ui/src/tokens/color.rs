@@ -499,6 +499,9 @@ pub struct ColorSystem {
     /// Dedicated monochrome accent palette derived strictly from `neutral.scale`.
     pub ink_accent: HuePalette,
     pub hues: [HuePalette; 6],
+    /// Optional custom accent palette derived from an arbitrary OS accent color
+    /// (e.g. macOS System Accent Color).
+    custom_accent: Option<(HuePalette, Option<f32>)>,
 }
 
 impl ColorSystem {
@@ -573,7 +576,7 @@ impl ColorSystem {
             )
         });
 
-        Self { seed, mode, contrast, neutral, ink_accent, hues }
+        Self { seed, mode, contrast, neutral, ink_accent, hues, custom_accent: None }
     }
 
     pub fn with_mode(&self, mode: Mode) -> Self {
@@ -589,6 +592,30 @@ impl ColorSystem {
     pub fn with_accent(&self, accent: Accent) -> Self {
         let mut out = *self;
         out.seed.accent = accent;
+        out.custom_accent = None;
+        out
+    }
+
+    /// Derive an accent palette from an arbitrary sRGB color (e.g. macOS System
+    /// Accent Color). Achromatic colors (such as macOS Graphite) map to `ink_accent`.
+    pub fn with_custom_accent(&self, rgb: Color32) -> Self {
+        let mut out = *self;
+        let lch = srgb_to_oklch(rgb);
+        let custom = if lch.c < 0.02 {
+            (self.ink_accent, None)
+        } else {
+            let canvas_l = srgb_to_oklch(self.neutral.canvas).l;
+            let pal = derive_hue_palette(
+                lch.h,
+                lch.c.clamp(0.08, 0.24),
+                self.mode,
+                self.contrast,
+                self.neutral,
+                canvas_l,
+            );
+            (pal, Some(lch.h))
+        };
+        out.custom_accent = Some(custom);
         out
     }
 
@@ -605,7 +632,9 @@ impl ColorSystem {
     }
 
     pub fn accent(&self) -> HuePalette {
-        self.accent_palette(self.seed.accent)
+        self.custom_accent
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| self.accent_palette(self.seed.accent))
     }
 
     pub fn danger(&self) -> HuePalette {
@@ -621,6 +650,9 @@ impl ColorSystem {
     }
 
     pub fn accent_hue_deg(&self) -> Option<f32> {
+        if let Some((_, deg)) = self.custom_accent {
+            return deg;
+        }
         self.seed.accent.hue().map(|h| self.seed.hues[h.index()])
     }
 

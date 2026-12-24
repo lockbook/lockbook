@@ -12,7 +12,9 @@ pub use color::{
 };
 pub use file_icon::{FileIcon, FileIconTone, paint_file_icon};
 pub use icon::{IconVariant, measure_icon, paint_icon_centered, register_icon_fonts};
-pub use space::{Radii, Space, stable_centered_column_rect, stable_centered_column_x};
+pub use space::{
+    Radii, Space, stable_centered_column_rect, stable_centered_column_x, stable_content_center_x,
+};
 pub use surface::{
     SurfaceGround, contact_shadow, hairline, lerp_color, paint_card, paint_focus_halo,
     tactile_shadow,

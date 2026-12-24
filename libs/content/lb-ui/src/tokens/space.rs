@@ -93,6 +93,16 @@ impl Space {
             Self::S64 => "S64",
         }
     }
+
+    /// Semantic vertical-rhythm aliases.
+    pub const COUPLED: Self = Self::S4;
+    pub const HEADING_AFTER: Self = Self::S8;
+    pub const SIBLING: Self = Self::S12;
+    pub const INSET: Self = Self::S16;
+    pub const GROUP: Self = Self::S24;
+    pub const HEADING_BEFORE: Self = Self::S32;
+    pub const SECTION: Self = Self::S48;
+    pub const PAGE: Self = Self::S64;
 }
 
 /// Locked Soft corner scale (`6 / 8 / 10pt` controls · `12pt` surfaces).
@@ -128,6 +138,13 @@ impl Radii {
     pub fn inner(outer: f32, inset: f32) -> f32 {
         (outer - inset).max(4.0)
     }
+}
+
+/// Canonical horizontal anchor for centered primary content columns: the full
+/// window's horizontal center, so toggling side panels does not shift content
+/// until a panel actually encroaches.
+pub fn stable_content_center_x(ctx: &egui::Context) -> f32 {
+    ctx.content_rect().center().x
 }
 
 /// Compute the horizontal origin for a centered content column of width `col_w`
