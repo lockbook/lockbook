@@ -34,7 +34,10 @@ pub struct LiveState {
 }
 
 struct ActiveDocument {
+    /// set of owners who may access this document
     readers: HashSet<Owner>,
+
+    /// websockets that are watching this session
     members: HashMap<SessionId, Owner>,
     cursors: HashMap<Owner, PublishedCursor>,
 }
@@ -148,26 +151,28 @@ impl LiveState {
         }
     }
 
-    fn set_active(&mut self, db: &ServerV6, id: SessionId, next: Option<Uuid>) -> bool {
-        let Some(session) = self.sessions.get(&id) else { return false };
+    fn try_set_active(
+        &mut self, id: SessionId, next: Option<Uuid>, index: Option<&ServerV6>,
+    ) -> Option<bool> {
+        let Some(session) = self.sessions.get(&id) else { return Some(false) };
         if session.active_doc == next {
-            return true;
+            return Some(true);
         }
         let owner = session.owner;
         let Some(doc) = next else {
             self.leave(id);
-            return true;
+            return Some(true);
         };
         match self.documents.entry(doc) {
             Entry::Occupied(entry) => {
                 if !entry.get().readers.contains(&owner) {
-                    return false;
+                    return Some(false);
                 }
             }
             Entry::Vacant(entry) => {
-                let readers = readers(db, doc);
+                let readers = readers(index?, doc);
                 if !readers.contains(&owner) {
-                    return false;
+                    return Some(false);
                 }
                 entry.insert(ActiveDocument {
                     readers,
@@ -188,7 +193,7 @@ impl LiveState {
         if new_account {
             self.publish_activity(doc);
         }
-        true
+        Some(true)
     }
 
     fn leave(&mut self, id: SessionId) {
@@ -284,7 +289,7 @@ impl LiveState {
         }
     }
 
-    fn next(&mut self, id: SessionId) -> Option<ServerMessage> {
+    fn take_pending_message(&mut self, id: SessionId) -> Option<ServerMessage> {
         let session = self.sessions.get_mut(&id)?;
         let pending = &mut session.pending;
         if std::mem::take(&mut pending.snapshot) {
@@ -340,52 +345,11 @@ impl LiveSession {
 
 impl LiveConnection for Connection {
     async fn send(&mut self, message: ClientMessage) -> ApiResult<LiveRequest> {
-        match message {
-            ClientMessage::SetActiveDocument(next) => {
-                let index = self.index.lock().await;
-                if self
-                    .live
-                    .lock()
-                    .unwrap()
-                    .set_active(&index.schema, self.id, next)
-                {
-                    self.lease = next.map(|_| Instant::now() + LIVE_LEASE);
-                }
-            }
-            ClientMessage::Cursor { doc, encrypted } => {
-                if self.lease.is_some_and(|until| Instant::now() < until) {
-                    self.live.lock().unwrap().cursor(self.id, doc, encrypted);
-                }
-            }
-        }
-        Ok(())
+        self.handle_client_message(message).await
     }
 
     async fn recv(&mut self) -> Option<ServerMessage> {
-        loop {
-            if self.lease.is_some_and(|until| Instant::now() >= until) {
-                self.send(ClientMessage::SetActiveDocument(None))
-                    .await
-                    .ok()?;
-            }
-            {
-                let mut live = self.live.lock().unwrap();
-                let pending = &live.sessions.get(&self.id)?.pending;
-                if pending.changes.len() + pending.activity.len() + pending.revoked.len()
-                    > MAX_PENDING
-                {
-                    return None;
-                }
-                if let Some(message) = live.next(self.id) {
-                    return Some(message);
-                }
-            }
-            if let Some(until) = self.lease {
-                let _ = timeout_at(until, self.wake.notified()).await;
-            } else {
-                self.wake.notified().await;
-            }
-        }
+        self.next_outbound().await
     }
 }
 
@@ -398,6 +362,65 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    async fn handle_client_message(&mut self, message: ClientMessage) -> ApiResult<LiveRequest> {
+        match message {
+            ClientMessage::SetActiveDocument(next) => {
+                let cached = self
+                    .live
+                    .lock()
+                    .unwrap()
+                    .try_set_active(self.id, next, None);
+                let accepted = match cached {
+                    Some(accepted) => accepted,
+                    None => {
+                        let index = self.index.lock().await;
+                        self.live
+                            .lock()
+                            .unwrap()
+                            .try_set_active(self.id, next, Some(&index.schema))
+                            .expect("the index is available")
+                    }
+                };
+                if accepted {
+                    self.lease = next.map(|_| Instant::now() + LIVE_LEASE);
+                }
+            }
+            ClientMessage::Cursor { doc, encrypted } => {
+                if self.lease.is_some_and(|until| Instant::now() < until) {
+                    self.live.lock().unwrap().cursor(self.id, doc, encrypted);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_outbound(&mut self) -> Option<ServerMessage> {
+        loop {
+            if self.lease.is_some_and(|until| Instant::now() >= until) {
+                self.handle_client_message(ClientMessage::SetActiveDocument(None))
+                    .await
+                    .ok()?;
+            }
+            {
+                let mut live = self.live.lock().unwrap();
+                let pending = &live.sessions.get(&self.id)?.pending;
+                if pending.changes.len() + pending.activity.len() + pending.revoked.len()
+                    > MAX_PENDING
+                {
+                    return None;
+                }
+                if let Some(message) = live.take_pending_message(self.id) {
+                    return Some(message);
+                }
+            }
+            if let Some(until) = self.lease {
+                let _ = timeout_at(until, self.wake.notified()).await;
+            } else {
+                self.wake.notified().await;
+            }
+        }
+    }
+
     pub(crate) async fn serve(mut self, mut socket: WebSocket) {
         let mut heartbeat = interval(HEARTBEAT);
         let mut last_read = Instant::now();
@@ -411,10 +434,10 @@ impl Connection {
                     }
                     if !frame.is_binary() { break }
                     let Ok(message) = bincode::deserialize(frame.as_bytes()) else { break };
-                    if self.send(message).await.is_err() { break }
+                    if self.handle_client_message(message).await.is_err() { break }
                     continue;
                 }
-                message = self.recv() => {
+                message = self.next_outbound() => {
                     let Some(message) = message else { break };
                     let Ok(bytes) = bincode::serialize(&message) else { break };
                     Message::binary(bytes)
@@ -429,7 +452,9 @@ impl Connection {
             }
         }
         if self.lease.is_some() {
-            let _ = self.send(ClientMessage::SetActiveDocument(None)).await;
+            let _ = self
+                .handle_client_message(ClientMessage::SetActiveDocument(None))
+                .await;
         }
     }
 }

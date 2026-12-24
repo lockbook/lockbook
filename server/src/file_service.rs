@@ -181,7 +181,7 @@ where
         db.last_seen.insert(req_owner, get_time().0 as u64)?;
 
         let changes_access = |diff| !matches!(diff, Diff::New | Diff::Name | Diff::Hmac);
-        let live = updates
+        let notify_live = updates
             .iter()
             .any(|update| {
                 update.diff().into_iter().any(changes_access)
@@ -192,7 +192,7 @@ where
             })
             .then(|| self.live.lock().unwrap());
         tx.end()?;
-        if let Some(mut live) = live {
+        if let Some(mut live) = notify_live {
             live.revalidate(&lock.schema);
         }
 

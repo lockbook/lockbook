@@ -325,6 +325,29 @@ async fn an_unreadable_target_and_invalid_or_stale_cursors_are_ignored() {
 }
 
 #[tokio::test]
+async fn focus_only_waits_for_the_index_when_the_document_is_inactive() {
+    let lb = isolated_client().await;
+    let doc = create_v3_document(&lb).await;
+    let mut first = connect(&lb).await;
+    let mut second = connect(&lb).await;
+    focus(&mut first, Some(doc)).await;
+    assert_eq!(next(&mut first).await, activity(doc, vec![owner(&lb)]));
+
+    let index = lb.client.index_db.lock().await;
+    assert!(focus(&mut first, Some(doc)).now_or_never().is_some());
+    assert!(focus(&mut second, Some(doc)).now_or_never().is_some());
+    assert!(focus(&mut first, None).now_or_never().is_some());
+    assert!(first.recv().now_or_never().is_none());
+    assert!(focus(&mut second, None).now_or_never().is_some());
+    assert_eq!(next(&mut first).await, activity(doc, vec![]));
+    assert!(focus(&mut first, Some(doc)).now_or_never().is_none());
+    drop(index);
+
+    focus(&mut first, Some(doc)).await;
+    assert_eq!(next(&mut first).await, activity(doc, vec![owner(&lb)]));
+}
+
+#[tokio::test]
 async fn a_hundred_accounts_exchange_only_the_latest_cursors_while_the_index_is_locked() {
     let mut clients = vec![isolated_client().await];
     let doc = create_v3_document(&clients[0]).await;
