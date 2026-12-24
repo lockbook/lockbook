@@ -4968,6 +4968,7 @@ impl Turn<'_> {
     fn markdown_prose(
         &self, ui: &mut Ui, reader: &mut MdEdit, id: Id, text: &str, top: f32,
     ) -> Rect {
+        reader.renderer.dark_mode = ui.style().visuals.dark_mode;
         if reader.renderer.buffer.current.text != text {
             let selection = reader.renderer.buffer.current.selection;
             let grown = text.starts_with(reader.renderer.buffer.current.text.as_str());
@@ -5420,8 +5421,12 @@ impl Turn<'_> {
             }
             _ => None,
         };
+        // Never `.round()` screen-space `y` back into the running layout cursor:
+        // ScrollArea rounds `origin` to physical pixels (`0.5pt` at 2x Retina), so
+        // snapping `y` to whole points feeds back into `content_size` + `stick_to_bottom`
+        // as a permanent ±1pt (2px) frame-to-frame bounce.
         let copy = Rect::from_min_size(
-            pos2(plate.left().round(), (y + MESSAGE_ACTION_GAP).round()),
+            pos2(plate.left(), y + MESSAGE_ACTION_GAP),
             egui::Vec2::splat(action_size),
         );
         let pencil = copy.translate(vec2(action_size, 0.0));

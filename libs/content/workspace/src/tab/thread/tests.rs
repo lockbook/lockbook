@@ -3695,3 +3695,145 @@ fn worktree_creation_builds_dedicated_worktree_under_lockbook_worktrees() {
     }
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+fn offline_test_lb() -> lb_rs::blocking::Lb {
+    let lb = crate::test_utils::in_memory_core();
+    let core = lb.async_lb().clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use lb_rs::model::file_like::FileLike;
+        let mut tx = core.begin_tx().await;
+        let db = tx.db();
+        let account = lb_rs::model::account::Account {
+            username: format!("ws{}", Uuid::new_v4().simple())
+                .chars()
+                .take(24)
+                .collect(),
+            api_url: "http://127.0.0.1:1".into(),
+            private_key: lb_rs::model::pubkey::generate_key(),
+        };
+        let root = lb_rs::model::meta::Meta::create_root(&account, &core.entropy)
+            .unwrap()
+            .sign_with(&account)
+            .unwrap();
+        let root_id = *root.id();
+        db.account.replace(account.clone()).unwrap();
+        db.base_metadata.insert(root_id, root).unwrap();
+        db.last_synced.replace(0).unwrap();
+        db.root.replace(root_id).unwrap();
+        db.pub_key_lookup
+            .insert(
+                lb_rs::model::file_metadata::Owner(account.public_key()),
+                account.username.clone(),
+            )
+            .unwrap();
+        core.keychain.cache_account(account).await.unwrap();
+        tx.end();
+    });
+    lb
+}
+
+#[test]
+fn thread_content_column_does_not_bounce_vertically_when_following_bottom() {
+    let lb = offline_test_lb();
+    let now = chrono::Local::now().timestamp_millis();
+    let mut lines = vec![line(
+        now - 100_000,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "s".into(), cwd: DIR.into() },
+    )];
+    // Build a multi-turn transcript with headings, lists, code blocks, tools, and a running turn.
+    for i in 0..15 {
+        let turn = Uuid::new_v4();
+        let ts = now - (15 - i) * 5_000;
+        let prompt = if i % 3 == 0 {
+            format!("Turn {i}: can we check the layout across multiple lines of text so the bubble wraps nicely?")
+        } else {
+            format!("Turn {i}: quick follow up")
+        };
+        lines.push(line(ts, "travis", ask(turn, &prompt)));
+        lines.push(line(ts + 100, "travis", Body::Delivered { turn }));
+        lines.push(line(
+            ts + 200,
+            "travis",
+            Body::Item {
+                turn,
+                agent: None,
+                item: call(&format!("c{i}"), "Read", "libs/content/workspace/src/tab/thread/view.rs"),
+            },
+        ));
+        lines.push(line(
+            ts + 300,
+            "travis",
+            Body::Item { turn, agent: None, item: result(&format!("c{i}"), Detail::None) },
+        ));
+        lines.push(line(
+            ts + 400,
+            "travis",
+            Body::Item {
+                turn,
+                agent: None,
+                item: said(&format!(
+                    "### Answer {i}\n\nHere is a paragraph with `inline code` and a bullet list:\n\n- First item\n- Second item\n\n```rust\nlet x = {i};\n```"
+                )),
+            },
+        ));
+        if i < 14 {
+            lines.push(line(
+                ts + 500,
+                "travis",
+                Body::End { turn, outcome: Outcome::Done, detail: None },
+            ));
+        }
+    }
+    let mut buf = Buffer::default();
+    for l in lines {
+        buf.push(l);
+    }
+
+    let mut t = TestWs::on(&lb);
+    let id = t.doc("bounce.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+
+    use crate::theme::palette_v2::{Mode, Theme, ThemeExt as _};
+    for dark in [false, true] {
+        t.ctx.set_lb_theme(Theme::default(if dark { Mode::Dark } else { Mode::Light }));
+        for (ppp, height) in [
+            (2.0_f32, 737.0_f32),
+            (2.0, 800.0),
+            (2.0, 741.5),
+            (1.5, 737.3),
+            (1.0, 737.0),
+        ] {
+            t.size = egui::vec2(1000.0, height);
+            t.ctx.set_pixels_per_point(ppp);
+            // Settle initial open/resize frames (frame 1 measures, frame 2 sticks to bottom).
+            for _ in 0..4 {
+                t.frame();
+            }
+            let mut samples = Vec::new();
+            for f in 0..12 {
+                t.frame();
+                let chat = thread(&mut t);
+                let first = chat.rows.first().unwrap().area;
+                let last = chat.rows.last().unwrap().area;
+                samples.push((f, chat.last_scroll_offset, first.top(), last.top(), last.bottom()));
+            }
+            let base = samples[0];
+            for s in &samples[1..] {
+                let d_off = (s.1 - base.1).abs();
+                let d_first = (s.2 - base.2).abs();
+                let d_last_top = (s.3 - base.3).abs();
+                let d_last_bot = (s.4 - base.4).abs();
+                assert!(
+                    d_off < 0.01 && d_first < 0.01 && d_last_top < 0.01 && d_last_bot < 0.01,
+                    "vertical bounce detected (dark={dark}, ppp={ppp}, h={height}): samples={samples:#?}"
+                );
+            }
+        }
+    }
+}
