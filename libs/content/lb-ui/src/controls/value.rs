@@ -146,7 +146,7 @@ pub mod switch {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub toggled: bool,
         pub next_on: bool,
@@ -472,7 +472,7 @@ pub mod segmented {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub changed: bool,
         pub selected: usize,
@@ -883,7 +883,7 @@ pub mod slider {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub changed: bool,
         pub selected: usize,
@@ -1396,7 +1396,7 @@ pub mod chip {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub clicked: bool,
         pub dismissed: bool,
@@ -1725,7 +1725,7 @@ pub mod keycap {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub clicked: bool,
         pub pressed_down: bool,

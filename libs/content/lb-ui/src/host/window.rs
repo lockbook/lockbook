@@ -125,7 +125,7 @@ impl<A: ThreePhaseApp + 'static> ApplicationHandler<UserEvent> for WindowHost<A>
             &window,
             Some(scale),
             window.theme(),
-            None,
+            Some(renderer.max_texture_side()),
         );
 
         self.state = Some(HostState {
@@ -244,6 +244,9 @@ impl<A: ThreePhaseApp> HostState<A> {
                 *kb_focus_visible = frame_input.keyboard_focus_visible;
                 let eff = app.handle_input(last_layout.as_ref(), &frame_input);
                 *last_cursor = eff.cursor;
+                if let Some(text) = &eff.clipboard_copy {
+                    ctx.copy_text(text.clone());
+                }
                 (eff, t0.elapsed().as_micros() as u32)
             } else {
                 (FrameEffects::default(), 0)

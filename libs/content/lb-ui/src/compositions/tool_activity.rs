@@ -234,7 +234,7 @@ impl State {
 }
 
 /// Per-frame interaction output from [`handle_input`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub turn_toggled: bool,
     pub batch_toggled: bool,

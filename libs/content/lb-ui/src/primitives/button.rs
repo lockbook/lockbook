@@ -367,7 +367,7 @@ impl State {
 }
 
 /// Output emitted by [`handle_input`] / [`handle_input_focused`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Output {
     pub clicked: bool,
     /// True on the frame the primary pointer pressed down inside this button.
@@ -988,7 +988,7 @@ pub mod split {
     }
 
     /// Output emitted by [`handle_input`] / [`handle_input_focused`].
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Debug, Default)]
     pub struct Output {
         pub main_clicked: bool,
         pub menu_clicked: bool,

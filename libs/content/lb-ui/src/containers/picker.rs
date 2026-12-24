@@ -469,7 +469,7 @@ pub mod select {
     }
 
     /// Output emitted by [`handle_input`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub selected_id: Option<usize>,
         pub slider_selected: Option<usize>,
@@ -1410,7 +1410,7 @@ pub mod combobox {
     }
 
     /// Output emitted by [`handle_input`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub activated: Option<usize>,
         pub query_changed: bool,
@@ -1898,7 +1898,7 @@ pub mod inline {
     }
 
     /// Output emitted by [`handle_input`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub accepted: Option<usize>,
         pub dismissed: bool,

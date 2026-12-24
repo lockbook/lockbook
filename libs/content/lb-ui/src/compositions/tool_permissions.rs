@@ -332,7 +332,7 @@ impl State {
 }
 
 /// Per-frame output from [`handle_input`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     /// `(function_id, new_policy)` when a single function's 3-way control changed.
     pub changed_function: Option<(usize, Policy)>,

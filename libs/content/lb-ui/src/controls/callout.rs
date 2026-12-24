@@ -107,7 +107,7 @@ pub mod callout {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub action_clicked: bool,
         pub effects: FrameEffects,
@@ -376,7 +376,7 @@ pub mod callout {
             }
         }
 
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
         pub struct Output {
             pub action_clicked: bool,
             pub effects: FrameEffects,
@@ -677,7 +677,7 @@ pub mod toast {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub action_clicked: bool,
         pub dismissed: bool,
@@ -1029,7 +1029,7 @@ pub mod property_sheet {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub copied_index: Option<usize>,
         pub hovered_index: Option<usize>,

@@ -152,7 +152,7 @@ impl State {
 }
 
 /// Per-frame output from [`handle_input`] / [`handle_input_focused`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub toggled: bool,
     pub next_open: bool,

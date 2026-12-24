@@ -167,7 +167,7 @@ impl State {
 }
 
 /// Output emitted by [`handle_input`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
     pub scrolled: bool,
     pub offset: f32,

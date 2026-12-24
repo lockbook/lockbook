@@ -355,7 +355,7 @@ impl State {
 }
 
 /// Output emitted by [`handle_input`] / [`handle_input_focused`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     /// True on the frame the user toggled this checkbox via click or keyboard.
     pub toggled: bool,

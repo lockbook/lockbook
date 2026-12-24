@@ -294,7 +294,7 @@ pub mod popover {
     }
 
     /// Output emitted by [`handle_input`] / [`handle_input_with_extra_rects`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub dismissed: bool,
         pub occludes_pointer: bool,
@@ -958,7 +958,7 @@ pub mod option_list {
     }
 
     /// Output emitted by [`handle_input`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Output {
         /// Item `id` activated via click or `Enter`/`Tab`.
         pub activated: Option<usize>,
@@ -1967,7 +1967,7 @@ pub mod dialog {
     }
 
     /// Output emitted by [`handle_input`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub confirmed: bool,
         pub cancelled: bool,
@@ -2368,7 +2368,7 @@ pub mod tooltip {
     }
 
     /// Output emitted by [`handle_input`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Output {
         pub showing: bool,
         pub effects: FrameEffects,

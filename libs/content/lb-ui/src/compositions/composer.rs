@@ -170,7 +170,7 @@ impl State {
 }
 
 /// Events emitted by [`handle_input`] on a single frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub selected_model: Option<usize>,
     pub selected_effort: Option<usize>,

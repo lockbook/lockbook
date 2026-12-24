@@ -48,7 +48,7 @@ pub struct Interact {
 }
 
 /// Output of one frame's [`Interact::handle_input`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Output {
     /// True on the frame a captured primary pointer released inside `rect`.
     pub clicked: bool,
