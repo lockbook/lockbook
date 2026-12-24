@@ -1,7 +1,5 @@
 use std::future::Future;
 
-use futures::Stream;
-
 use crate::io::network::ApiError;
 use crate::model::account::Account;
 use crate::model::api::*;
@@ -31,6 +29,14 @@ impl<T: Sync> MaybeSync for T {}
 pub trait MaybeSync {}
 #[cfg(target_family = "wasm")]
 impl<T> MaybeSync for T {}
+
+#[cfg(not(target_family = "wasm"))]
+pub trait LiveConnection: Send {
+    fn send(
+        &mut self, message: ClientMessage,
+    ) -> impl Future<Output = ApiResult<LiveRequest>> + Send;
+    fn recv(&mut self) -> impl Future<Output = Option<ServerMessage>> + Send;
+}
 
 /// Lockbook's server as lb-rs reaches it: one method per [Request] in [crate::model::api].
 pub trait Server: Clone + MaybeSend + MaybeSync + 'static {
@@ -78,11 +84,10 @@ pub trait Server: Clone + MaybeSend + MaybeSync + 'static {
         &self, account: &Account, request: GetDocLogRequest,
     ) -> impl Future<Output = ApiResult<GetDocLogRequest>> + MaybeSend;
 
-    fn doc_events(
+    #[cfg(not(target_family = "wasm"))]
+    fn live(
         &self, account: &Account,
-    ) -> impl Future<
-        Output = Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>>,
-    > + MaybeSend;
+    ) -> impl Future<Output = Result<impl LiveConnection, ApiError<DocLogError>>> + Send;
 
     fn get_public_key(
         &self, account: &Account, request: GetPublicKeyRequest,

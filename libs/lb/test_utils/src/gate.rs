@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::Stream;
 use lb_rs::io::docs::{DocumentStore, LocalDocuments, PendingDocument};
 use lb_rs::io::network::ApiError;
-use lb_rs::io::server::{ApiResult, MaybeSend, Server};
+use lb_rs::io::server::{ApiResult, LiveConnection, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
@@ -195,9 +194,7 @@ impl<S: Server> Server for GatedServer<S> {
         delete_sub_account: DeleteSubAccountRequest,
     }
 
-    async fn doc_events(
-        &self, account: &Account,
-    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
-        self.server.doc_events(account).await
+    async fn live(&self, account: &Account) -> Result<impl LiveConnection, ApiError<DocLogError>> {
+        self.server.live(account).await
     }
 }

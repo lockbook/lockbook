@@ -88,6 +88,10 @@ pub enum FileColor {
 }
 
 impl Meta {
+    pub fn is_v3_document(&self) -> bool {
+        matches!(self, Self::V3 { file_type: FileType::Document, .. })
+    }
+
     pub fn create_root(account: &Account, entropy: &Entropy) -> LbResult<Self> {
         let id = entropy.id();
         let key = entropy.key();
