@@ -5129,3 +5129,423 @@ fn cancel_integrity_and_live_thinking_isolation_in_real_thread_ui() {
     assert!(thread(&mut t).prefs.auto_attach_embeds);
     assert!(thread(&mut t).machine.capabilities().auto_attach_embeds);
 }
+
+#[derive(Clone, Debug)]
+enum UiPropStep {
+    ToggleFold(usize),
+    ScrollUp(u16),
+    ScrollDown(u16),
+    StreamThinking { turn_idx: usize, len: u8 },
+    StreamAnswer { turn_idx: usize, len: u8 },
+    StreamClear,
+    ReloadAddTool(usize),
+    ReloadEndTurn { turn_idx: usize, outcome_idx: u8 },
+    ReloadAddTurn,
+    Command(u8),
+}
+
+#[test]
+fn thread_ui_multiframe_prop_invariants_with_shrinking() {
+    use crate::test_utils::{byte_source::ByteSource, prop};
+    use lb_ui::compositions::thread::machine::ThreadCommand;
+
+    let parse = |bytes: &[u8]| -> Vec<UiPropStep> {
+        let mut src = ByteSource::new(bytes);
+        let n = 4 + src.draw(14);
+        let mut steps = Vec::with_capacity(n);
+        for _ in 0..n {
+            let step = match src.draw(10) {
+                0 => UiPropStep::ToggleFold(src.draw(8)),
+                1 => UiPropStep::ScrollUp(40 + src.draw(180) as u16),
+                2 => UiPropStep::ScrollDown(40 + src.draw(180) as u16),
+                3 => UiPropStep::StreamThinking {
+                    turn_idx: src.draw(8),
+                    len: 1 + src.draw(6) as u8,
+                },
+                4 => UiPropStep::StreamAnswer {
+                    turn_idx: src.draw(8),
+                    len: 1 + src.draw(6) as u8,
+                },
+                5 => UiPropStep::StreamClear,
+                6 => UiPropStep::ReloadAddTool(src.draw(8)),
+                7 => UiPropStep::ReloadEndTurn {
+                    turn_idx: src.draw(8),
+                    outcome_idx: src.draw(4) as u8,
+                },
+                8 => UiPropStep::ReloadAddTurn,
+                _ => UiPropStep::Command(src.draw(7) as u8),
+            };
+            steps.push(step);
+        }
+        steps
+    };
+
+    let check = |steps: &[UiPropStep]| -> Result<(), String> {
+        let lb = offline_test_lb();
+        let now = chrono::Local::now().timestamp_millis();
+        let mut buf = Buffer::default();
+        buf.push(line(
+            now - 60_000,
+            "travis",
+            Body::Session { harness: "claude_code".into(), native: "s1".into(), cwd: DIR.into() },
+        ));
+        // Seed 3 turns: settled Done, cancelled Stopped (empty answer + work), and active Running.
+        let t1 = Uuid::new_v4();
+        buf.push(line(now - 50_000, "travis", ask(t1, "Audit thread rendering pipeline")));
+        buf.push(line(now - 49_500, "travis", Body::Delivered { turn: t1 }));
+        buf.push(line(
+            now - 49_000,
+            "travis",
+            Body::Item { turn: t1, agent: None, item: call("c1", "Read", "surface.rs") },
+        ));
+        buf.push(line(
+            now - 48_500,
+            "travis",
+            Body::Item { turn: t1, agent: None, item: result("c1", Detail::None) },
+        ));
+        buf.push(line(
+            now - 48_000,
+            "travis",
+            Body::Item {
+                turn: t1,
+                agent: None,
+                item: said("Audited 3-phase layout, measurement caches, and culling."),
+            },
+        ));
+        buf.push(line(now - 47_500, "travis", Body::End { turn: t1, outcome: Outcome::Done, detail: None }));
+
+        let t2 = Uuid::new_v4();
+        buf.push(line(now - 40_000, "travis", ask(t2, "Cancelled investigation turn")));
+        buf.push(line(now - 39_500, "travis", Body::Delivered { turn: t2 }));
+        buf.push(line(
+            now - 39_000,
+            "travis",
+            Body::Item { turn: t2, agent: None, item: call("c2", "Grep", "lingering") },
+        ));
+        buf.push(line(
+            now - 38_500,
+            "travis",
+            Body::Item { turn: t2, agent: None, item: result("c2", Detail::None) },
+        ));
+        buf.push(line(
+            now - 38_000,
+            "travis",
+            Body::End { turn: t2, outcome: Outcome::Stopped, detail: None },
+        ));
+
+        let t3 = Uuid::new_v4();
+        buf.push(line(now - 30_000, "travis", ask(t3, "Live running turn")));
+        buf.push(line(now - 29_500, "travis", Body::Delivered { turn: t3 }));
+        buf.push(line(
+            now - 29_000,
+            "travis",
+            Body::Item { turn: t3, agent: None, item: call("c3", "Read", "machine.rs") },
+        ));
+        buf.push(line(
+            now - 28_500,
+            "travis",
+            Body::Item { turn: t3, agent: None, item: result("c3", Detail::None) },
+        ));
+        buf.push(line(
+            now - 28_000,
+            "travis",
+            Body::Item { turn: t3, agent: None, item: said("Preliminary settled answer.") },
+        ));
+
+        let mut t = TestWs::on(&lb);
+        t.size = egui::vec2(1024.0, 540.0);
+        let id = t.doc("ui_prop.thread", std::str::from_utf8(&buf.serialize()).unwrap());
+        t.ws.open_file(id, true, true);
+        t.idle(id);
+        t.frame();
+        t.frame();
+
+        let mut ts = now - 20_000;
+        let mut tool_seq = 10usize;
+        let center = pos2(t.size.x / 2.0, t.size.y / 2.0);
+
+        for (step_idx, step) in steps.iter().enumerate() {
+            ts += 100;
+            let (was_pinned, prev_folds): (bool, Vec<(Uuid, bool)>) = {
+                let chat = thread(&mut t);
+                (
+                    chat.machine.is_pinned(),
+                    chat.rows
+                        .iter()
+                        .map(|r| (r.view.id, chat.machine.is_trace_open(r.view.id.into_bytes())))
+                        .collect(),
+                )
+            };
+
+            let mut check_free_preserved = false;
+            let mut toggled_target: Option<Uuid> = None;
+
+            match *step {
+                UiPropStep::ToggleFold(raw_i) => {
+                    let target = {
+                        let chat = thread(&mut t);
+                        chat.rows[raw_i % chat.rows.len()].view.id
+                    };
+                    toggled_target = Some(target);
+                    check_free_preserved = true;
+                    thread(&mut t).apply_machine(machine::Action::ToggleFold(target.into_bytes()));
+                    t.frame();
+                }
+                UiPropStep::ScrollUp(px) => {
+                    t.frame_with(vec![egui::Event::PointerMoved(center)]);
+                    t.frame_with(vec![egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, f32::from(px)),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Trackpad,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                    for _ in 0..16 {
+                        t.frame();
+                        if t.ctx.input(|i| i.smooth_scroll_delta.length_sq() <= 1e-4) {
+                            break;
+                        }
+                    }
+                    // Scroll MUST never change any turn's fold state!
+                    let chat = thread(&mut t);
+                    for &(tid, was_open) in &prev_folds {
+                        let now_open = chat.machine.is_trace_open(tid.into_bytes());
+                        if now_open != was_open {
+                            return Err(format!(
+                                "step {step_idx} ScrollUp changed fold of {tid}: {was_open} -> {now_open}"
+                            ));
+                        }
+                    }
+                }
+                UiPropStep::ScrollDown(px) => {
+                    t.frame_with(vec![egui::Event::PointerMoved(center)]);
+                    t.frame_with(vec![egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -f32::from(px)),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Trackpad,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                    for _ in 0..16 {
+                        t.frame();
+                        if t.ctx.input(|i| i.smooth_scroll_delta.length_sq() <= 1e-4) {
+                            break;
+                        }
+                    }
+                    let chat = thread(&mut t);
+                    for &(tid, was_open) in &prev_folds {
+                        let now_open = chat.machine.is_trace_open(tid.into_bytes());
+                        if now_open != was_open {
+                            return Err(format!(
+                                "step {step_idx} ScrollDown changed fold of {tid}: {was_open} -> {now_open}"
+                            ));
+                        }
+                    }
+                }
+                UiPropStep::StreamThinking { turn_idx, len } => {
+                    check_free_preserved = true;
+                    let target = {
+                        let chat = thread(&mut t);
+                        chat.rows[turn_idx % chat.rows.len()].view.id
+                    };
+                    thread(&mut t).writing = Some(Writing {
+                        turn: target,
+                        thinking: true,
+                        text: "Thinking step.\n".repeat(usize::from(len)),
+                        done: false,
+                    });
+                    t.frame();
+                    // Live Thinking must NEVER allocate or show remark on that turn.
+                    let chat = thread(&mut t);
+                    if let Some(row) = chat.rows.iter().find(|r| r.view.id == target) {
+                        if chat
+                            .machine
+                            .should_demote_answer_to_remark(target.into_bytes(), !row.view.answer.is_empty())
+                        {
+                            return Err(format!(
+                                "step {step_idx} StreamThinking demoted settled answer into remark"
+                            ));
+                        }
+                    }
+                }
+                UiPropStep::StreamAnswer { turn_idx, len } => {
+                    check_free_preserved = true;
+                    let target = {
+                        let chat = thread(&mut t);
+                        chat.rows[turn_idx % chat.rows.len()].view.id
+                    };
+                    thread(&mut t).writing = Some(Writing {
+                        turn: target,
+                        thinking: false,
+                        text: "Streaming answer paragraph.\n\n".repeat(usize::from(len)),
+                        done: false,
+                    });
+                    t.frame();
+                }
+                UiPropStep::StreamClear => {
+                    check_free_preserved = true;
+                    thread(&mut t).writing = None;
+                    t.frame();
+                }
+                UiPropStep::ReloadAddTool(raw_i) => {
+                    check_free_preserved = true;
+                    let mut next_buf = thread(&mut t).buffer.clone();
+                    let target = {
+                        let chat = thread(&mut t);
+                        chat.rows[raw_i % chat.rows.len()].view.id
+                    };
+                    tool_seq += 1;
+                    let cid = format!("c{tool_seq}");
+                    next_buf.push(line(
+                        ts,
+                        "travis",
+                        Body::Item { turn: target, agent: None, item: call(&cid, "Read", "lib.rs") },
+                    ));
+                    next_buf.push(line(
+                        ts + 10,
+                        "travis",
+                        Body::Item { turn: target, agent: None, item: result(&cid, Detail::None) },
+                    ));
+                    thread(&mut t).reload(&next_buf.serialize());
+                    t.frame();
+                }
+                UiPropStep::ReloadEndTurn { turn_idx, outcome_idx } => {
+                    check_free_preserved = true;
+                    let mut next_buf = thread(&mut t).buffer.clone();
+                    let (target, already_ended) = {
+                        let chat = thread(&mut t);
+                        let r = &chat.rows[turn_idx % chat.rows.len()];
+                        (r.view.id, r.view.ended.is_some())
+                    };
+                    if !already_ended {
+                        let outcome = match outcome_idx {
+                            0 => Outcome::Done,
+                            1 => Outcome::Stopped,
+                            2 => Outcome::Failed,
+                            _ => Outcome::Lost,
+                        };
+                        next_buf.push(line(ts, "travis", Body::End { turn: target, outcome, detail: None }));
+                        thread(&mut t).reload(&next_buf.serialize());
+                        t.frame();
+                    }
+                }
+                UiPropStep::ReloadAddTurn => {
+                    check_free_preserved = true;
+                    let mut next_buf = thread(&mut t).buffer.clone();
+                    if thread(&mut t).rows.len() < 7 {
+                        let nt = Uuid::new_v4();
+                        next_buf.push(line(ts, "travis", ask(nt, "Follow-up question")));
+                        next_buf.push(line(ts + 10, "travis", Body::Delivered { turn: nt }));
+                        next_buf.push(line(
+                            ts + 20,
+                            "travis",
+                            Body::Item {
+                                turn: nt,
+                                agent: None,
+                                item: said("Follow-up response text."),
+                            },
+                        ));
+                        thread(&mut t).reload(&next_buf.serialize());
+                        t.frame();
+                    }
+                }
+                UiPropStep::Command(c) => {
+                    let cmd = match c {
+                        0 => ThreadCommand::JumpToBottom,
+                        1 => ThreadCommand::CollapseAllTraces,
+                        2 => ThreadCommand::ExpandAllTraces,
+                        3 => ThreadCommand::StopGeneration,
+                        4 => ThreadCommand::PreviousTurn,
+                        5 => ThreadCommand::NextTurn,
+                        _ => ThreadCommand::ToggleAutoAttachEmbeds,
+                    };
+                    if matches!(
+                        cmd,
+                        ThreadCommand::CollapseAllTraces
+                            | ThreadCommand::ExpandAllTraces
+                            | ThreadCommand::StopGeneration
+                            | ThreadCommand::ToggleAutoAttachEmbeds
+                    ) {
+                        check_free_preserved = true;
+                    }
+                    thread(&mut t).apply_command(cmd);
+                    t.frame();
+                }
+            }
+
+            // Verify invariants on the real Thread UI after every step!
+            let chat = thread(&mut t);
+            if let Some(target) = toggled_target {
+                for &(tid, was_open) in &prev_folds {
+                    let now_open = chat.machine.is_trace_open(tid.into_bytes());
+                    if tid == target && now_open == was_open {
+                        return Err(format!("step {step_idx}: ToggleFold({tid}) did not flip"));
+                    }
+                    if tid != target && now_open != was_open {
+                        return Err(format!(
+                            "step {step_idx}: ToggleFold({target}) leaked into {tid}"
+                        ));
+                    }
+                }
+            }
+            if check_free_preserved && !was_pinned && chat.machine.is_pinned() {
+                return Err(format!(
+                    "step {step_idx} ({step:?}) snapped Free -> Pinned"
+                ));
+            }
+            if chat.following != chat.machine.is_pinned() {
+                return Err(format!(
+                    "step {step_idx}: Thread.following ({}) diverged from machine.is_pinned ({})",
+                    chat.following,
+                    chat.machine.is_pinned()
+                ));
+            }
+            // Non-overlapping strictly ordered row areas.
+            for pair in chat.rows.windows(2) {
+                let a = pair[0].area;
+                let b = pair[1].area;
+                if a.is_positive() && b.is_positive() && b.top() < a.bottom() - 0.5 {
+                    return Err(format!(
+                        "step {step_idx}: overlapping row areas {a:?} and {b:?}"
+                    ));
+                }
+            }
+        }
+
+        // Drain any trailing egui `smooth_scroll_delta` decay from prior MouseWheel events,
+        // then assert 5 consecutive idle frames have zero scroll & row.area drift.
+        for _ in 0..16 {
+            t.frame();
+            if t.ctx.input(|i| i.smooth_scroll_delta.length_sq() <= 1e-4) {
+                break;
+            }
+        }
+        t.frame();
+        let snap_scroll = thread(&mut t).last_scroll_offset;
+        let snap_areas: Vec<Rect> = thread(&mut t).rows.iter().map(|r| r.area).collect();
+        for idle_f in 0..5 {
+            t.frame();
+            let after_scroll = thread(&mut t).last_scroll_offset;
+            let after_areas: Vec<Rect> = thread(&mut t).rows.iter().map(|r| r.area).collect();
+            if (snap_scroll - after_scroll).abs() > 0.5 {
+                return Err(format!(
+                    "idle frame {idle_f} scroll drift: {snap_scroll} -> {after_scroll}"
+                ));
+            }
+            for (i, (a, b)) in snap_areas.iter().zip(&after_areas).enumerate() {
+                if (a.top() - b.top()).abs() > 0.5 || (a.bottom() - b.bottom()).abs() > 0.5 {
+                    return Err(format!(
+                        "idle frame {idle_f} row[{i}] drift: {a:?} -> {b:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let seed_count = std::env::var("THREAD_UI_PROP_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(48);
+    prop::run(seed_count, 96, |bytes| check(&parse(bytes)), |bytes| format!("{:?}", parse(bytes)));
+}
