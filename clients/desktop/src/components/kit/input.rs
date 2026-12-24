@@ -404,6 +404,7 @@ pub(crate) fn layout_and_paint_text_input(
 
     if let Some(ime) = text_input::ime_output(st, props, &lay) {
         ui.output_mut(|o| o.ime = Some(ime));
+        text_input::publish_ime_snapshot(ui.ctx(), st, props);
     }
 
     let cur_pass = ui.ctx().cumulative_pass_nr();

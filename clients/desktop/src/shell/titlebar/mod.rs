@@ -19,8 +19,10 @@ mod windows;
 
 pub use metrics::{
     HEADER_CENTER, HEADER_H, TOGGLE_X, controls_right, tab_drag_gap, tab_left_inset,
-    tab_right_inset, toolbar_cluster_w, toolbar_origin_x,
+    tab_right_inset, toggle_x, toolbar_cluster_w, toolbar_origin_x,
 };
+#[cfg(target_os = "macos")]
+pub use metrics::set_macos_fullscreen;
 
 #[cfg(not(target_os = "macos"))]
 use egui::Sense;

@@ -395,7 +395,8 @@ fn push_editor_accent_theme(
         Some(c) => saved.with_accent(ds::palette_from_file_color(c)),
         None => saved,
     };
-    let is_ink = content_ds.cs.seed.accent == ds::kit::color::Accent::Ink
+    let is_ink = (content_ds.cs.custom_accent.is_none()
+        && content_ds.cs.seed.accent == ds::kit::color::Accent::Ink)
         || matches!(themed.accent_hue, Palette::Black | Palette::White);
     if is_ink {
         themed.accent_hue = match themed.current {

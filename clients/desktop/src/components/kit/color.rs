@@ -353,6 +353,8 @@ pub struct ColorSystem {
     /// Quiet caption/eyebrow ink (`Lc ~44` Dark, `Lc ~72` / WCAG AA `>= 4.5:1` Light) for tertiary metadata.
     pub muted_text: Color32,
     pub scales: [Scale12; 6],
+    /// Optional OS system accent scale (e.g. macOS `NSColor.controlAccentColor`).
+    pub custom_accent: Option<Scale12>,
 }
 
 impl ColorSystem {
@@ -477,7 +479,7 @@ impl ColorSystem {
             )
         });
 
-        Self { seed, mode, contrast, neutral, ink_accent, muted_text, scales }
+        Self { seed, mode, contrast, neutral, ink_accent, muted_text, scales, custom_accent: None }
     }
 
     pub fn with_mode(&self, mode: Mode) -> Self {
@@ -493,6 +495,29 @@ impl ColorSystem {
     pub fn with_accent(&self, accent: Accent) -> Self {
         let mut out = *self;
         out.seed.accent = accent;
+        out.custom_accent = None;
+        out
+    }
+
+    /// Derive an accent scale from an arbitrary sRGB color (e.g. macOS System
+    /// Accent Color). Achromatic colors (such as macOS Graphite) map to `ink_accent`.
+    pub fn with_custom_accent(&self, rgb: Color32) -> Self {
+        let mut out = *self;
+        let lch = srgb_to_oklch(rgb);
+        let scale = if lch.c < 0.02 {
+            self.ink_accent
+        } else {
+            let canvas_l = srgb_to_oklch(self.neutral.app_bg()).l;
+            derive_hue_scale(
+                lch.h,
+                self.mode,
+                self.contrast,
+                self.neutral.app_bg(),
+                self.neutral.subtle_bg(),
+                canvas_l,
+            )
+        };
+        out.custom_accent = Some(scale);
         out
     }
 
@@ -509,6 +534,9 @@ impl ColorSystem {
     }
 
     pub fn accent(&self) -> Scale12 {
+        if let Some(custom) = self.custom_accent {
+            return custom;
+        }
         match self.seed.accent.hue() {
             Some(h) => self.scale(h),
             None => self.ink_accent,
@@ -1322,6 +1350,37 @@ mod tests {
                 seed.name,
                 hex(red)
             );
+        }
+    }
+
+    #[test]
+    fn custom_system_accent_preserves_contrast_maps_graphite_and_yields_to_file_accent() {
+        let macos_accents = [
+            Color32::from_rgb(0xFF, 0x7A, 0x00), // Orange
+            Color32::from_rgb(0xA5, 0x50, 0xA7), // Purple
+            Color32::from_rgb(0xF7, 0x4F, 0x9E), // Pink
+            Color32::from_rgb(0x62, 0xBA, 0x46), // Green
+        ];
+        for mode in [Mode::Light, Mode::Dark] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let base = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), mode, contrast);
+                for rgb in macos_accents {
+                    let custom = base.with_custom_accent(rgb);
+                    assert!(custom.custom_accent.is_some());
+                    let sc = custom.accent();
+                    assert!(apca_lc(sc.on_solid, sc.solid()) >= TARGET_SOLID_ON_LC - 0.5);
+                    if mode == Mode::Light {
+                        assert!(wcag_contrast(sc.text_low(), custom.neutral.app_bg()) >= 4.5);
+                    }
+                    // Per-file accent overrides custom OS accent cleanly.
+                    let overridden = custom.with_accent(Accent::Red);
+                    assert!(overridden.custom_accent.is_none());
+                    assert_eq!(overridden.accent().solid(), overridden.scale(Hue::Red).solid());
+                }
+                // macOS Graphite (achromatic) maps directly to `ink_accent`.
+                let graphite = base.with_custom_accent(Color32::from_rgb(0x8C, 0x8C, 0x8C));
+                assert_eq!(graphite.accent().solid(), base.ink_accent.solid());
+            }
         }
     }
 }

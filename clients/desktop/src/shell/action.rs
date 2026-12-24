@@ -531,6 +531,8 @@ pub enum Action {
     /// Shows a family without saving it; `None` shows the saved theme again.
     PreviewThemeFamily(Option<crate::components::ThemeFamily>),
     SetThemeAccent(workspace_rs::theme::palette_v2::Palette),
+    /// Follow the OS system accent color (`NSColor.controlAccentColor` on macOS).
+    SetUseSystemAccent(bool),
     /// Shows an accent hue without saving it; `None` restores the saved theme.
     PreviewThemeAccent(Option<workspace_rs::theme::palette_v2::Palette>),
     SetThemeContrast(crate::components::kit::color::Contrast),
@@ -789,6 +791,7 @@ impl Action {
             Self::SetThemeFamily(_) => "SetThemeFamily",
             Self::PreviewThemeFamily(_) => "PreviewThemeFamily",
             Self::SetThemeAccent(_) => "SetThemeAccent",
+            Self::SetUseSystemAccent(_) => "SetUseSystemAccent",
             Self::PreviewThemeAccent(_) => "PreviewThemeAccent",
             Self::SetThemeContrast(_) => "SetThemeContrast",
             Self::RevealLocalFile(_) => "RevealLocalFile",

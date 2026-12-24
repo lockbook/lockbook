@@ -21,9 +21,9 @@ pub use foundation::{
     Spacer, Theme, ThemeExt, ThemeFamily, TypeRole, claim, control_height, display_file_name, ds,
     file_row_icon, install, overlay_shadow, paint_plate_shadow, phosphor,
     phosphor_ui_font_id, pin_shadow, place_at, plate_content_shadow, remaining_height, sense_click,
-    set_mode_preference, set_theme_accent, set_theme_contrast, set_theme_family, shortcut_enter,
-    shortcut_esc, shortcut_return, shortcut_s, tab_icon, theme_family, ui_width,
-    with_h_pad, with_pad_fit,
+    set_mode_preference, set_system_accent_colors, set_theme_accent, set_theme_contrast,
+    set_theme_family, set_use_system_accent, shortcut_enter, shortcut_esc, shortcut_return,
+    shortcut_s, system_accent_colors, tab_icon, theme_family, ui_width, with_h_pad, with_pad_fit,
 };
 
 pub use atoms::{

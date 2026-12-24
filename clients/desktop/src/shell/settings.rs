@@ -19,6 +19,7 @@
 
 use crate::components::ds::{
     DesktopDs,
+    kit::button::{Button as DsButton, ButtonSize, SurfaceGround, activated},
     kit::color::Hue,
     kit::controls::{Ctl, Swatch, swatch_group},
     kit::scroll::{Edge, Extent, ScrollView},
@@ -426,7 +427,13 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             Palette::White => Palette::Black,
             other => other,
         };
-        let mut hue = ACCENTS.iter().position(|&p| p == cur_palette).unwrap_or(5);
+        let using_system = app.settings.use_system_accent;
+        let has_system_accent = crate::components::system_accent_colors(ui.ctx()).is_some();
+        let mut hue = if using_system && has_system_accent {
+            usize::MAX
+        } else {
+            ACCENTS.iter().position(|&p| p == cur_palette).unwrap_or(5)
+        };
         form_row(ui, t, "Accent", |ui| {
             if swatch_group(
                 ui,
@@ -434,8 +441,22 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 ui.make_persistent_id("settings_accent_swatches"),
                 &sw_list,
                 &mut hue,
-            ) {
+            ) && hue < ACCENTS.len()
+            {
                 queue.push(A::SetThemeAccent(ACCENTS[hue]));
+            }
+            if has_system_accent {
+                ui.add_space(Space::Sm.pts());
+                let resp = DsButton::secondary(&ds.cs, "System")
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Chrome)
+                    .selected(using_system)
+                    .id(ui.make_persistent_id("settings_accent_system"))
+                    .show(ui);
+                if activated(&resp) && !using_system {
+                    queue.push(A::SetUseSystemAccent(true));
+                }
             }
         });
         if let Some(family) = text_font_picker(ui, t, &app.settings.text_font) {

@@ -66,6 +66,17 @@ pub enum CollapsedSidebarStyle {
     Hidden,
 }
 
+/// Persisted logical window size and position across launches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -74,6 +85,8 @@ pub struct Settings {
     pub theme_family: ThemeFamily,
     /// Overrides the theme's accent; cleared when the theme changes.
     pub theme_accent: Option<Palette>,
+    /// Follow the OS system accent color (macOS `NSColor.controlAccentColor`).
+    pub use_system_accent: bool,
     /// Visual contrast tier (`Standard` = borderless tonal plates; `High` = OLED poles + `1pt` borders).
     #[serde(default)]
     pub contrast: crate::components::kit::color::Contrast,
@@ -101,6 +114,8 @@ pub struct Settings {
     /// installed family names; unset draws in the platform's
     pub text_font: Option<String>,
     pub code_font: Option<String>,
+    /// Last logical window bounds, restored on launch if still on a connected display.
+    pub window_geometry: Option<WindowGeometry>,
     #[cfg(target_os = "linux")]
     pub allow_wayland: bool,
     #[serde(skip_serializing, skip_deserializing)]
@@ -163,6 +178,7 @@ impl Default for Settings {
             theme_mode: ModePreference::System,
             theme_family: ThemeFamily::default(),
             theme_accent: None,
+            use_system_accent: false,
             contrast: crate::components::kit::color::Contrast::Standard,
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
@@ -177,6 +193,7 @@ impl Default for Settings {
             zen_mode: false,
             text_font: None,
             code_font: None,
+            window_geometry: None,
             #[cfg(target_os = "linux")]
             allow_wayland: false,
         }
@@ -300,5 +317,23 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert!(loaded.composer_send_with_cmd_enter);
+    }
+
+    #[test]
+    fn window_geometry_defaults_none_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.window_geometry, None);
+        assert!(!legacy.use_system_accent);
+
+        let geom = WindowGeometry { x: 120, y: 80, width: 1440, height: 900, maximized: false };
+        let saved = Settings {
+            window_geometry: Some(geom),
+            use_system_accent: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.window_geometry, Some(geom));
+        assert!(loaded.use_system_accent);
     }
 }

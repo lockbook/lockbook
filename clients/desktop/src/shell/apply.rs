@@ -8,7 +8,6 @@ use super::apply_share::*;
 pub(crate) use super::apply_share::{share_poll_network, share_shortest_prefix_match};
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -30,6 +29,7 @@ use super::prefs::AccountPanel;
 use super::session::Ready;
 use crate::components::{
     set_mode_preference, set_theme_accent, set_theme_contrast, set_theme_family,
+    set_use_system_accent,
 };
 use tracing::instrument;
 
@@ -1406,6 +1406,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::SetThemeFamily(fam) => {
             app.settings.theme_family = fam;
             app.settings.theme_accent = None;
+            app.settings.use_system_accent = false;
             set_theme_family(ctx, fam);
             let _ = app.settings.to_file();
         }
@@ -1421,7 +1422,16 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 s.preview_accent = None;
             }
             app.settings.theme_accent = Some(accent);
+            app.settings.use_system_accent = false;
             set_theme_accent(ctx, accent);
+            let _ = app.settings.to_file();
+        }
+        A::SetUseSystemAccent(enabled) => {
+            app.settings.use_system_accent = enabled;
+            if enabled {
+                app.settings.theme_accent = None;
+            }
+            set_use_system_accent(ctx, enabled);
             let _ = app.settings.to_file();
         }
         A::PreviewThemeAccent(accent) => {
@@ -2688,10 +2698,8 @@ pub(crate) enum NativeDialogResult {
 
 /// NSOpenPanel's nested modal often synthesizes `CloseRequested` on cancel.
 /// Host ignores window-close while this is set; cleared when the result is polled.
-static NATIVE_FILE_DIALOG: AtomicBool = AtomicBool::new(false);
-
 pub(crate) fn native_file_dialog_open() -> bool {
-    NATIVE_FILE_DIALOG.load(Ordering::SeqCst)
+    workspace_rs::native_file_dialog_open()
 }
 
 pub(crate) enum IncomingLink {
@@ -2803,17 +2811,15 @@ pub(crate) fn poll_native_dialog(app: &mut ShellApp, ctx: &Context) {
     let Some(rx) = &app.native_dialog_rx else {
         return;
     };
-    let result = match rx.try_recv() {
+    let (result, _guard) = match rx.try_recv() {
         Ok(r) => r,
         Err(mpsc::TryRecvError::Empty) => return,
         Err(mpsc::TryRecvError::Disconnected) => {
             app.native_dialog_rx = None;
-            NATIVE_FILE_DIALOG.store(false, Ordering::SeqCst);
             return;
         }
     };
     app.native_dialog_rx = None;
-    NATIVE_FILE_DIALOG.store(false, Ordering::SeqCst);
     match result {
         NativeDialogResult::Import(Some(paths)) if !paths.is_empty() => {
             open_import_parent_sheet(app, ctx, paths);
@@ -3306,11 +3312,12 @@ fn spawn_native_dialog(
     let (tx, rx) = mpsc::channel();
     app.native_dialog_rx = Some(rx);
     let ctx = ctx.clone();
-    // Set on the UI thread so a cancel-close during thread start is ignored.
-    NATIVE_FILE_DIALOG.store(true, Ordering::SeqCst);
+    // Acquire on the UI thread so a cancel-close during thread start is ignored,
+    // and hold until the UI thread receives the result.
+    let guard = workspace_rs::NativeFileDialogGuard::new();
     thread::spawn(move || {
         let result = work();
-        let _ = tx.send(result);
+        let _ = tx.send((result, guard));
         ctx.request_repaint();
     });
 }

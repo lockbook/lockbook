@@ -1,7 +1,7 @@
 //! Design install: theme, fonts, zero `item_spacing`, type scale, hover time.
 //! Mode preference defaults to system; pin via [`set_mode_preference`].
 
-use egui::{Context, FontDefinitions, Id, Theme as EguiTheme, Vec2};
+use egui::{Color32, Context, FontDefinitions, Id, Theme as EguiTheme, Vec2};
 use workspace_rs::theme::palette_v2::{Mode, Palette, Theme, ThemeExt};
 
 use super::chrome::HOVER_ANIM_SECS;
@@ -10,6 +10,8 @@ use super::typography;
 const MODE_PREF_ID: &str = "design_mode_preference";
 const THEME_FAMILY_ID: &str = "design_theme_family";
 const THEME_ACCENT_ID: &str = "design_theme_accent";
+const USE_SYSTEM_ACCENT_ID: &str = "design_use_system_accent";
+const SYSTEM_ACCENT_COLORS_ID: &str = "design_system_accent_colors";
 const THEME_CONTRAST_ID: &str = "design_theme_contrast";
 const DETECTED_MODE_ID: &str = "design_detected_system_mode";
 const OS_PROBE_TTL_SECS: f64 = 1.0;
@@ -184,6 +186,7 @@ pub fn set_theme_family(ctx: &Context, family: ThemeFamily) {
     ctx.data_mut(|d| {
         d.insert_temp(Id::unique(THEME_FAMILY_ID), family);
         d.insert_temp(Id::unique(THEME_ACCENT_ID), None::<Palette>);
+        d.insert_temp(Id::unique(USE_SYSTEM_ACCENT_ID), false);
     });
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
 }
@@ -196,8 +199,55 @@ pub fn theme_accent(ctx: &Context) -> Option<Palette> {
 
 /// Overrides the family's accent until the family changes.
 pub fn set_theme_accent(ctx: &Context, accent: Palette) {
-    ctx.data_mut(|d| d.insert_temp(Id::unique(THEME_ACCENT_ID), Some(accent)));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique(THEME_ACCENT_ID), Some(accent));
+        d.insert_temp(Id::unique(USE_SYSTEM_ACCENT_ID), false);
+    });
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
+/// Whether the active accent tracks the OS system accent color (macOS).
+pub fn use_system_accent(ctx: &Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique(USE_SYSTEM_ACCENT_ID))
+            .unwrap_or(false)
+    })
+}
+
+/// Toggle OS system accent tracking.
+pub fn set_use_system_accent(ctx: &Context, enabled: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique(USE_SYSTEM_ACCENT_ID), enabled);
+        if enabled {
+            d.insert_temp(Id::unique(THEME_ACCENT_ID), None::<Palette>);
+        }
+    });
+    ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
+/// Live OS system accent colors `(light, dark)`, if the host provides them.
+pub fn system_accent_colors(ctx: &Context) -> Option<(Color32, Color32)> {
+    ctx.data(|d| d.get_temp::<Option<(Color32, Color32)>>(Id::unique(SYSTEM_ACCENT_COLORS_ID)))
+        .flatten()
+}
+
+/// Update the live OS system accent colors `(light, dark)` and rebuild theme when active.
+pub fn set_system_accent_colors(ctx: &Context, colors: Option<(Color32, Color32)>) {
+    let prev = system_accent_colors(ctx);
+    if prev == colors {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::unique(SYSTEM_ACCENT_COLORS_ID), colors));
+    if use_system_accent(ctx) {
+        ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+        reinstall_style(ctx);
+    }
+}
+
+fn is_achromatic(c: Color32) -> bool {
+    let max = c.r().max(c.g()).max(c.b());
+    let min = c.r().min(c.g()).min(c.b());
+    max.saturating_sub(min) <= 12
 }
 
 /// Active visual contrast tier (`Standard` vs `High`).
@@ -218,6 +268,21 @@ pub fn set_theme_contrast(ctx: &Context, contrast: crate::components::kit::color
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
     let high = theme_contrast(ctx) == crate::components::kit::color::Contrast::High;
     let theme = theme_family(ctx).build(mode).with_high_contrast(high);
+    if use_system_accent(ctx) {
+        if let Some((light, dark)) = system_accent_colors(ctx) {
+            let active = match mode {
+                Mode::Light => light,
+                Mode::Dark => dark,
+            };
+            if is_achromatic(active) {
+                return theme.with_accent(Palette::Black);
+            }
+            let mut themed = theme;
+            *themed.dim.get_color_mut(themed.accent_hue) = light;
+            *themed.bright.get_color_mut(themed.accent_hue) = dark;
+            return themed.readable();
+        }
+    }
     match ctx
         .data(|d| d.get_temp::<Option<Palette>>(Id::unique(THEME_ACCENT_ID)))
         .flatten()

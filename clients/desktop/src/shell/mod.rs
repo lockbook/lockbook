@@ -57,7 +57,7 @@ use workspace_rs::search::SearchType;
 use crate::components::ds::{self, DesktopDs, kit::button::update_focus_modality};
 use crate::components::{
     self, Space, Spacer, Theme, ThemeExt, TypeRole, centered_sheet_origin, set_mode_preference,
-    set_theme_accent, set_theme_contrast, set_theme_family, sheet_panel_fit,
+    set_theme_accent, set_theme_contrast, set_theme_family, set_use_system_accent, sheet_panel_fit,
 };
 use crate::settings::Settings;
 
@@ -223,7 +223,8 @@ pub struct ShellApp {
     /// Transient errors / short notices (import, rename, workspace failures).
     pub toasts: ToastHost,
     /// In-flight system file/folder picker (import / export).
-    pub(crate) native_dialog_rx: Option<mpsc::Receiver<apply::NativeDialogResult>>,
+    pub(crate) native_dialog_rx:
+        Option<mpsc::Receiver<(apply::NativeDialogResult, workspace_rs::NativeFileDialogGuard)>>,
     /// In-flight PDF export, once its destination is picked.
     pub(crate) pdf_export_rx: Option<mpsc::Receiver<Result<(), String>>>,
     /// In-flight file/folder export worker threads (`finish_export` off UI thread).
@@ -1102,7 +1103,9 @@ impl ShellApp {
     /// Installs the saved family and accent.
     fn show_saved_theme(&self, ctx: &egui::Context) {
         set_theme_family(ctx, self.settings.theme_family);
-        if let Some(accent) = self.settings.theme_accent {
+        if self.settings.use_system_accent {
+            set_use_system_accent(ctx, true);
+        } else if let Some(accent) = self.settings.theme_accent {
             set_theme_accent(ctx, accent);
         }
     }
@@ -1541,6 +1544,8 @@ impl ShellApp {
                 if let Some(idx) = self.session.ready().and_then(|r| r.workspace.current_slot_index())
                 {
                     self.queue.push(A::CloseTab(idx));
+                } else if cfg!(target_os = "macos") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
 
@@ -2435,6 +2440,244 @@ fn boot_screen(ctx: &egui::Context, t: &Theme, msg: &str, spinner: bool) {
 #[cfg(target_os = "macos")]
 pub mod macos_window;
 
+/// Native macOS menu bar (`Lockbook`, `File`, `Edit`, `View`, `Window`, `Help`)
+/// and `applicationShouldTerminate:` dirty-save shutdown hook.
+#[cfg(target_os = "macos")]
+pub mod macos_menu;
+
+/// macOS native drag-and-drop bridge (Finder `NSFilePromiseProvider` drag-out
+/// and non-file image/text drag-in).
+#[cfg(target_os = "macos")]
+pub mod macos_dnd;
+
+/// Cache key for [`ShellApp::macos_ime_snapshot`] so unchanged editors skip UTF-16 rescanning.
+#[cfg(target_os = "macos")]
+pub type MacosImeSnapshotKey = (usize, usize, usize, Option<(usize, usize)>, u64);
+
+#[cfg(target_os = "macos")]
+impl ShellApp {
+    /// Resolve active sidebar `DragIds` into `(core, DragOutFile)` entries for
+    /// handing off an in-progress tree drag to AppKit `NSFilePromiseProvider`
+    /// when the cursor leaves the window.
+    pub fn macos_drag_out_files(
+        &self, ctx: &egui::Context,
+    ) -> Option<(lb::blocking::Lb, Vec<macos_dnd::DragOutFile>)> {
+        let payload = egui::DragAndDrop::payload::<crate::components::domain::tree::DragIds>(ctx)?;
+        if payload.0.is_empty() {
+            return None;
+        }
+        let ready = self.session.ready()?;
+        let cache = ready.workspace.files.read().ok()?;
+        let files: Vec<macos_dnd::DragOutFile> = payload
+            .0
+            .iter()
+            .filter_map(|&id| {
+                let f = cache.get_by_id(id)?;
+                Some(macos_dnd::DragOutFile {
+                    id: f.id,
+                    name: f.name.clone(),
+                    is_folder: f.is_folder(),
+                })
+            })
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some((ready.workspace.core.clone(), files))
+    }
+
+    /// Snapshot the focused text field's UTF-16 selection, active marked range,
+    /// and surrounding text for macOS `NSTextInputClient` (`selectedRange`,
+    /// `markedRange`, `attributedSubstringForProposedRange:`), covering every
+    /// `lb-ui::controls::text_input` (Command Palette, Search, Find/Replace,
+    /// inline rename, settings, sheets, onboarding) as well as Markdown notes
+    /// and Thread composers. Uses `cache_key` to avoid rescanning unchanged
+    /// documents on idle frames.
+    pub fn macos_ime_snapshot(
+        &mut self, ctx: &egui::Context, cache_key: &mut Option<MacosImeSnapshotKey>,
+    ) -> Option<Option<macos_window::MacosImeSnapshot>> {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+        fn hash_around(text: &str, lo: usize, hi: usize, marked: Option<(usize, usize)>) -> u64 {
+            let mut h = DefaultHasher::new();
+            let focus_lo = marked.map_or(lo, |(m_lo, _)| lo.min(m_lo));
+            let focus_hi = marked.map_or(hi, |(_, m_hi)| hi.max(m_hi));
+            let mut f_lo = focus_lo.saturating_sub(32);
+            while f_lo > 0 && !text.is_char_boundary(f_lo) {
+                f_lo -= 1;
+            }
+            let mut f_hi = (focus_hi + 32).min(text.len());
+            while f_hi < text.len() && !text.is_char_boundary(f_hi) {
+                f_hi += 1;
+            }
+            text[f_lo..f_hi].hash(&mut h);
+            h.finish()
+        }
+
+        // 1. Focused single-line `lb-ui::controls::text_input` published this pass
+        //    (covers modals, command palette, Find/Replace, Search, inline rename, onboarding).
+        if let Some(ti) = lb_ui::controls::text_input::current_ime_snapshot(ctx) {
+            let key = (
+                ti.text.len(),
+                ti.sel_start_byte,
+                ti.sel_end_byte,
+                ti.marked_byte_range,
+                hash_around(&ti.text, ti.sel_start_byte, ti.sel_end_byte, ti.marked_byte_range),
+            );
+            if *cache_key == Some(key) {
+                return None;
+            }
+            *cache_key = Some(key);
+            return Some(Some(macos_window::MacosImeSnapshot::from_utf8_text_with_marked(
+                &ti.text,
+                ti.sel_start_byte,
+                ti.sel_end_byte,
+                ti.marked_byte_range,
+            )));
+        }
+
+        // 2. Focused Markdown editor or Thread composer / inline edit.
+        if !self.product_open()
+            || self.modal.is_some()
+            || self.command_palette.open
+            || self.sidebar_focused
+            || self.inline_rename.is_some()
+        {
+            *cache_key = None;
+            return Some(None);
+        }
+        let ready = self.session.ready_mut()?;
+        if ready.workspace.chrome_text_focused() {
+            *cache_key = None;
+            return Some(None);
+        }
+        let Some(md) = ready.workspace.focused_mdedit_mut() else {
+            *cache_key = None;
+            return Some(None);
+        };
+        let snap = &md.renderer.buffer.current;
+        let last = snap.segs.last_cursor_position();
+        let (a, b) = snap.selection;
+        let lo = snap.segs.offset_to_byte(a.min(b).min(last)).0;
+        let hi = snap.segs.offset_to_byte(a.max(b).min(last)).0;
+        let marked_bytes = md.renderer.ime_marked.as_ref().and_then(|m| {
+            let m_lo = m.range.0.min(last);
+            let m_hi = m.range.1.min(last);
+            (m_hi > m_lo)
+                .then(|| (snap.segs.offset_to_byte(m_lo).0, snap.segs.offset_to_byte(m_hi).0))
+        });
+
+        let key = (
+            snap.text.len(),
+            lo,
+            hi,
+            marked_bytes,
+            hash_around(&snap.text, lo, hi, marked_bytes),
+        );
+        if *cache_key == Some(key) {
+            return None; // unchanged
+        }
+        *cache_key = Some(key);
+        Some(Some(macos_window::MacosImeSnapshot::from_utf8_text_with_marked(
+            &snap.text,
+            lo,
+            hi,
+            marked_bytes,
+        )))
+    }
+
+    /// True while Settings → Shortcuts or the Command Palette is capturing a new key chord.
+    pub fn is_capturing_shortcut(&self, ctx: &egui::Context) -> bool {
+        settings::shortcuts_capturing(ctx) || self.command_palette.is_capturing()
+    }
+
+    /// Dispatch a non-edit, non-quit command from the native macOS menu bar.
+    /// Returns `true` when the command should close the host window.
+    pub fn handle_macos_menu_command(&mut self, cmd: macos_menu::MenuCommand) -> bool {
+        use macos_menu::MenuCommand as M;
+
+        if !self.product_open() {
+            return matches!(cmd, M::CloseTabOrWindow);
+        }
+
+        match cmd {
+            M::OpenSettings => {
+                if !self.command_palette.open {
+                    match &self.modal {
+                        None => self.queue.push(A::OpenSettings),
+                        Some(Modal::Settings { .. }) => self.queue.push(A::CloseModal),
+                        Some(_) => {}
+                    }
+                }
+            }
+            M::OpenShortcuts => {
+                if !self.command_palette.open {
+                    match &self.modal {
+                        None => self.queue.push(A::OpenHelp),
+                        Some(Modal::Settings { cat: action::SettingsCat::Shortcuts }) => {
+                            self.queue.push(A::CloseModal)
+                        }
+                        Some(Modal::Settings { .. }) => {
+                            self.queue.push(A::SetSettingsCat(action::SettingsCat::Shortcuts))
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            M::CommandPalette => {
+                if self.modal.is_none() {
+                    self.queue.push(A::ToggleCommandPalette);
+                }
+            }
+            M::CloseTabOrWindow => {
+                if self.modal.is_some() {
+                    self.queue.push(A::CloseModal);
+                } else if self.command_palette.open {
+                    self.queue.push(A::ToggleCommandPalette);
+                } else if let Some(idx) =
+                    self.session.ready().and_then(|r| r.workspace.current_slot_index())
+                {
+                    self.queue.push(A::CloseTab(idx));
+                } else {
+                    return true;
+                }
+            }
+            other if self.modal.is_none() && !self.command_palette.open => match other {
+                M::NewNote => self.queue.push(A::Create),
+                M::NewThread => self.queue.push(A::OpenCreateKind(action::CreateKind::Thread)),
+                M::NewFolder => self.queue.push(A::OpenCreateKind(action::CreateKind::Folder)),
+                M::NewDrawing => self.queue.push(A::OpenCreateKind(action::CreateKind::Drawing)),
+                M::SaveAll => self.queue.push(A::SaveAll),
+                M::SyncNow => self.queue.push(A::RequestSync),
+                M::Import => self.queue.push(A::Import),
+                M::Export => {
+                    if let Some(id) = self.session.ready().and_then(|r| r.active_tree_target_id()) {
+                        self.queue.push(A::Export(vec![id]));
+                    }
+                }
+                M::ExportPdf => {
+                    if let Some(id) = self.session.ready().and_then(|r| {
+                        let id = r.active_tree_target_id()?;
+                        let files = r.workspace.files.read().unwrap();
+                        files.get_by_id(id).filter(|f| f.is_document()).map(|f| f.id)
+                    }) {
+                        self.queue.push(A::ExportPdf(id));
+                    }
+                }
+                M::Search => self.queue.push(A::OpenSearch(Some(SearchType::Path))),
+                M::ToggleSidebar => self.queue.push(A::ToggleSidebar),
+                M::ToggleOutline => self.queue.push(A::ToggleSidecar),
+                M::ToggleSource => self.queue.push(A::ToggleSource),
+                M::NavBack => self.queue.push(A::NavBack),
+                M::NavForward => self.queue.push(A::NavForward),
+                _ => {}
+            },
+            _ => {}
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_harness {
     use std::io::{Read, Write};
@@ -3222,5 +3465,55 @@ pub(crate) mod test_harness {
         // Second Escape (outside capture) closes the palette cleanly.
         h.press_key(Key::Escape, Modifiers::NONE);
         assert!(!h.app.command_palette.open);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ime_snapshot_tracks_command_palette_text_input_and_markdown_marked_range() {
+        let mut h = HeadlessShell::new();
+        let mut cache_key = None;
+
+        // 1. Open Command Palette (an `lb-ui::controls::text_input`) and type + start preedit.
+        h.press_key(Key::K, Modifiers::COMMAND);
+        assert!(h.app.command_palette.open);
+        h.step(vec![Event::Ime(egui::ImeEvent::Commit("Hi 🚀 ".into()))]);
+        h.step(vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "open".into(),
+            active_range_chars: None,
+        })]);
+
+        let snap = h
+            .app
+            .macos_ime_snapshot(&h.ctx, &mut cache_key)
+            .expect("snapshot must update")
+            .expect("focused command palette input must publish MacosImeSnapshot");
+        assert_eq!(snap.window_text, "Hi 🚀 open");
+        // "Hi 🚀 " is 6 UTF-16 code units, "open" is 4 -> marked_range = (6, 4), caret = 10.
+        assert_eq!(snap.marked_range, Some((6, 4)));
+        assert_eq!((snap.selected_start, snap.selected_len), (10, 0));
+
+        // Unchanged next query hits cache (`None`).
+        assert_eq!(h.app.macos_ime_snapshot(&h.ctx, &mut cache_key), None);
+
+        // 2. Close Command Palette and verify Markdown note publishes `marked_range` too.
+        h.press_key(Key::Escape, Modifiers::NONE);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(!h.app.command_palette.open);
+
+        h.app.push(super::action::Action::OpenFile(h.vault.alpha_id));
+        h.step(vec![]);
+        h.step(vec![]);
+        h.app.sidebar_focused = false;
+        h.step(vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "dictated".into(),
+            active_range_chars: None,
+        })]);
+        let note_snap = h
+            .app
+            .macos_ime_snapshot(&h.ctx, &mut cache_key)
+            .expect("note snapshot must update")
+            .expect("focused markdown note must publish MacosImeSnapshot");
+        assert!(note_snap.marked_range.is_some(), "note snapshot must expose active marked_range");
+        assert_eq!(note_snap.marked_range.unwrap().1, "dictated".encode_utf16().count());
     }
 }

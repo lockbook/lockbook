@@ -47,7 +47,10 @@ use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
 use kit::space::Space;
 use kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
-use super::style::{ThemeFamily, resolved_mode, theme_accent, theme_contrast, theme_family};
+use super::style::{
+    ThemeFamily, resolved_mode, system_accent_colors, theme_accent, theme_contrast, theme_family,
+    use_system_accent,
+};
 
 /// Resolved Lockbook Design System snapshot for one frame.
 ///
@@ -72,6 +75,7 @@ pub struct DesktopDs {
 struct ColorCacheKey {
     family: ThemeFamily,
     accent: Option<Palette>,
+    system_accent: Option<Color32>,
     mode: Mode,
     contrast: Contrast,
 }
@@ -90,7 +94,15 @@ impl DesktopDs {
         let accent = theme_accent(ctx);
         let mode = resolved_mode(ctx);
         let contrast = theme_contrast(ctx);
-        let key = ColorCacheKey { family, accent, mode, contrast };
+        let system_accent = if use_system_accent(ctx) {
+            system_accent_colors(ctx).map(|(light, dark)| match mode {
+                Mode::Light => light,
+                Mode::Dark => dark,
+            })
+        } else {
+            None
+        };
+        let key = ColorCacheKey { family, accent, system_accent, mode, contrast };
 
         let cache_id = Id::unique("desktop_ds_color_cache");
         let cs = if let Some(cached) = ctx
@@ -103,7 +115,10 @@ impl DesktopDs {
             if let Some(p) = accent {
                 seed.accent = accent_from_palette(p);
             }
-            let derived = ColorSystem::derive_with_contrast(seed, mode, contrast);
+            let mut derived = ColorSystem::derive_with_contrast(seed, mode, contrast);
+            if let Some(rgb) = system_accent {
+                derived = derived.with_custom_accent(rgb);
+            }
             ctx.data_mut(|d| {
                 d.insert_temp(cache_id, CachedColorSystem { key, cs: derived });
             });

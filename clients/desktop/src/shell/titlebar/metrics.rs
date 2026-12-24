@@ -14,7 +14,7 @@ pub const TRAFFIC_LIGHT_D: f32 = 12.0;
 #[cfg(target_os = "macos")]
 pub const TRAFFIC_LIGHT_GAP: f32 = 8.0;
 
-/// Left edge of the floating toolbar.
+/// Left edge of the floating toolbar when traffic lights are visible.
 #[cfg(target_os = "macos")]
 pub const TOGGLE_X: f32 = (HEADER_H - TRAFFIC_LIGHT_D) / 2.0
     + TRAFFIC_LIGHT_D * 3.0
@@ -22,6 +22,36 @@ pub const TOGGLE_X: f32 = (HEADER_H - TRAFFIC_LIGHT_D) / 2.0
     + Space::Lg.pts();
 #[cfg(not(target_os = "macos"))]
 pub const TOGGLE_X: f32 = 10.0;
+
+#[cfg(target_os = "macos")]
+const FULLSCREEN_TOGGLE_X: f32 = 10.0;
+
+#[cfg(target_os = "macos")]
+static MACOS_FULLSCREEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Update whether the macOS host window is in native fullscreen (traffic lights hidden).
+#[cfg(target_os = "macos")]
+pub fn set_macos_fullscreen(fullscreen: bool) {
+    MACOS_FULLSCREEN.store(fullscreen, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active left edge of the floating toolbar (collapses traffic-light room in macOS fullscreen).
+pub fn toggle_x() -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        toggle_x_for(MACOS_FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TOGGLE_X
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn toggle_x_for(fullscreen: bool) -> f32 {
+    if fullscreen { FULLSCREEN_TOGGLE_X } else { TOGGLE_X }
+}
 
 const TOOLBAR_GAP: f32 = 4.0;
 /// Win11 caption cell width (~46). Height follows [`HEADER_H`]. Grab after
@@ -82,19 +112,20 @@ fn tab_gap_after_toolbar() -> f32 {
 }
 
 /// Window-x of the seam-pinned toolbar (`◧  ← →`): sits right beside the
-/// sidebar seam when docked, and parks at [`TOGGLE_X`] past traffic lights
+/// sidebar seam when docked, and parks at [`toggle_x()`] past traffic lights
 /// when collapsed.
 pub fn toolbar_origin_x(sidebar_w: f32) -> f32 {
+    let min_x = toggle_x();
     if sidebar_w > 0.5 {
-        (sidebar_w + Space::Sm.pts()).max(TOGGLE_X)
+        (sidebar_w + Space::Sm.pts()).max(min_x)
     } else {
-        TOGGLE_X
+        min_x
     }
 }
 
 /// Window-x of the first tab when the sidebar is closed.
 pub fn controls_right() -> f32 {
-    TOGGLE_X + left_chrome_w() + tab_gap_after_toolbar()
+    toggle_x() + left_chrome_w() + tab_gap_after_toolbar()
 }
 
 pub fn tab_drag_gap() -> f32 {
@@ -158,5 +189,13 @@ mod tests {
         // Tabs always start after the toolbar cluster in both collapsed and docked states.
         assert!(tab_left_inset(0.0) >= controls_right() - 0.01);
         assert!(tab_left_inset(252.0) >= Space::Sm.pts() + left_chrome_w());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fullscreen_collapses_traffic_light_gap() {
+        assert!((toggle_x_for(false) - TOGGLE_X).abs() < 0.01);
+        assert!((toggle_x_for(true) - FULLSCREEN_TOGGLE_X).abs() < 0.01);
+        assert!(toggle_x_for(true) < toggle_x_for(false));
     }
 }
