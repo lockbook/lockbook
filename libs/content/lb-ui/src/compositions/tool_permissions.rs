@@ -22,7 +22,7 @@
 //! Follows Lockbook's strict 3-phase split (`handle_input` → `layout` →
 //! `paint_body` + `paint_overlays`) with pure `ColorSystem` tokens.
 
-use egui::{Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{CornerRadius, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;
 
 use crate::containers::overlay::{option_list, popover};
@@ -34,7 +34,7 @@ use crate::primitives::interact::Interact;
 use crate::primitives::status::{Tone, badge, paint_status_dot};
 use crate::tokens::{
     ColorSystem, Contrast, IconVariant, Ink, Radii, ShapedText, Space, SurfaceGround, TextRole,
-    Weight, hairline, paint_icon_centered, shape_role,
+    Weight, hairline, lerp_color, paint_card, paint_icon_centered, shape_role,
 };
 
 /// Narrow/mobile breakpoint below which expanded child rows stack their
@@ -238,7 +238,7 @@ impl<'a> Props<'a> {
     pub const fn new(groups: &'a [Group<'a>], viewport: Rect) -> Self {
         Self {
             groups,
-            security_note: Some("Private keys and recovery phrases are never exposed to agents."),
+            security_note: Some("Private keys and recovery phrases are never exposed."),
             viewport,
         }
     }
@@ -328,17 +328,14 @@ fn bulk_menu_items(summary: GroupSummary) -> [option_list::Item<'static>; 3] {
     [
         option_list::Item::Option(
             option_list::OptionRow::new(BULK_ALLOW_ID, "Allow all")
-                .subtitle("Run automatically within folder scope")
                 .checked(checked == Some(BULK_ALLOW_ID)),
         ),
         option_list::Item::Option(
             option_list::OptionRow::new(BULK_ASK_ID, "Ask for all")
-                .subtitle("Show an approval card before running")
                 .checked(checked == Some(BULK_ASK_ID)),
         ),
         option_list::Item::Option(
             option_list::OptionRow::new(BULK_DENY_ID, "Deny all")
-                .subtitle("Omit from lb.d.ts and block at runtime")
                 .checked(checked == Some(BULK_DENY_ID)),
         ),
     ]
@@ -348,13 +345,13 @@ fn build_bulk_select_props<'a>(
     label: &'a str,
     items: &'a [option_list::Item<'a>],
     viewport: Rect,
-    compact_width: bool,
+    _compact_width: bool,
 ) -> picker::select::Props<'a> {
     let trig = button::Props::ghost(label)
         .compact()
         .trailing_icon(phosphor::CARET_DOWN);
     picker::select::Props::new(trig, items, viewport)
-        .menu_width(if compact_width { 232.0 } else { 256.0 })
+        .menu_width(156.0)
         .prefer(popover::Placement::Below)
         .density(option_list::Density::Compact)
 }
@@ -363,10 +360,8 @@ fn build_bulk_select_props<'a>(
 pub struct ChildRowLayout {
     pub rect: Rect,
     pub dot_center: Pos2,
-    pub method: ShapedText,
-    pub method_pos: Pos2,
-    pub detail: ShapedText,
-    pub detail_pos: Pos2,
+    pub label: ShapedText,
+    pub label_pos: Pos2,
     pub seg: segmented::Layout,
     pub stacked: bool,
 }
@@ -380,16 +375,15 @@ pub struct GroupLayout {
     pub title: ShapedText,
     pub title_pos: Pos2,
     pub badge_layout: Option<badge::Layout>,
-    pub subtitle: ShapedText,
-    pub subtitle_pos: Pos2,
     pub summary: GroupSummary,
     /// Label rendered in the group bulk policy trigger (or empty for single-item groups).
     pub bulk_label: String,
-    pub bulk_dot_center: Option<Pos2>,
+    pub bulk_label_shaped: Option<(ShapedText, Pos2)>,
+    pub bulk_dot_centers: Vec<(Pos2, Tone)>,
+    pub bulk_caret_center: Option<Pos2>,
     pub bulk_select: Option<picker::select::Layout>,
     /// Present for single-item flat groups (renders 3-way segmented directly).
     pub single_seg: Option<segmented::Layout>,
-    pub single_dot_center: Option<Pos2>,
     /// Expanded child rows (non-empty only for open multi-item groups).
     pub children_rect: Option<Rect>,
     pub children: Vec<ChildRowLayout>,
@@ -566,43 +560,42 @@ pub fn layout(
 
         if single_item {
             let item = group.items[0];
-            let stacked = compact_width || (inner_w - natural_seg_w - Space::S12.pts()) < 160.0;
-            let icon_s = 16.0;
-            let dot_r = 3.0;
+            let stacked = compact_width || (inner_w - natural_seg_w - Space::S12.pts()) < 150.0;
+            let icon_s = 15.0;
             let text_left = inner_left + icon_s + Space::S8.pts();
             let text_max_w = if stacked {
-                (inner_right - text_left - dot_r * 2.0 - Space::S8.pts()).max(100.0)
+                (inner_right - text_left).max(100.0)
             } else {
                 (inner_right - natural_seg_w - Space::S12.pts() - text_left).max(100.0)
             };
 
-            let title = shape_role(m, TextRole::Body, Some(Weight::Strong), group.title, text_max_w, 1);
-            let sub_str = format!("{} · {}", item.method, item.detail);
-            let subtitle = shape_role(m, TextRole::Caption, Some(Weight::Regular), &sub_str, text_max_w, 2);
-
-            let top_y = y + pad_y;
-            let title_pos = pos2(text_left, top_y);
-            let subtitle_pos = pos2(text_left, title_pos.y + title.height() + 2.0);
-            let text_bottom = subtitle_pos.y + subtitle.height();
-
-            let icon_rect = Rect::from_center_size(
-                pos2(inner_left + icon_s * 0.5, title_pos.y + title.height() * 0.5),
-                vec2(icon_s, icon_s),
-            );
+            let title = shape_role(m, TextRole::Body, Some(Weight::Strong), item.detail, text_max_w, 1);
 
             let seg_props = segmented::Props::new(&POLICY_LABELS)
                 .selected(item.policy.index())
                 .compact(true);
-            let (single_seg, single_dot_center, row_bottom) = if stacked {
-                let seg_top = text_bottom + Space::S8.pts();
+            let (title_pos, icon_rect, single_seg, row_bottom) = if stacked {
+                let top_y = y + pad_y;
+                let title_pos = pos2(text_left, top_y);
+                let icon_rect = Rect::from_center_size(
+                    pos2(inner_left + icon_s * 0.5, title_pos.y + title.height() * 0.5),
+                    vec2(icon_s, icon_s),
+                );
+                let seg_top = title_pos.y + title.height() + Space::S8.pts();
                 let seg_rect = Rect::from_min_size(pos2(inner_left, seg_top), vec2(inner_w, seg_h));
                 let seg_lay = segmented::layout_in(&seg_props, seg_rect, m);
-                (Some(seg_lay), None, seg_rect.bottom() + pad_y)
+                (title_pos, icon_rect, Some(seg_lay), seg_rect.bottom() + pad_y)
             } else {
-                let row_h = (text_bottom - top_y).max(seg_h).max(36.0);
-                let seg_y = top_y + (row_h - seg_h) * 0.5;
+                let row_h = title.height().max(seg_h).max(32.0);
+                let mid_y = y + pad_y + row_h * 0.5;
+                let title_pos = pos2(text_left, title.metrics.box_top_for_optical_center(mid_y));
+                let icon_rect = Rect::from_center_size(
+                    pos2(inner_left + icon_s * 0.5, mid_y),
+                    vec2(icon_s, icon_s),
+                );
+                let seg_y = mid_y - seg_h * 0.5;
                 let seg_lay = segmented::layout(&seg_props, pos2(inner_right - natural_seg_w, seg_y), m);
-                (Some(seg_lay), None, top_y + row_h + pad_y)
+                (title_pos, icon_rect, Some(seg_lay), y + pad_y + row_h + pad_y)
             };
 
             let header_rect = Rect::from_min_max(pos2(origin.x, y), pos2(origin.x + width, row_bottom));
@@ -614,14 +607,13 @@ pub fn layout(
                 title,
                 title_pos,
                 badge_layout: None,
-                subtitle,
-                subtitle_pos,
                 summary,
                 bulk_label: String::new(),
-                bulk_dot_center: None,
+                bulk_label_shaped: None,
+                bulk_dot_centers: Vec::new(),
+                bulk_caret_center: None,
                 bulk_select: None,
                 single_seg,
-                single_dot_center,
                 children_rect: None,
                 children: Vec::new(),
                 bottom: row_bottom,
@@ -630,41 +622,55 @@ pub fn layout(
             continue;
         }
 
-        // Multi-item collapsible group header
+        // Multi-item collapsible group header (single line)
         let chevron_s = 12.0;
         let icon_s = 15.0;
-        let dot_r = 3.0;
-
-        // Pick detailed summary ("1 Allow · 3 Ask") if it fits comfortably; fall back to "Mixed".
-        let detailed = summary.detailed_label();
-        let bulk_items = bulk_menu_items(summary);
-        let detailed_props =
-            build_bulk_select_props(&detailed, &bulk_items, props.viewport, compact_width);
-        let detailed_w = button::measure(&detailed_props.trigger, m).rect.width();
-        let max_trigger_w = (inner_w * 0.44).max(88.0);
-        let bulk_label = if detailed_w + dot_r * 2.0 + Space::S4.pts() <= max_trigger_w {
-            detailed
-        } else {
-            summary.compact_label().to_owned()
-        };
-
-        let bulk_props =
-            build_bulk_select_props(&bulk_label, &bulk_items, props.viewport, compact_width);
-        let trig_measured = button::measure(&bulk_props.trigger, m);
-        let trig_w = trig_measured.rect.width();
-        let trig_h = trig_measured.rect.height();
-
-        // Reserve horizontal space for 1..=3 compact status dots beside the bulk policy trigger.
-        let dot_count = summary.active_tones().len() as f32;
-        let dot_pitch = dot_r * 2.0 + 3.0;
+        let dot_r = 2.75;
+        let dot_gap = 3.0;
+        let tones = summary.active_tones();
+        let dot_count = tones.len() as f32;
         let dots_w = if dot_count > 0.0 {
-            dot_count * dot_r * 2.0 + (dot_count - 1.0) * 3.0
+            dot_count * dot_r * 2.0 + (dot_count - 1.0) * dot_gap
         } else {
             0.0
         };
+        let pill_pad_l = Space::S8.pts();
+        let pill_pad_r = 6.0;
+        let dot_label_gap = 6.0;
+        let label_caret_gap = 4.0;
+        let caret_w = 12.0;
+        let trig_h = 26.0;
+
+        // Pick detailed summary ("1 Allow · 3 Ask") if it fits comfortably; fall back to "Mixed".
+        let detailed = summary.detailed_label();
+        let detailed_sh = shape_role(m, TextRole::Caption, Some(Weight::Strong), &detailed, 200.0, 1);
+        let detailed_trig_w = (pill_pad_l
+            + dots_w
+            + dot_label_gap
+            + detailed_sh.width()
+            + label_caret_gap
+            + caret_w
+            + pill_pad_r)
+            .ceil();
+        let max_trigger_w = (inner_w * 0.48).max(96.0);
+        let (bulk_label, bulk_sh) = if detailed_trig_w <= max_trigger_w {
+            (detailed, detailed_sh)
+        } else {
+            let short = summary.compact_label().to_owned();
+            let sh = shape_role(m, TextRole::Caption, Some(Weight::Strong), &short, 120.0, 1);
+            (short, sh)
+        };
+        let trig_w = (pill_pad_l
+            + dots_w
+            + dot_label_gap
+            + bulk_sh.width()
+            + label_caret_gap
+            + caret_w
+            + pill_pad_r)
+            .ceil();
 
         let text_left = inner_left + chevron_s + Space::S4.pts() + icon_s + Space::S8.pts();
-        let right_reserve = trig_w + dots_w + Space::S8.pts();
+        let right_reserve = trig_w + Space::S8.pts();
         let text_max_w = (inner_right - right_reserve - text_left).max(96.0);
 
         let badge_measured = group.badge.map(|(txt, tone)| {
@@ -683,23 +689,12 @@ pub fn layout(
             1,
         );
 
-        let methods_preview = group
-            .items
-            .iter()
-            .map(|it| it.method.strip_prefix("lb.").unwrap_or(it.method))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let subtitle = shape_role(m, TextRole::Caption, Some(Weight::Regular), &methods_preview, text_max_w, 1);
-
-        let top_y = y + pad_y;
-        let title_pos = pos2(text_left, top_y);
-        let subtitle_pos = pos2(text_left, title_pos.y + title.height() + 2.0);
-        let text_h = (subtitle_pos.y + subtitle.height()) - top_y;
-        let header_inner_h = text_h.max(trig_h).max(34.0);
-        let header_bottom = top_y + header_inner_h + pad_y;
+        let header_h = title.height().max(trig_h).max(32.0) + pad_y * 2.0;
+        let header_bottom = y + header_h;
         let header_rect = Rect::from_min_max(pos2(origin.x, y), pos2(origin.x + width, header_bottom));
 
         let mid_y = header_rect.center().y;
+        let title_pos = pos2(text_left, title.metrics.box_top_for_optical_center(mid_y));
         let chevron_rect = Some(Rect::from_center_size(
             pos2(inner_left + chevron_s * 0.5, mid_y),
             vec2(chevron_s, chevron_s),
@@ -710,18 +705,37 @@ pub fn layout(
         );
         let badge_layout = badge_measured.map(|bm| {
             let bx = title_pos.x + title.width() + Space::S8.pts();
-            let by = title_pos.y + (title.height() - bm.rect.height()) * 0.5;
+            let by = mid_y - bm.rect.height() * 0.5;
             bm.at(pos2(bx, by))
         });
 
-        let trig_origin = pos2(inner_right - trig_w, mid_y - trig_h * 0.5);
+        let trig_rect = Rect::from_min_size(
+            pos2(inner_right - trig_w, mid_y - trig_h * 0.5),
+            vec2(trig_w, trig_h),
+        );
+        let bulk_items = bulk_menu_items(summary);
+        let bulk_props =
+            build_bulk_select_props(&bulk_label, &bulk_items, props.viewport, compact_width);
         let default_picker = picker::select::State::default();
         let picker_state = gs.map_or(&default_picker, |g| &g.bulk_picker);
-        let bulk_select = Some(picker::select::layout(picker_state, &bulk_props, trig_origin, m));
-        let _ = dot_pitch;
-        let bulk_dot_center = Some(pos2(trig_origin.x - dot_r - Space::S4.pts(), mid_y));
+        let bulk_select = Some(picker::select::layout_in(picker_state, &bulk_props, trig_rect, m));
 
-        // Layout expanded child rows
+        // Position dots, label, and caret cleanly INSIDE the trigger pill!
+        let mut bx = trig_rect.left() + pill_pad_l;
+        let mut bulk_dot_centers = Vec::with_capacity(tones.len());
+        for (i, tone) in tones.into_iter().enumerate() {
+            if i > 0 {
+                bx += dot_gap;
+            }
+            bulk_dot_centers.push((pos2(bx + dot_r, mid_y), tone));
+            bx += dot_r * 2.0;
+        }
+        bx += dot_label_gap;
+        let bulk_label_pos = pos2(bx, bulk_sh.metrics.box_top_for_optical_center(mid_y));
+        bx += bulk_sh.width() + label_caret_gap;
+        let bulk_caret_center = Some(pos2(bx + caret_w * 0.5, mid_y));
+
+        // Layout expanded child rows (single-line plain description, no lb.* method name)
         let mut children = Vec::new();
         let mut children_rect = None;
         let mut group_bottom = header_bottom;
@@ -732,7 +746,7 @@ pub fn layout(
             let c_left = origin.x + child_pad_x + child_indent;
             let c_right = inner_right;
             let c_w = (c_right - c_left).max(160.0);
-            let stacked = compact_width || (c_w - natural_seg_w - Space::S12.pts()) < 170.0;
+            let stacked = compact_width || (c_w - natural_seg_w - Space::S12.pts()) < 160.0;
 
             let children_top = header_bottom;
             let mut cy = children_top + Space::S4.pts();
@@ -741,42 +755,44 @@ pub fn layout(
                 let row_pad_y = Space::S8.pts();
                 let row_top = cy;
                 let dot_r = 3.0;
-                let method_left = c_left + dot_r * 2.0 + Space::S8.pts();
+                let label_left = c_left + dot_r * 2.0 + Space::S8.pts();
                 let text_w = if stacked {
-                    (c_right - method_left).max(100.0)
+                    (c_right - label_left).max(100.0)
                 } else {
-                    (c_right - natural_seg_w - Space::S12.pts() - method_left).max(100.0)
+                    (c_right - natural_seg_w - Space::S12.pts() - label_left).max(100.0)
                 };
 
-                let method = shape_role(m, TextRole::Mono, Some(Weight::Strong), item.method, text_w, 1);
-                let detail = shape_role(m, TextRole::Caption, Some(Weight::Regular), item.detail, text_w, 2);
-
-                let method_pos = pos2(method_left, row_top + row_pad_y);
-                let detail_pos = pos2(method_left, method_pos.y + method.height() + 2.0);
-                let dot_center = pos2(c_left + dot_r, method_pos.y + method.height() * 0.5);
-                let text_bottom = detail_pos.y + detail.height();
+                let label = shape_role(m, TextRole::Body, Some(Weight::Regular), item.detail, text_w, 1);
 
                 let seg_props = segmented::Props::new(&POLICY_LABELS)
                     .selected(item.policy.index())
                     .compact(true);
-                let (seg, row_bottom) = if stacked {
-                    let seg_top = text_bottom + Space::S8.pts();
+                let (label_pos, dot_center, seg, row_bottom) = if stacked {
+                    let label_pos = pos2(label_left, row_top + row_pad_y);
+                    let dot_center = pos2(c_left + dot_r, label_pos.y + label.height() * 0.5);
+                    let seg_top = label_pos.y + label.height() + Space::S8.pts();
                     let seg_rect = Rect::from_min_size(pos2(c_left, seg_top), vec2(c_w, seg_h));
-                    (segmented::layout_in(&seg_props, seg_rect, m), seg_rect.bottom() + row_pad_y)
+                    (
+                        label_pos,
+                        dot_center,
+                        segmented::layout_in(&seg_props, seg_rect, m),
+                        seg_rect.bottom() + row_pad_y,
+                    )
                 } else {
-                    let content_h = (text_bottom - (row_top + row_pad_y)).max(seg_h);
-                    let seg_y = row_top + row_pad_y + (content_h - seg_h) * 0.5;
-                    let seg_lay = segmented::layout(&seg_props, pos2(c_right - natural_seg_w, seg_y), m);
-                    (seg_lay, row_top + row_pad_y + content_h + row_pad_y)
+                    let content_h = label.height().max(seg_h);
+                    let mid = row_top + row_pad_y + content_h * 0.5;
+                    let label_pos = pos2(label_left, label.metrics.box_top_for_optical_center(mid));
+                    let dot_center = pos2(c_left + dot_r, mid);
+                    let seg_lay =
+                        segmented::layout(&seg_props, pos2(c_right - natural_seg_w, mid - seg_h * 0.5), m);
+                    (label_pos, dot_center, seg_lay, row_top + row_pad_y + content_h + row_pad_y)
                 };
 
                 children.push(ChildRowLayout {
                     rect: Rect::from_min_max(pos2(origin.x, row_top), pos2(origin.x + width, row_bottom)),
                     dot_center,
-                    method,
-                    method_pos,
-                    detail,
-                    detail_pos,
+                    label,
+                    label_pos,
                     seg,
                     stacked,
                 });
@@ -799,14 +815,13 @@ pub fn layout(
             title,
             title_pos,
             badge_layout,
-            subtitle,
-            subtitle_pos,
             summary,
             bulk_label,
-            bulk_dot_center,
+            bulk_label_shaped: Some((bulk_sh, bulk_label_pos)),
+            bulk_dot_centers,
+            bulk_caret_center,
             bulk_select,
             single_seg: None,
-            single_dot_center: None,
             children_rect,
             children,
             bottom: group_bottom,
@@ -853,15 +868,14 @@ pub fn paint_body(
     p: &mut PaintCtx<'_>,
 ) {
     let radius = Radii::SURFACE;
-    p.rect_filled(layout.rect, radius, SurfaceGround::Elevated.fill(cs));
+    let r_u8 = radius.round() as u8;
+    let hc = cs.contrast == Contrast::High;
 
-    let border = if cs.contrast == Contrast::High {
-        Stroke::new(1.0, cs.neutral.border_strong)
-    } else {
-        hairline(cs)
-    };
+    // Borderless elevated card with Contact shadow in Standard mode; automatic 1pt border in High Contrast.
+    paint_card(p, layout.rect, radius, SurfaceGround::Elevated.fill(cs), false, cs);
 
     let divider_pad = if layout.compact_width { Space::S12.pts() } else { Space::S16.pts() };
+    let last_group_idx = props.groups.len().saturating_sub(1);
 
     for (gi, (group, glay)) in props.groups.iter().zip(layout.groups.iter()).enumerate() {
         let gs = state.groups.get(gi);
@@ -875,21 +889,22 @@ pub fn paint_body(
             );
         }
 
-        // Hover wash on multi-item collapsible header
+        // Smooth hover/press wash clipped cleanly to the card's top/bottom rounded corners.
         if !glay.single_item {
             if let Some(gs) = gs {
-                if gs.header_interact.pressed() || gs.header_interact.hovered() {
-                    let fill = if gs.header_interact.pressed() {
-                        cs.neutral.fill_active
+                let hover_e = p.sample(gs.header_interact.hover_channel());
+                let press_e = p.sample(gs.header_interact.press_channel());
+                if hover_e > 0.005 || press_e > 0.005 {
+                    let base = lerp_color(egui::Color32::TRANSPARENT, cs.neutral.fill_hover, hover_e);
+                    let fill = lerp_color(base, cs.neutral.fill_active, press_e);
+                    let top_r = if gi == 0 { r_u8 } else { 0 };
+                    let bot_r = if gi == last_group_idx && !is_open && layout.footer_rect.is_none() {
+                        r_u8
                     } else {
-                        cs.neutral.fill_hover
+                        0
                     };
-                    let wash_r = if gi == 0 && !is_open && layout.footer_rect.is_none() && props.groups.len() == 1 {
-                        radius
-                    } else {
-                        0.0
-                    };
-                    p.rect_filled(glay.header_rect, wash_r, fill);
+                    let cr = CornerRadius { nw: top_r, ne: top_r, sw: bot_r, se: bot_r };
+                    p.rect_filled(glay.header_rect, cr, fill);
                 }
             }
         }
@@ -915,18 +930,14 @@ pub fn paint_body(
         };
         paint_icon_centered(p, glay.icon_rect.center(), group.icon, 15.0, IconVariant::Regular, icon_ink);
 
-        // Title + optional badge + subtitle
+        // Title + optional badge
         glay.title.paint_at(p, glay.title_pos, Ink::Primary.resolve(cs));
         if let (Some((b_txt, b_tone)), Some(bl)) = (group.badge, &glay.badge_layout) {
             let bp = badge::Props::new(b_txt, b_tone);
             badge::paint(&bp, bl, cs, p);
         }
-        glay.subtitle.paint_at(p, glay.subtitle_pos, Ink::Tertiary.resolve(cs));
 
         if glay.single_item {
-            if let Some(dot_c) = glay.single_dot_center {
-                paint_status_dot(p, dot_c, 3.0, group.items[0].policy.tone(), cs);
-            }
             if let (Some(seg_lay), Some(gs)) = (&glay.single_seg, gs) {
                 let seg_props = segmented::Props::new(&POLICY_LABELS)
                     .selected(group.items[0].policy.index())
@@ -938,33 +949,61 @@ pub fn paint_body(
             continue;
         }
 
-        // Group bulk policy summary dot(s) + trigger (1 dot when uniform, 2-3 policy dots when mixed)
-        if let Some(dot_c) = glay.bulk_dot_center {
-            let tones = glay.summary.active_tones();
-            let pitch = 9.0;
-            for (i, tone) in tones.iter().rev().enumerate() {
-                let cx = dot_c.x - i as f32 * pitch;
-                paint_status_dot(p, pos2(cx, dot_c.y), 3.0, *tone, cs);
+        // Unified group bulk policy pill with active policy dot(s) INSIDE the label pill.
+        if let Some(sel_lay) = &glay.bulk_select {
+            let trig_rect = sel_lay.trigger.rect;
+            let trig_r = Radii::pill(trig_rect.height());
+            let (hover_e, press_e, is_picker_open) = match gs {
+                Some(g) => (
+                    p.sample(g.bulk_picker.trigger.interact.hover_channel()),
+                    p.sample(g.bulk_picker.trigger.interact.press_channel()),
+                    g.bulk_picker.is_open(),
+                ),
+                None => (0.0, 0.0, false),
+            };
+            let rest_fill = cs.neutral.subtle;
+            let hov_fill = cs.neutral.fill_hover;
+            let fill = if is_picker_open {
+                cs.neutral.fill_active
+            } else {
+                lerp_color(lerp_color(rest_fill, hov_fill, hover_e), cs.neutral.fill_active, press_e)
+            };
+            p.rect_filled(trig_rect, trig_r, fill);
+            if hc {
+                let bdr = if is_picker_open || hover_e > 0.2 {
+                    cs.neutral.border_strong
+                } else {
+                    cs.neutral.border
+                };
+                p.rect_stroke(trig_rect, trig_r, Stroke::new(1.0, bdr), StrokeKind::Inside);
+            }
+
+            for &(center, tone) in &glay.bulk_dot_centers {
+                paint_status_dot(p, center, 2.75, tone, cs);
+            }
+            let eng = if is_picker_open { 1.0 } else { hover_e.max(press_e) };
+            let label_ink = lerp_color(cs.neutral.text_secondary, cs.neutral.text_primary, eng);
+            if let Some((sh, pos)) = &glay.bulk_label_shaped {
+                sh.paint_at(p, *pos, label_ink);
+            }
+            if let Some(caret_c) = glay.bulk_caret_center {
+                let caret_ink = lerp_color(cs.neutral.text_muted, cs.neutral.text_primary, eng);
+                paint_icon_centered(
+                    p,
+                    caret_c,
+                    phosphor::CARET_DOWN,
+                    12.0,
+                    IconVariant::Regular,
+                    caret_ink,
+                );
             }
         }
-        if let Some(sel_lay) = &glay.bulk_select {
-            let items = bulk_menu_items(glay.summary);
-            let sel_props = build_bulk_select_props(
-                &glay.bulk_label,
-                &items,
-                props.viewport,
-                layout.compact_width,
-            );
-            let default_picker = picker::select::State::default();
-            let picker_state = gs.map_or(&default_picker, |g| &g.bulk_picker);
-            picker::select::paint_trigger(picker_state, &sel_props, sel_lay, cs, p);
-        }
 
-        // Expanded child rows inside a quiet recessed band
+        // Expanded child rows on the same elevated card surface (so segmented tracks stay crisp!)
         if let Some(ch_rect) = glay.children_rect {
-            p.rect_filled(ch_rect, 0.0, SurfaceGround::Chrome.fill(cs));
+            let rail_inset = if layout.compact_width { divider_pad } else { divider_pad + 6.0 };
             p.line_segment(
-                [pos2(ch_rect.left(), ch_rect.top()), pos2(ch_rect.right(), ch_rect.top())],
+                [pos2(layout.rect.left() + rail_inset, ch_rect.top()), pos2(layout.rect.right() - divider_pad, ch_rect.top())],
                 hairline(cs),
             );
 
@@ -992,13 +1031,12 @@ pub fn paint_body(
                 }
 
                 paint_status_dot(p, clay.dot_center, 3.0, item.policy.tone(), cs);
-                let method_ink = if item.policy == Policy::Deny {
+                let label_ink = if item.policy == Policy::Deny {
                     Ink::Tertiary.resolve(cs)
                 } else {
                     Ink::Primary.resolve(cs)
                 };
-                clay.method.paint_at(p, clay.method_pos, method_ink);
-                clay.detail.paint_at(p, clay.detail_pos, Ink::Secondary.resolve(cs));
+                clay.label.paint_at(p, clay.label_pos, label_ink);
 
                 if let Some(seg_state) = gs.and_then(|g| g.child_segs.get(ci)) {
                     let seg_props = segmented::Props::new(&POLICY_LABELS)
@@ -1015,7 +1053,7 @@ pub fn paint_body(
         (layout.footer_rect, layout.footer_icon_rect, &layout.footer_text)
     {
         p.line_segment(
-            [pos2(f_rect.left(), f_rect.top()), pos2(f_rect.right(), f_rect.top())],
+            [pos2(f_rect.left() + divider_pad, f_rect.top()), pos2(f_rect.right() - divider_pad, f_rect.top())],
             hairline(cs),
         );
         paint_icon_centered(
@@ -1029,8 +1067,10 @@ pub fn paint_body(
         sh.paint_at(p, *pos, Ink::Tertiary.resolve(cs));
     }
 
-    // Outer surface stroke drawn last so child bands sit cleanly inside the frame.
-    p.rect_stroke(layout.rect, radius, border, StrokeKind::Inside);
+    // Re-stroke High Contrast outline on top so header hover washes never obscure it.
+    if hc {
+        p.rect_stroke(layout.rect, radius, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
+    }
 }
 
 /// **Phase 3b — Paint floating group policy popovers above any scroll clip**.

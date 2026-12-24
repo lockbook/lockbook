@@ -36,12 +36,37 @@ impl SurfaceGround {
     }
 }
 
-/// Linear RGB interpolation between two colors.
+/// Linear unmultiplied sRGBA interpolation between two [`Color32`]s.
+///
+/// Properly un-premultiplies `egui::Color32` channels first and avoids
+/// interpolating RGB through black `(0, 0, 0)` when either endpoint is
+/// transparent — eliminating dark mid-fade flashes and end-of-animation snaps.
 #[inline]
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let ua = a.to_srgba_unmultiplied();
+    let ub = b.to_srgba_unmultiplied();
+    if ua[3] == 0 {
+        let alpha = (ub[3] as f32 * t).round() as u8;
+        return Color32::from_rgba_unmultiplied(ub[0], ub[1], ub[2], alpha);
+    }
+    if ub[3] == 0 {
+        let alpha = (ua[3] as f32 * (1.0 - t)).round() as u8;
+        return Color32::from_rgba_unmultiplied(ua[0], ua[1], ua[2], alpha);
+    }
     let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
-    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+    Color32::from_rgba_unmultiplied(
+        mix(ua[0], ub[0]),
+        mix(ua[1], ub[1]),
+        mix(ua[2], ub[2]),
+        mix(ua[3], ub[3]),
+    )
 }
 
 /// Crisp 1pt neutral hairline stroke (`neutral.border_subtle`), reserved for

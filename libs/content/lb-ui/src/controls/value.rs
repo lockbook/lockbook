@@ -652,8 +652,12 @@ pub mod segmented {
         }
 
         let n = layout.segments.len();
+        let pos_f = if n > 0 {
+            p.sample(&state.thumb_anim).clamp(0.0, (n - 1) as f32)
+        } else {
+            0.0
+        };
         if n > 0 {
-            let pos_f = p.sample(&state.thumb_anim).clamp(0.0, (n - 1) as f32);
             let lo = (pos_f.floor() as usize).min(n - 1);
             let hi = (pos_f.ceil() as usize).min(n - 1);
             let frac = (pos_f - lo as f32).clamp(0.0, 1.0);
@@ -685,15 +689,13 @@ pub mod segmented {
             }
         }
 
-        let selected = props.selected.min(n.saturating_sub(1));
         for (i, seg) in layout.segments.iter().enumerate() {
             let hover_e = state.items.get(i).map_or(0.0, |it| p.sample(it.hover_channel()));
+            let active_e = (1.0 - (pos_f - i as f32).abs()).clamp(0.0, 1.0);
             let ink = if props.disabled {
                 if hc { cs.neutral.text_muted } else { cs.neutral.mid }
-            } else if i == selected {
-                cs.neutral.text_primary
             } else {
-                lerp_color(cs.neutral.text_secondary, cs.neutral.text_primary, hover_e)
+                lerp_color(cs.neutral.text_secondary, cs.neutral.text_primary, active_e.max(hover_e))
             };
 
             if let (Some(glyph), Some(center)) = (props.icon_at(i), seg.icon_center) {

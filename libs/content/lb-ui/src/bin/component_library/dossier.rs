@@ -512,43 +512,43 @@ const TP_GROUPS: &[TpGroupSpec] = &[
 
 const TP_FUNCTIONS: &[TpFnSpec] = &[
     // 1: Read & search (default Allow)
-    TpFnSpec { id: 0, group_id: 1, method: "lb.list", sig: "list(path?, opts?): Promise<Entry[]>", detail: "List notes & folders (supports recursive)", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 1, group_id: 1, method: "lb.stat", sig: "stat(path): Promise<FileInfo>", detail: "Inspect metadata, id, shares, and attachments", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 2, group_id: 1, method: "lb.read", sig: "read(path, opts?): Promise<string>", detail: "Read note text, sections, or past versions", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 3, group_id: 1, method: "lb.search", sig: "search(query, opts?): Promise<SearchHit[]>", detail: "Search paths and note contents", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 4, group_id: 1, method: "lb.history", sig: "history(path): Promise<VersionInfo[]>", detail: "Inspect v3 document revision history", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 0, group_id: 1, method: "lb.list", sig: "list(path?, opts?): Promise<Entry[]>", detail: "List notes & folders", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 1, group_id: 1, method: "lb.stat", sig: "stat(path): Promise<FileInfo>", detail: "Read file metadata & links", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 2, group_id: 1, method: "lb.read", sig: "read(path, opts?): Promise<string>", detail: "Read note contents & versions", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 3, group_id: 1, method: "lb.search", sig: "search(query, opts?): Promise<SearchHit[]>", detail: "Search paths & contents", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 4, group_id: 1, method: "lb.history", sig: "history(path): Promise<VersionInfo[]>", detail: "Read revision history", default_policy: tool_permissions::Policy::Allow },
     // 2: Create & edit (default Allow)
-    TpFnSpec { id: 5, group_id: 2, method: "lb.create", sig: "create(path, text?): Promise<string>", detail: "Create a new note or folder", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 6, group_id: 2, method: "lb.write", sig: "write(path, text): Promise<string>", detail: "Write or overwrite a note's contents", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 7, group_id: 2, method: "lb.edit", sig: "edit(path, oldText, newText, opts?): Promise<void>", detail: "Replace targeted text inside a note", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 8, group_id: 2, method: "lb.duplicate", sig: "duplicate(path): Promise<FileInfo>", detail: "Clone a note in the same folder", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 5, group_id: 2, method: "lb.create", sig: "create(path, text?): Promise<string>", detail: "Create notes & folders", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 6, group_id: 2, method: "lb.write", sig: "write(path, text): Promise<string>", detail: "Write or overwrite a note", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 7, group_id: 2, method: "lb.edit", sig: "edit(path, oldText, newText, opts?): Promise<void>", detail: "Edit text inside a note", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 8, group_id: 2, method: "lb.duplicate", sig: "duplicate(path): Promise<FileInfo>", detail: "Duplicate a note", default_policy: tool_permissions::Policy::Allow },
     // 3: Organize (default Allow)
-    TpFnSpec { id: 9, group_id: 3, method: "lb.move", sig: "move(path, to): Promise<void>", detail: "Move or rename a note or folder", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 10, group_id: 3, method: "lb.archive", sig: "archive(path, archived?): Promise<void>", detail: "Archive or restore a note (reversible)", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 11, group_id: 3, method: "lb.pin", sig: "pin(path, pinned?): Promise<void>", detail: "Pin or unpin a file in the sidebar", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 12, group_id: 3, method: "lb.setColor", sig: "setColor(path, color): Promise<void>", detail: "Assign or clear a v3 file color", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 13, group_id: 3, method: "lb.link", sig: "link(path, targetId): Promise<FileInfo>", detail: "Create a vault link to another file", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 9, group_id: 3, method: "lb.move", sig: "move(path, to): Promise<void>", detail: "Move or rename files", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 10, group_id: 3, method: "lb.archive", sig: "archive(path, archived?): Promise<void>", detail: "Archive or restore notes", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 11, group_id: 3, method: "lb.pin", sig: "pin(path, pinned?): Promise<void>", detail: "Pin or unpin files", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 12, group_id: 3, method: "lb.setColor", sig: "setColor(path, color): Promise<void>", detail: "Set file colors", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 13, group_id: 3, method: "lb.link", sig: "link(path, targetId): Promise<FileInfo>", detail: "Create vault links", default_policy: tool_permissions::Policy::Allow },
     // 4: Vault status & sync (default Allow — including sync!)
-    TpFnSpec { id: 14, group_id: 4, method: "lb.sync", sig: "sync(): Promise<SyncSummary>", detail: "Sync local edits with the Lockbook server", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 15, group_id: 4, method: "lb.usage", sig: "usage(): Promise<UsageMetrics>", detail: "Read storage usage and cap", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 16, group_id: 4, method: "lb.localChanges", sig: "localChanges(): Promise<string[]>", detail: "List paths with unsynced local edits", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 14, group_id: 4, method: "lb.sync", sig: "sync(): Promise<SyncSummary>", detail: "Sync with server", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 15, group_id: 4, method: "lb.usage", sig: "usage(): Promise<UsageMetrics>", detail: "Read storage usage", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 16, group_id: 4, method: "lb.localChanges", sig: "localChanges(): Promise<string[]>", detail: "List unsynced changes", default_policy: tool_permissions::Policy::Allow },
     // 5: Delete (single-item flat row! default Ask)
-    TpFnSpec { id: 17, group_id: 5, method: "lb.delete", sig: "delete(path): Promise<void>", detail: "Permanently delete a note or empty folder", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 17, group_id: 5, method: "lb.delete", sig: "delete(path): Promise<void>", detail: "Delete notes & empty folders", default_policy: tool_permissions::Policy::Ask },
     // 6: Sharing (starts mixed by default: pendingShares = Allow, mutations = Ask)
-    TpFnSpec { id: 18, group_id: 6, method: "lb.pendingShares", sig: "pendingShares(): Promise<FileInfo[]>", detail: "List incoming shares awaiting acceptance", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 19, group_id: 6, method: "lb.share", sig: "share(path, user, mode): Promise<void>", detail: "Share a note or folder with another user", default_policy: tool_permissions::Policy::Ask },
-    TpFnSpec { id: 20, group_id: 6, method: "lb.unshare", sig: "unshare(path, user): Promise<void>", detail: "Revoke a collaborator's access", default_policy: tool_permissions::Policy::Ask },
-    TpFnSpec { id: 21, group_id: 6, method: "lb.rejectShare", sig: "rejectShare(id): Promise<void>", detail: "Discard an incoming pending share", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 18, group_id: 6, method: "lb.pendingShares", sig: "pendingShares(): Promise<FileInfo[]>", detail: "List incoming shares", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 19, group_id: 6, method: "lb.share", sig: "share(path, user, mode): Promise<void>", detail: "Share a note or folder", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 20, group_id: 6, method: "lb.unshare", sig: "unshare(path, user): Promise<void>", detail: "Revoke collaborator access", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 21, group_id: 6, method: "lb.rejectShare", sig: "rejectShare(id): Promise<void>", detail: "Discard a pending share", default_policy: tool_permissions::Policy::Ask },
     // 7: Account & billing (default Deny)
-    TpFnSpec { id: 22, group_id: 7, method: "lb.subscription", sig: "subscription(): Promise<SubscriptionInfo | null>", detail: "Read current plan and renewal info", default_policy: tool_permissions::Policy::Deny },
-    TpFnSpec { id: 23, group_id: 7, method: "lb.subAccounts", sig: "subAccounts(): Promise<SubAccountInfo[]>", detail: "List or manage sub-accounts", default_policy: tool_permissions::Policy::Deny },
-    TpFnSpec { id: 24, group_id: 7, method: "lb.deleteAccount", sig: "deleteAccount(): Promise<void>", detail: "Permanently delete your Lockbook account", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 22, group_id: 7, method: "lb.subscription", sig: "subscription(): Promise<SubscriptionInfo | null>", detail: "Read subscription plan", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 23, group_id: 7, method: "lb.subAccounts", sig: "subAccounts(): Promise<SubAccountInfo[]>", detail: "Manage sub-accounts", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 24, group_id: 7, method: "lb.deleteAccount", sig: "deleteAccount(): Promise<void>", detail: "Delete account", default_policy: tool_permissions::Policy::Deny },
     // 8: Admin (gated behind is_admin)
-    TpFnSpec { id: 25, group_id: 8, method: "lb.admin.listUsers", sig: "admin.listUsers(filter?): Promise<string[]>", detail: "List accounts matching an admin filter", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 26, group_id: 8, method: "lb.admin.accountInfo", sig: "admin.accountInfo(id): Promise<AccountInfo>", detail: "Inspect server account diagnostics", default_policy: tool_permissions::Policy::Allow },
-    TpFnSpec { id: 27, group_id: 8, method: "lb.admin.rebuildIndex", sig: "admin.rebuildIndex(index): Promise<void>", detail: "Rebuild a server search/metadata index", default_policy: tool_permissions::Policy::Ask },
-    TpFnSpec { id: 28, group_id: 8, method: "lb.admin.disappearFile", sig: "admin.disappearFile(id): Promise<void>", detail: "Server-side remove a file record", default_policy: tool_permissions::Policy::Deny },
-    TpFnSpec { id: 29, group_id: 8, method: "lb.admin.disappearAccount", sig: "admin.disappearAccount(user): Promise<void>", detail: "Server-side remove an account", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 25, group_id: 8, method: "lb.admin.listUsers", sig: "admin.listUsers(filter?): Promise<string[]>", detail: "List server accounts", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 26, group_id: 8, method: "lb.admin.accountInfo", sig: "admin.accountInfo(id): Promise<AccountInfo>", detail: "Inspect account diagnostics", default_policy: tool_permissions::Policy::Allow },
+    TpFnSpec { id: 27, group_id: 8, method: "lb.admin.rebuildIndex", sig: "admin.rebuildIndex(index): Promise<void>", detail: "Rebuild server indexes", default_policy: tool_permissions::Policy::Ask },
+    TpFnSpec { id: 28, group_id: 8, method: "lb.admin.disappearFile", sig: "admin.disappearFile(id): Promise<void>", detail: "Disappear a file", default_policy: tool_permissions::Policy::Deny },
+    TpFnSpec { id: 29, group_id: 8, method: "lb.admin.disappearAccount", sig: "admin.disappearAccount(user): Promise<void>", detail: "Disappear an account", default_policy: tool_permissions::Policy::Deny },
 ];
 
 impl Default for ToolPermissionsDemoState {
@@ -6089,7 +6089,16 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             switch::paint(&d.admin_switch, &tp.admin_switch.0, &tp.admin_switch.1, cs, p);
             tp.summary_line.0.paint_at(p, tp.summary_line.1, Ink::Secondary.resolve(cs));
 
-            paint_card(p, tp.stage_frame, Radii::SURFACE, SurfaceGround::Chrome.fill(cs), true, cs);
+            // Quiet borderless recessed backdrop well in Standard mode (1pt border only in High Contrast).
+            p.rect_filled(tp.stage_frame, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
+            if cs.contrast == lb_ui::tokens::Contrast::High {
+                p.rect_stroke(
+                    tp.stage_frame,
+                    Radii::SURFACE,
+                    Stroke::new(1.0, cs.neutral.border),
+                    StrokeKind::Inside,
+                );
+            }
             let (item_vecs, group_specs) = build_tp_items_and_groups(d);
             let groups = assemble_tp_groups(&group_specs, &item_vecs);
             let props = tool_permissions::Props::new(&groups, tp.overlay_viewport);
@@ -6101,7 +6110,7 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
                 .compact();
             disclosure::paint_header(&d.dts_disc, &dts_props, &tp.dts_disc, cs, p);
             if let (Some(card), Some((code_sh, code_pos))) = (tp.dts_card, &tp.dts_code) {
-                paint_card(p, card, Radii::control(28.0), SurfaceGround::Chrome.fill(cs), true, cs);
+                paint_card(p, card, Radii::control(28.0), SurfaceGround::Chrome.fill(cs), false, cs);
                 code_sh.paint_at(p, *code_pos, Ink::Secondary.resolve(cs));
             }
 
