@@ -12,7 +12,7 @@
 //! was last checked against.
 
 use crate::harness::{
-    Frame, Lifecycle, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
+    Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::process::Process;
 use crate::{Error, TOOLS};
@@ -36,6 +36,7 @@ pub(crate) const PATCH_MAX: usize = 4_000;
 pub(crate) const TEXT_MAX: usize = 1_000;
 /// A subagent's report is its whole answer.
 pub(crate) const REPORT_MAX: usize = 4_000;
+const LIST_WAIT: Duration = Duration::from_secs(20);
 
 fn config() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -48,22 +49,103 @@ pub(crate) fn sessions() -> PathBuf {
     config().join("projects")
 }
 
-pub(crate) fn pinned() -> bool {
-    let var = std::env::var("DISABLE_AUTOUPDATER").ok();
-    pins(var.as_deref(), &config().join("settings.json"))
+pub(crate) fn channel() -> &'static str {
+    chosen(&config().join("settings.json"))
 }
 
-fn pins(var: Option<&str>, settings: &Path) -> bool {
-    let set = |value: &str| {
-        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    };
+fn chosen(settings: &Path) -> &'static str {
     let kept = std::fs::read_to_string(settings)
         .ok()
         .and_then(|kept| serde_json::from_str::<Value>(&kept).ok());
-    let kept = kept
+    match kept
         .as_ref()
-        .and_then(|kept| kept["env"]["DISABLE_AUTOUPDATER"].as_str());
-    var.is_some_and(set) || kept.is_some_and(set)
+        .and_then(|kept| kept["autoUpdatesChannel"].as_str())
+    {
+        Some("stable") => "stable",
+        _ => "latest",
+    }
+}
+
+pub async fn models(claude: &Path) -> Result<Vec<Model>, Error> {
+    let mut command = Command::new(claude);
+    command.current_dir(std::env::temp_dir()).args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+    let (process, stdin, stdout) = Process::spawn(command)
+        .map_err(|err| Error::Claude(format!("couldn't start {}: {err}", claude.display())))?;
+    let stdout = BufReader::new(stdout).lines();
+    let import = Import::default();
+    let mut running = Running { process, stdin: Some(stdin), stdout, import, fresh: false };
+    let asked = Uuid::new_v4().to_string();
+    let listed = async {
+        running
+            .write(json!({
+                "type": "control_request",
+                "request_id": asked,
+                "request": {"subtype": "initialize"},
+            }))
+            .await?;
+        while let Some(line) = running.stdout.next_line().await? {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
+            let response = &frame["response"];
+            if frame["type"] == "control_response" && response["request_id"] == asked.as_str() {
+                let models = response["response"]["models"].as_array();
+                return Ok(models.into_iter().flatten().filter_map(model).collect());
+            }
+        }
+        Err(Error::Claude("Claude Code ended before listing its models".into()))
+    };
+    let listed = tokio::time::timeout(LIST_WAIT, listed)
+        .await
+        .unwrap_or_else(|_| Err(Error::Claude("Claude Code didn't list its models".into())));
+    running.finish(Duration::ZERO).await;
+    listed
+}
+
+fn model(listed: &Value) -> Option<Model> {
+    let id = listed["value"].as_str()?.to_string();
+    let named = listed["resolvedModel"].as_str().and_then(versioned);
+    let shown = listed["displayName"].as_str().unwrap_or(&id).to_string();
+    let default = id == "default";
+    let name = match (default, named) {
+        (true, Some(named)) => format!("Default ({named})"),
+        (true, None) => "Default".to_string(),
+        (false, named) => named.unwrap_or(shown),
+    };
+    let efforts = listed["supportedEffortLevels"].as_array();
+    let efforts = efforts.into_iter().flatten();
+    Some(Model {
+        id,
+        name,
+        description: listed["description"].as_str().map(str::to_string),
+        efforts: efforts
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        effort: None,
+        service_tiers: Vec::new(),
+        default,
+    })
+}
+
+fn versioned(resolved: &str) -> Option<String> {
+    let resolved = resolved.split('[').next()?;
+    let mut parts = resolved.strip_prefix("claude-")?.split('-');
+    let family = parts.next()?;
+    let mut letters = family.chars();
+    let first = letters.next().filter(char::is_ascii_alphabetic)?;
+    let family: String = first.to_uppercase().chain(letters).collect();
+    let numeric = |part: &&str| part.len() < 8 && part.chars().all(|c| c.is_ascii_digit());
+    let version: Vec<&str> = parts.take_while(numeric).collect();
+    Some(match version.is_empty() {
+        true => family,
+        false => format!("{family} {}", version.join(".")),
+    })
 }
 
 pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Option<String>> {
@@ -1078,18 +1160,44 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_is_off_wherever_claude_code_was_told_so() {
+    fn updates_come_from_the_channel_claude_code_was_told_to_follow() {
         let dir = std::env::temp_dir().join(format!("lb-claude-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let settings = dir.join("settings.json");
-        assert!(!pins(None, &settings));
-        assert!(pins(Some("1"), &settings));
-        assert!(!pins(Some("0"), &settings));
-        std::fs::write(&settings, r#"{"env": {"DISABLE_AUTOUPDATER": "true"}}"#).unwrap();
-        assert!(pins(None, &settings));
-        std::fs::write(&settings, r#"{"env": {"DISABLE_AUTOUPDATER": "0"}}"#).unwrap();
-        assert!(!pins(None, &settings));
+        assert_eq!(chosen(&settings), "latest");
+        std::fs::write(&settings, r#"{"autoUpdatesChannel": "stable"}"#).unwrap();
+        assert_eq!(chosen(&settings), "stable");
+        std::fs::write(&settings, r#"{"autoUpdatesChannel": "latest"}"#).unwrap();
+        assert_eq!(chosen(&settings), "latest");
         std::fs::write(&settings, "not settings").unwrap();
-        assert!(!pins(None, &settings));
+        assert_eq!(chosen(&settings), "latest");
+    }
+
+    #[test]
+    fn listed_models_are_named_with_their_versions() {
+        let listed = json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
+             "supportedEffortLevels": ["low", "max"]},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus",
+             "description": "Opus 5.5 · Best for everyday, complex tasks"},
+            {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku"},
+            {"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-5-5[1m]", "displayName": "Sonnet (1M)"},
+            {"value": "custom", "resolvedModel": "my-proxy-model", "displayName": "Custom"},
+            {"displayName": "No value"},
+        ]);
+        let models: Vec<Model> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(model)
+            .collect();
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Default (Opus 5.5)", "Opus 5.5", "Haiku 4.5", "Sonnet 5.5", "Custom"]);
+        assert!(models[0].default && !models[1].default);
+        assert_eq!(models[0].efforts, ["low", "max"]);
+        assert_eq!(
+            models[1].description.as_deref(),
+            Some("Opus 5.5 · Best for everyday, complex tasks")
+        );
     }
 }

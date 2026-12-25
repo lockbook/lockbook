@@ -19,12 +19,6 @@ pub enum Fetch {
     Installing,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Update {
-    To { version: String },
-    Kept { said: String },
-}
-
 impl Harness {
     pub fn downloadable(self) -> bool {
         match self {
@@ -35,39 +29,55 @@ impl Harness {
     }
 
     pub fn updatable(self, cli: &Path) -> bool {
-        self == Harness::ClaudeCode && native(cli).is_some()
-    }
-
-    pub fn pinned(self) -> bool {
-        self == Harness::ClaudeCode && claude::pinned()
+        self == Harness::ClaudeCode && linked(cli).is_some()
     }
 }
 
-pub fn update(harness: Harness, cli: &Path) -> Result<Update, Error> {
+pub fn installed_version(harness: Harness, cli: &Path) -> Option<String> {
+    match harness {
+        Harness::ClaudeCode => native(cli),
+        _ => None,
+    }
+}
+
+pub fn newer(harness: Harness, cli: &Path) -> Result<Option<String>, Error> {
+    if !harness.updatable(cli) {
+        return Ok(None);
+    }
+    let published = published(&client()?, CLAUDE, claude::channel())?;
+    Ok((Some(&published) != native(cli).as_ref()).then_some(published))
+}
+
+pub fn update(harness: Harness, cli: &Path, on: impl FnMut(Fetch)) -> Result<String, Error> {
     if !harness.updatable(cli) {
         let title = harness.title();
         return Err(failed(&format!("{title} wasn't installed in a way Lockbook can update")));
     }
-    let before = native(cli);
-    let ran = Command::new(cli)
-        .arg("update")
-        .env("NO_COLOR", "1")
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(io)?;
-    if !ran.status.success() {
-        let why = said(&ran.stderr);
-        let why = why[..why.len().min(3)].join("\n");
-        return Err(failed(match why.is_empty() {
-            true => "its updater failed without saying why",
-            false => &why,
-        }));
+    update_claude(CLAUDE, claude::channel(), cli, on)
+}
+
+fn update_claude(
+    base: &str, channel: &str, cli: &Path, mut on: impl FnMut(Fetch),
+) -> Result<String, Error> {
+    let versions = linked(cli).ok_or_else(|| failed("Claude Code's install can't be found"))?;
+    let platform = platform(Vendor::Claude).ok_or_else(|| failed("this device isn't supported"))?;
+    on(Fetch::Asking);
+    let client = client()?;
+    let version = published(&client, base, channel)?;
+    let into = versions.join(&version);
+    if !into.is_file() {
+        let partial = versions.join(format!(".{version}.{}", std::process::id()));
+        let got = release(&client, base, &version, &platform, &partial, &mut on)
+            .and_then(|()| executable(&partial))
+            .and_then(|()| fs::rename(&partial, &into).map_err(io));
+        if let Err(err) = got {
+            let _ = fs::remove_file(&partial);
+            return Err(err);
+        }
     }
-    Ok(match native(cli) {
-        Some(version) if Some(&version) != before.as_ref() => Update::To { version },
-        _ => Update::Kept { said: said(&ran.stdout).pop().unwrap_or_default() },
-    })
+    on(Fetch::Installing);
+    relink(cli, &into)?;
+    Ok(version)
 }
 
 fn native(cli: &Path) -> Option<String> {
@@ -79,13 +89,29 @@ fn native(cli: &Path) -> Option<String> {
     own.then(|| version.to_string())
 }
 
-fn said(out: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(out)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
+fn linked(cli: &Path) -> Option<PathBuf> {
+    native(cli)?;
+    let link = fs::symlink_metadata(cli).ok()?.file_type().is_symlink();
+    let real = fs::canonicalize(cli).ok()?;
+    link.then(|| real.parent().map(Path::to_path_buf))?
+}
+
+#[cfg(unix)]
+fn relink(cli: &Path, to: &Path) -> Result<(), Error> {
+    let name = cli.file_name().unwrap_or_default().to_string_lossy();
+    let fresh = cli.with_file_name(format!(".{name}.{}", std::process::id()));
+    let _ = fs::remove_file(&fresh);
+    std::os::unix::fs::symlink(to, &fresh).map_err(io)?;
+    let placed = fs::rename(&fresh, cli).map_err(io);
+    if placed.is_err() {
+        let _ = fs::remove_file(&fresh);
+    }
+    placed
+}
+
+#[cfg(not(unix))]
+fn relink(_: &Path, _: &Path) -> Result<(), Error> {
+    Err(failed("updating isn't supported on this device"))
 }
 
 pub fn download(harness: Harness, on: impl FnMut(Fetch)) -> Result<PathBuf, Error> {
@@ -145,27 +171,11 @@ fn fetch_claude(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<()
     let platform = platform(Vendor::Claude).ok_or_else(|| failed("this device isn't supported"))?;
     on(Fetch::Asking);
     let client = client()?;
-    let version = text(&client, &format!("{base}/latest"))?;
-    let version = version.trim();
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
-    if version.is_empty() || !version.chars().all(plain) {
-        return Err(failed("the release server answered with something that isn't a version"));
-    }
-    let manifest = json(&client, &format!("{base}/{version}/manifest.json"))?;
-    let entry = &manifest["platforms"][platform.as_str()];
-    let checksum = hex_field(entry, "checksum", 64)
-        .ok_or_else(|| failed(&format!("there's no Claude Code for {platform}")))?;
-
+    let version = published(&client, base, "latest")?;
     let downloads = home.join(".claude/downloads");
     fs::create_dir_all(&downloads).map_err(io)?;
     let binary = downloads.join(format!("claude-{version}-{platform}"));
-    let url = format!("{base}/{version}/{platform}/claude");
-    let got = fetch(&client, &url, &binary, &mut on);
-    let got = got.and_then(|()| {
-        on(Fetch::Checking);
-        verify::<Sha256>(&binary, &checksum)
-    });
-    if let Err(err) = got {
+    if let Err(err) = release(&client, base, &version, &platform, &binary, &mut on) {
         let _ = fs::remove_file(&binary);
         return Err(err);
     }
@@ -189,6 +199,30 @@ fn fetch_claude(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<()
         )));
     }
     Ok(())
+}
+
+fn published(
+    client: &reqwest::blocking::Client, base: &str, channel: &str,
+) -> Result<String, Error> {
+    let version = text(client, &format!("{base}/{channel}"))?;
+    let version = version.trim();
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
+    if version.is_empty() || !version.chars().all(plain) {
+        return Err(failed("the release server answered with something that isn't a version"));
+    }
+    Ok(version.to_string())
+}
+
+fn release(
+    client: &reqwest::blocking::Client, base: &str, version: &str, platform: &str, to: &Path,
+    on: &mut impl FnMut(Fetch),
+) -> Result<(), Error> {
+    let manifest = json(client, &format!("{base}/{version}/manifest.json"))?;
+    let checksum = hex_field(&manifest["platforms"][platform], "checksum", 64)
+        .ok_or_else(|| failed(&format!("there's no Claude Code for {platform}")))?;
+    fetch(client, &format!("{base}/{version}/{platform}/claude"), to, on)?;
+    on(Fetch::Checking);
+    verify::<Sha256>(to, &checksum)
 }
 
 fn fetch_antigravity(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<(), Error> {
@@ -536,18 +570,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    const UPDATES: &str = r#"versions="$(dirname "$0")/../share/claude/versions"
-[ -e "$versions/1.0.1" ] && echo "Claude Code is up to date (1.0.1)" && exit 0
-cp "$versions/1.0.0" "$versions/1.0.1" && ln -sf "$versions/1.0.1" "$0""#;
-
-    #[cfg(unix)]
-    fn native_claude(home: &Path, script: &str) -> PathBuf {
+    fn native_claude(home: &Path) -> PathBuf {
         let versions = home.join(".local/share/claude/versions");
         let bin = home.join(".local/bin");
         fs::create_dir_all(&versions).unwrap();
         fs::create_dir_all(&bin).unwrap();
         let installed = versions.join("1.0.0");
-        fs::write(&installed, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::write(&installed, "#!/bin/sh\necho 1.0.0\n").unwrap();
         executable(&installed).unwrap();
         let cli = bin.join("claude");
         std::os::unix::fs::symlink(&installed, &cli).unwrap();
@@ -555,24 +584,69 @@ cp "$versions/1.0.0" "$versions/1.0.1" && ln -sf "$versions/1.0.1" "$0""#;
     }
 
     #[cfg(unix)]
-    #[test]
-    fn an_update_names_the_version_claude_code_moved_to() {
-        let cli = native_claude(&home(), UPDATES);
-        assert!(Harness::ClaudeCode.updatable(&cli));
-        let moved = update(Harness::ClaudeCode, &cli).unwrap();
-        assert_eq!(moved, Update::To { version: "1.0.1".into() });
-        let again = update(Harness::ClaudeCode, &cli).unwrap();
-        assert_eq!(again, Update::Kept { said: "Claude Code is up to date (1.0.1)".into() });
+    fn release_server(version: &'static str, body: &[u8], checksum: &[u8]) -> String {
+        let platform = platform(Vendor::Claude).unwrap();
+        let manifest = serde_json::json!({"platforms": {platform.clone(): {
+            "checksum": hex::<Sha256>(checksum), "size": body.len(),
+        }}});
+        let manifest_at = Box::leak(format!("/{version}/manifest.json").into_boxed_str());
+        let binary_at = Box::leak(format!("/{version}/{platform}/claude").into_boxed_str());
+        serve(vec![
+            ("/stable", format!("{version}\n").into_bytes()),
+            (manifest_at, manifest.to_string().into_bytes()),
+            (binary_at, body.to_vec()),
+        ])
     }
 
     #[cfg(unix)]
     #[test]
-    fn an_updater_that_fails_says_why() {
-        let script = "echo 'Error: Failed to install native update' >&2\n\
-                      echo 'the release server could not be reached' >&2\nexit 1";
-        let cli = native_claude(&home(), script);
-        let err = update(Harness::ClaudeCode, &cli).unwrap_err();
-        assert!(err.to_string().contains("could not be reached"), "{err}");
+    fn an_update_downloads_the_release_and_points_claude_code_at_it() {
+        if platform(Vendor::Claude).is_none() {
+            return;
+        }
+        let home = home();
+        let cli = native_claude(&home);
+        assert!(Harness::ClaudeCode.updatable(&cli));
+        assert_eq!(installed_version(Harness::ClaudeCode, &cli).as_deref(), Some("1.0.0"));
+        let body = b"#!/bin/sh\necho 2.0.0\n".to_vec();
+        let base = release_server("2.0.0", &body, &body);
+        let mut seen = Vec::new();
+        let version = update_claude(&base, "stable", &cli, |fetch| seen.push(fetch)).unwrap();
+        assert_eq!(version, "2.0.0");
+        assert_eq!(installed_version(Harness::ClaudeCode, &cli).as_deref(), Some("2.0.0"));
+        let ran = Command::new(&cli).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "2.0.0\n");
+        assert_eq!(seen.first(), Some(&Fetch::Asking));
+        assert!(
+            seen.iter()
+                .any(|fetch| matches!(fetch, Fetch::Downloading { .. }))
+        );
+        assert_eq!(seen.last(), Some(&Fetch::Installing));
+        let versions = home.join(".local/share/claude/versions");
+        let mut kept: Vec<_> = fs::read_dir(&versions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["1.0.0", "2.0.0"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tampered_update_leaves_claude_code_as_it_was() {
+        if platform(Vendor::Claude).is_none() {
+            return;
+        }
+        let home = home();
+        let cli = native_claude(&home);
+        let base = release_server("2.0.0", b"#!/bin/sh\necho evil\n", b"genuine");
+        let err = update_claude(&base, "stable", &cli, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("checksum"), "{err}");
+        assert_eq!(installed_version(Harness::ClaudeCode, &cli).as_deref(), Some("1.0.0"));
+        let left = fs::read_dir(home.join(".local/share/claude/versions"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 1);
     }
 
     #[cfg(unix)]
@@ -580,12 +654,12 @@ cp "$versions/1.0.0" "$versions/1.0.1" && ln -sf "$versions/1.0.1" "$0""#;
     fn only_a_claude_code_that_installed_itself_is_updated() {
         let home = home();
         let cli = home.join("claude");
-        fs::write(&cli, "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
-        executable(&cli).unwrap();
+        fs::write(&cli, "#!/bin/sh\n").unwrap();
         assert!(!Harness::ClaudeCode.updatable(&cli));
-        assert!(update(Harness::ClaudeCode, &cli).is_err());
-        assert!(!home.join("claude.ran").exists());
-        let native = native_claude(&home, "exit 0");
+        assert!(update(Harness::ClaudeCode, &cli, |_| {}).is_err());
+        let native = native_claude(&home);
+        let versioned = fs::canonicalize(&native).unwrap();
+        assert!(!Harness::ClaudeCode.updatable(&versioned));
         assert!(!Harness::Codex.updatable(&native));
         assert!(!Harness::Antigravity.updatable(&native));
     }

@@ -348,8 +348,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             self.news_due = None;
         }
         let quiet = self.open().is_empty() && self.tasks.is_empty();
-        let stale = self.spawned != asked || self.ran != self.installed();
-        if self.running.is_some() && stale && quiet {
+        let moved = self.running.is_some() && self.ran != self.installed();
+        if moved && !quiet {
+            self.kill().await?;
+        } else if self.running.is_some() && (moved || self.spawned != asked) && quiet {
             self.rest().await;
         }
         let settings = match self.running {

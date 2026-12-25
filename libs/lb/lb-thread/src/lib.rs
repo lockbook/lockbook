@@ -27,9 +27,9 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
 pub use access::{Access, Answer, HOLD, Wanted};
 pub use antigravity::{find as find_antigravity, models as antigravity_models};
-pub use claude::find as find_claude;
+pub use claude::{find as find_claude, models as claude_models};
 pub use codex::{find as find_codex, models as codex_models};
-pub use download::{Fetch, Update, download, update};
+pub use download::{Fetch, download, installed_version, newer, update};
 pub use fork::{fork, fork_through, seed};
 pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;

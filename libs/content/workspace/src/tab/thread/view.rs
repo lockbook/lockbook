@@ -148,20 +148,12 @@ enum Pick {
     Model(Option<String>),
     Effort(Option<String>),
     Speed(Option<String>),
+    Update,
 }
 
 type Options = Vec<(String, Option<String>)>;
 
 const DOWNLOAD: &str = "download:";
-const UPDATE: &str = "update:";
-
-fn chore(value: Option<&str>) -> Option<Harness> {
-    let value = value?;
-    let id = value
-        .strip_prefix(DOWNLOAD)
-        .or_else(|| value.strip_prefix(UPDATE))?;
-    Harness::named(id)
-}
 
 fn options(options: &[(&str, Option<&str>)]) -> Options {
     let owned =
@@ -1569,10 +1561,6 @@ impl Thread {
         let downloads = Harness::ALL
             .into_iter()
             .filter(|harness| !self.installed(*harness) && harness.downloadable());
-        let updating = self.updating.as_ref().map(|u| u.harness);
-        let updates = Harness::ALL
-            .into_iter()
-            .filter(|harness| self.updatable(*harness));
         let harnesses: Options = Harness::ALL
             .into_iter()
             .filter(|harness| self.installed(*harness))
@@ -1586,13 +1574,6 @@ impl Thread {
                     .unwrap_or_else(|| format!("Download {}", harness.title()));
                 (label, Some(format!("{DOWNLOAD}{}", harness.id())))
             }))
-            .chain(updates.map(|harness| {
-                let label = match updating == Some(harness) {
-                    true => format!("Updating {}…", harness.title()),
-                    false => format!("Update {}", harness.title()),
-                };
-                (label, Some(format!("{UPDATE}{}", harness.id())))
-            }))
             .collect();
         let choosing =
             self.forking.is_none() && harnesses.iter().any(|(_, value)| *value != agent.pref());
@@ -1602,6 +1583,18 @@ impl Thread {
         let listed = |model: &Model| (model.name.clone(), Some(model.id.clone()));
         let models: Options = match agent {
             Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
+            Agent::Runs(Harness::ClaudeCode) if !self.claude_models.is_empty() => {
+                let (default, named): (Vec<&Model>, Vec<&Model>) =
+                    self.claude_models.iter().partition(|m| m.default);
+                let default = default
+                    .first()
+                    .map_or("Default".to_string(), |m| m.name.clone());
+                named
+                    .into_iter()
+                    .map(listed)
+                    .chain([(default, None)])
+                    .collect()
+            }
             Agent::Runs(Harness::ClaudeCode) => options(&MODELS),
             Agent::Runs(Harness::Codex) => self
                 .codex_models
@@ -1709,9 +1702,21 @@ impl Thread {
                     .iter()
                     .find(|m| m.id == id)
                     .and_then(|m| m.description.clone()),
-                _ => None,
+                Agent::Runs(Harness::ClaudeCode) => self
+                    .claude_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.description.clone()),
+                Agent::Lockbook => None,
             }
         };
+        let newer = match agent {
+            Agent::Runs(harness) => self.newer(harness).map(str::to_string),
+            Agent::Lockbook => None,
+        };
+        let update_label = self
+            .updating()
+            .or_else(|| newer.as_ref().map(|v| format!("Update Claude Code to {v}")));
         let model_label = models
             .iter()
             .find(|(_, value)| value.as_deref() == model.as_deref())
@@ -1820,6 +1825,11 @@ impl Thread {
                         vec2(logo_size, logo_size),
                     );
                     paint_harness_logo(ui, t, logo_rect, agent);
+                    if update_label.is_some() {
+                        let dot = logo_rect.right_top() + vec2(-1.0, 1.0);
+                        ui.painter().circle_filled(dot, 4.5, composer_fill);
+                        ui.painter().circle_filled(dot, 3.0, t.accent());
+                    }
                     let model_name_pos = pos2(
                         logo_rect.right() - logo_inset + label_gap,
                         model_rect.center().y - model_name.size().y / 2.0,
@@ -1900,13 +1910,17 @@ impl Thread {
                         ui.ctx(),
                         &model_resp,
                         format!(
-                            "{} · {model_label} · Thinking: {}",
+                            "{} · {model_label} · Thinking: {}{}",
                             agent.title(),
                             prefs
                                 .effort
                                 .as_deref()
                                 .map(effort_label)
-                                .unwrap_or("Default".into())
+                                .unwrap_or("Default".into()),
+                            newer
+                                .as_ref()
+                                .map(|v| format!("\nClaude Code {v} is available"))
+                                .unwrap_or_default()
                         ),
                     );
                     tip_text(
@@ -1933,9 +1947,10 @@ impl Thread {
                         |menu| {
                             if show_agents {
                                 menu.set_page(1);
-                                let (installed, chores): (Vec<_>, Vec<_>) = harnesses
-                                    .iter()
-                                    .partition(|(_, v)| chore(v.as_deref()).is_none());
+                                let (installed, downloadable): (Vec<_>, Vec<_>) =
+                                    harnesses.iter().partition(|(_, v)| {
+                                        v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                    });
                                 menu.header(if begun { "Continue in new thread" } else { "Agent" });
                                 for (label, value) in installed {
                                     let choice = Pick::Harness(value.clone());
@@ -1959,16 +1974,21 @@ impl Thread {
                                         menu.item_plain(label, choice);
                                     }
                                 }
-                                if !chores.is_empty() {
+                                if !downloadable.is_empty() {
                                     menu.separator();
-                                    for (label, value) in chores {
+                                    for (label, value) in downloadable {
                                         let choice = Pick::Harness(value.clone());
-                                        let chore_agent =
-                                            chore(value.as_deref()).map(Agent::Runs);
+                                        let dl_agent = value
+                                            .as_deref()
+                                            .and_then(|v| v.strip_prefix(DOWNLOAD))
+                                            .and_then(|id| {
+                                                Harness::ALL.into_iter().find(|h| h.id() == id)
+                                            })
+                                            .map(Agent::Runs);
                                         if let Some((tex, tint)) =
-                                            chore_agent.and_then(|a| harness_logo_texture(ui, t, a))
+                                            dl_agent.and_then(|a| harness_logo_texture(ui, t, a))
                                         {
-                                            let size = match chore_agent {
+                                            let size = match dl_agent {
                                                 Some(Agent::Runs(Harness::Codex)) => {
                                                     vec2(18.0, 18.0)
                                                 }
@@ -2009,6 +2029,10 @@ impl Thread {
                                     );
                                 }
                             }
+                            if let Some(label) = &update_label {
+                                menu.separator();
+                                menu.item(phosphor::ARROW_CLOCKWISE, label.clone(), Pick::Update);
+                            }
                             if efforts.len() > 1 {
                                 menu.separator();
                                 let selected_effort = prefs
@@ -2034,7 +2058,9 @@ impl Thread {
                                 menu.separator();
                                 let logos: Vec<context_menu::MenuLogo> = harnesses
                                     .iter()
-                                    .filter(|(_, v)| chore(v.as_deref()).is_none())
+                                    .filter(|(_, v)| {
+                                        v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                    })
                                     .filter_map(|(_, value)| {
                                         let row_agent = value
                                             .as_deref()
@@ -2060,8 +2086,9 @@ impl Thread {
                                     | Pick::CloseAgents
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
+                                    | Pick::Update
                             ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
-|| matches!(choice, Pick::Harness(h) if chore(h.as_deref()).is_some())
+|| matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
                         },
                         |trigger, sub| {
                             let Pick::BrowseModels = trigger else { return };
@@ -2104,8 +2131,8 @@ impl Thread {
             let id = value.strip_prefix(DOWNLOAD)?;
             Harness::ALL.into_iter().find(|harness| harness.id() == id)
         };
-        let renew = |value: &str| Harness::named(value.strip_prefix(UPDATE)?);
         match picked {
+            Some(Pick::Update) => self.update(),
             Some(Pick::OpenAgents) => {
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
@@ -2129,9 +2156,6 @@ impl Thread {
                     ..Default::default()
                 });
                 self.download(harness);
-            }
-            Some(Pick::Harness(Some(value))) if renew(&value).is_some() => {
-                self.update(renew(&value).unwrap_or_default());
             }
             Some(Pick::Harness(harness)) => {
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
