@@ -452,13 +452,15 @@ impl Thread {
         self.user_scrolled = ui.rect_contains_pointer(rect)
             && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
         let steps = self.marker_steps(ui, rect);
-        let following = self.following;
         let held = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_down());
         let frame = ui.ctx().cumulative_frame_nr();
         let seek = self
             .seek
             .filter(|seek| frame == seek.1 + 1)
             .map(|seek| seek.0);
+        let seeking = self.seek.is_some_and(|seek| frame < seek.1 + 3);
+        self.jump &= !seeking;
+        let following = self.following && !seeking;
         let out = ui
             .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -630,7 +632,7 @@ impl Thread {
             .inner;
         let end = out.content_size.y - out.inner_rect.height();
         let at_end = out.state.clamped_offset().y >= end - 2.0;
-        self.following = at_end || (following && !self.user_scrolled && !held);
+        self.following = !seeking && (at_end || (following && !self.user_scrolled && !held));
         if at_end || self.user_scrolled || held {
             self.jump = false;
         }

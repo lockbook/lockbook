@@ -1033,6 +1033,31 @@ fn a_mark_on_the_rail_shows_its_message_goes_to_it_and_bookmarks_it() {
 }
 
 #[test]
+fn a_running_turn_is_followed_until_a_mark_is_clicked() {
+    let (mut lines, _) = exchange(4);
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let item = said(&"A line of the answer.\n\n".repeat(30));
+    lines.push(line(now, "travis", ask(turn, "question 4")));
+    lines.push(line(now, "travis", Body::Delivered { turn }));
+    lines.push(line(now, "travis", Body::Item { turn, agent: None, item }));
+    let Some((mut t, _)) = open(&lines) else { return };
+    for _ in 0..5 {
+        t.frame();
+    }
+    assert!(thread(&mut t).following);
+
+    let over = mark(&mut t, 1);
+    click(&mut t, over);
+    let landed = top(&mut t, 1);
+    assert!(landed > 0.0 && !thread(&mut t).following);
+    for _ in 0..5 {
+        t.frame();
+    }
+    assert!((top(&mut t, 1) - landed).abs() < 1.0);
+}
+
+#[test]
 fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
 
