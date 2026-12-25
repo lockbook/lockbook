@@ -1,3 +1,4 @@
+use crate::process::hidden;
 use crate::{Error, Harness};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
@@ -58,15 +59,21 @@ pub fn sign_in(
 }
 
 pub fn terminal(harness: Harness, cli: &Path) -> String {
-    let cli = cli.to_string_lossy();
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    let cli = match cli.chars().all(plain) {
-        true => cli.into_owned(),
-        false => format!("'{}'", cli.replace('\'', "'\\''")),
-    };
+    let cli = quoted(&cli.to_string_lossy(), cfg!(windows));
     match harness {
         Harness::ClaudeCode => format!("{cli} auth login"),
         Harness::Codex | Harness::Antigravity => format!("{cli} login"),
+    }
+}
+
+fn quoted(cli: &str, powershell: bool) -> String {
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric() || "/._-".contains(c) || (powershell && r"\:".contains(c))
+    };
+    match (cli.chars().all(plain), powershell) {
+        (true, _) => cli.to_string(),
+        (false, true) => format!("& '{}'", cli.replace('\'', "''")),
+        (false, false) => format!("'{}'", cli.replace('\'', "'\\''")),
     }
 }
 
@@ -99,7 +106,7 @@ struct Spoken {
 
 impl Spoken {
     fn start(cli: &Path, args: &[&str]) -> Result<Self, Error> {
-        let mut child = Command::new(cli)
+        let mut child = hidden(&mut Command::new(cli))
             .args(args)
             .env("NO_COLOR", "1")
             .current_dir(std::env::temp_dir())
@@ -267,7 +274,7 @@ fn about(said: &[String]) -> String {
 }
 
 fn claude_account(cli: &Path) -> Result<Account, Error> {
-    let ran = Command::new(cli)
+    let ran = hidden(&mut Command::new(cli))
         .args(["auth", "status", "--json"])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -613,6 +620,14 @@ mod tests {
         assert_eq!(plain, "/opt/homebrew/bin/claude auth login");
         let spaced = terminal(Harness::Codex, Path::new("/Users/me/App Support/it's/codex"));
         assert_eq!(spaced, r"'/Users/me/App Support/it'\''s/codex' login");
+    }
+
+    #[test]
+    fn on_windows_a_terminal_command_is_one_powershell_runs() {
+        let plain = r"C:\Users\me\AppData\Roaming\npm\codex.cmd";
+        assert_eq!(quoted(plain, true), plain);
+        let spaced = quoted(r"C:\Users\Jo O'Neil\.local\bin\claude.exe", true);
+        assert_eq!(spaced, r"& 'C:\Users\Jo O''Neil\.local\bin\claude.exe'");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::cli::home;
 use crate::{Error, Harness, antigravity, claude};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
@@ -30,9 +31,7 @@ impl Harness {
 }
 
 pub fn download(harness: Harness, on: impl FnMut(Fetch)) -> Result<PathBuf, Error> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| failed("there's no home folder to install into"))?;
+    let home = home().ok_or_else(|| failed("there's no home folder to install into"))?;
     match harness {
         Harness::ClaudeCode => {
             fetch_claude(CLAUDE, &home, on)?;

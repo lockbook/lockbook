@@ -9,11 +9,14 @@
 mod access;
 mod antigravity;
 mod claude;
+mod cli;
 mod codex;
 mod download;
 mod fork;
 mod harness;
 mod host;
+#[cfg(windows)]
+mod job;
 mod process;
 pub mod render;
 mod session;
@@ -208,7 +211,9 @@ impl Options {
 pub fn device_name() -> String {
     let named = std::env::var("LOCKBOOK_DEVICE").ok();
     let hostname = || {
-        let output = std::process::Command::new("hostname").output().ok()?;
+        let output = process::hidden(&mut std::process::Command::new("hostname"))
+            .output()
+            .ok()?;
         let name = String::from_utf8(output.stdout).ok()?;
         Some(name.trim().trim_end_matches(".local").to_string())
     };
@@ -386,7 +391,7 @@ fn now() -> i64 {
 /// The git checkout at `dir`, if it is one.
 pub(crate) fn checkout(dir: &Path) -> Option<Checkout> {
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = process::hidden(&mut std::process::Command::new("git"))
             .current_dir(dir)
             .args(args)
             .output()
