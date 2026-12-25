@@ -45,6 +45,7 @@ const COMPOSER_IMAGE: f32 = 140.0;
 const PROMPT_IMAGE: f32 = 260.0;
 const ANSWER_IMAGE: f32 = 480.0;
 const SHOT_IMAGE: f32 = 260.0;
+const ACCESS: &str = "access";
 
 pub struct Thread {
     pub id: Uuid,
@@ -95,7 +96,6 @@ pub struct Thread {
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
     asking: Option<Asking>,
-    reviewing: Option<String>,
     approval_code: MdLabel,
     last_approval: Option<Approval>,
     // TEMP: /note preview approvals
@@ -161,6 +161,13 @@ struct Asking {
     path: String,
     reason: String,
     write: bool,
+}
+
+impl Asking {
+    fn asks(&self) -> String {
+        let how = if self.write { "read and write in" } else { "read" };
+        format!("{how} {}", self.path)
+    }
 }
 
 pub(crate) struct Run {
@@ -366,7 +373,6 @@ impl Thread {
             rows: Vec::new(),
             tasks: Vec::new(),
             asking: None,
-            reviewing: None,
             approval_code: MdLabel::new(res.ctx.clone()),
             last_approval: None,
             // TEMP: /note preview approvals
@@ -456,9 +462,9 @@ impl Thread {
     }
 
     fn answer(&mut self, allow: bool) {
-        let Some(Asking { path, write, .. }) = self.asking.take() else { return };
+        let Some(asking) = self.asking.take() else { return };
         if allow {
-            let grant = Command::Grant { path: path.clone(), write };
+            let grant = Command::Grant { path: asking.path.clone(), write: asking.write };
             let told = |run: &Run| run.commands.send(grant.clone()).is_ok();
             if !self.run.as_ref().is_some_and(told) {
                 let run = self.begin();
@@ -466,10 +472,9 @@ impl Thread {
                 self.run = Some(run);
             }
         }
-        let how = if write { "read and write in" } else { "read" };
         self.send(match allow {
-            true => format!("Go ahead: you can {how} {path}."),
-            false => format!("No: leave {path} alone."),
+            true => format!("Go ahead: you can {}.", asking.asks()),
+            false => format!("No: leave {} alone.", asking.path),
         });
     }
 
@@ -1195,15 +1200,26 @@ impl Thread {
     }
 
     fn approvals(&self) -> Vec<Approval> {
-        let mut all = self
-            .run
-            .as_ref()
-            .map_or_else(Vec::new, |run| run.approvals.clone());
+        let access = self.asking.as_ref().map(|asking| Approval {
+            id: ACCESS.into(),
+            call: String::new(),
+            asks: asking.asks(),
+            command: None,
+            reason: Some(asking.reason.clone()),
+            wider: None,
+        });
+        let mut all: Vec<Approval> = access.into_iter().collect();
+        if let Some(run) = &self.run {
+            all.extend(run.approvals.iter().cloned());
+        }
         all.extend(self.preview_approvals.iter().cloned());
         all
     }
 
     fn approve(&mut self, approval: &str, answer: Answer) {
+        if approval == ACCESS {
+            return self.answer(answer.allows());
+        }
         if self
             .preview_approvals
             .iter()
@@ -1449,7 +1465,6 @@ impl Thread {
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
-            self.reviewing = None;
             self.error = result.err().or(self.error.take());
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
