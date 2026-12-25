@@ -56,6 +56,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             harness: opts.harness,
             running: None,
             spawned: Settings::default(),
+            ran: None,
             checked: false,
             native: None,
             dir: opts.dir.clone(),
@@ -130,6 +131,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     harness: Harness,
     running: Option<Running>,
     spawned: Settings,
+    ran: Option<PathBuf>,
     checked: bool,
     native: Option<String>,
     dir: PathBuf,
@@ -346,7 +348,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             self.news_due = None;
         }
         let quiet = self.open().is_empty() && self.tasks.is_empty();
-        if self.running.is_some() && self.spawned != asked && quiet {
+        let moved = self.running.is_some() && self.ran != self.installed();
+        if moved && !quiet {
+            self.kill().await?;
+        } else if self.running.is_some() && (moved || self.spawned != asked) && quiet {
             self.rest().await;
         }
         let settings = match self.running {
@@ -377,6 +382,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 (Some(native), _) => Session::Resume(native),
                 (None, _) => Session::New(&id),
             };
+            let installed = self.installed();
             let spawned = Running::spawn(Spawn {
                 harness: self.harness,
                 opts: self.opts,
@@ -393,6 +399,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     fresh = running.fresh();
                     self.running = Some(running);
                     self.spawned = settings.clone();
+                    self.ran = installed;
                 }
                 Err(err) => failed = Some(err.to_string()),
             }
@@ -567,6 +574,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Some(_) => Ok(()),
             None => self.stop().await,
         }
+    }
+
+    fn installed(&self) -> Option<PathBuf> {
+        let cli = match self.harness {
+            Harness::ClaudeCode => &self.opts.claude,
+            Harness::Codex => &self.opts.codex,
+            Harness::Antigravity => &self.opts.antigravity,
+        };
+        std::fs::canonicalize(cli).ok()
     }
 
     async fn rest(&mut self) {

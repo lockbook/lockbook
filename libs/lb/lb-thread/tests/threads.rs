@@ -453,6 +453,36 @@ async fn a_session_stays_up_between_messages() {
     assert_eq!(events.iter().filter(up).count(), 1, "one Claude Code ran both");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_claude_code_updated_between_messages_runs_the_next() {
+    let Some(mut opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    let (old, new) = (opts.claude.clone(), opts.dir.join("newer"));
+    std::fs::copy(&old, &new).unwrap();
+    opts.claude = opts.dir.join("claude");
+    std::os::unix::fs::symlink(&old, &opts.claude).unwrap();
+    let cli = opts.claude.clone();
+
+    let events = hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("hello")).unwrap();
+        line(&mut events, "the first ends", |body| matches!(body, Body::End { .. })).await;
+        std::fs::remove_file(&cli).unwrap();
+        std::os::unix::fs::symlink(&new, &cli).unwrap();
+        commands.send(message("again")).unwrap();
+        line(&mut events, "the second ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["heard 0 earlier: hello", "heard 1 earlier: again"]);
+    assert_eq!(ends(&buffer), [Some(Outcome::Done), Some(Outcome::Done)]);
+    let up = |event: &&Event| matches!(event, Event::Process(Some(_)));
+    assert_eq!(events.iter().filter(up).count(), 2, "the newer Claude Code ran the second");
+}
+
 #[tokio::test]
 async fn a_message_sent_into_a_turn_is_taken_up_at_its_next_step() {
     let Some(opts) = device("mac") else { return };

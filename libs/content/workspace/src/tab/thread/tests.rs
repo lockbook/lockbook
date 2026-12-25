@@ -1613,3 +1613,17 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
     );
     assert!(thread.rows[1].view.answer.ends_with(": second"));
 }
+
+#[test]
+fn a_chosen_model_is_never_shown_as_the_default() {
+    let offered = || {
+        let row = |name: &str, id: Option<&str>| (name.to_string(), id.map(str::to_string));
+        vec![row("Fable 5.2", Some("fable")), row("Default (Opus 5.6)", None)]
+    };
+    let mut models = offered();
+    assert_eq!(view::chosen_row(&mut models, "fable".into()), "fable");
+    assert_eq!(view::chosen_row(&mut models, "claude-fable-5-2".into()), "fable");
+    assert_eq!(models, offered());
+    assert_eq!(view::chosen_row(&mut models, "claude-opus-5-5".into()), "claude-opus-5-5");
+    assert_eq!(models[0], ("Opus 5.5".to_string(), Some("claude-opus-5-5".to_string())));
+}

@@ -74,6 +74,14 @@ pub struct Thread {
     agy_listing: Option<Receiver<Vec<Model>>>,
     agy_listed: bool,
     downloading: Option<Downloading>,
+    claude_models: Vec<Model>,
+    claude_listing: Option<Receiver<Vec<Model>>>,
+    claude_listed: Option<PathBuf>,
+    newer: Option<String>,
+    newer_asking: Option<Receiver<Option<String>>>,
+    newer_asked: Option<(PathBuf, Instant)>,
+    updating: Option<Updating>,
+    updated: Option<String>,
     account: Option<(Harness, Signed)>,
     rechecking: Option<Receiver<Result<Account, String>>>,
     focused: bool,
@@ -237,6 +245,13 @@ struct Downloading {
     done: Option<Receiver<Result<PathBuf, String>>>,
 }
 
+struct Updating {
+    fetch: Arc<Mutex<Fetch>>,
+    done: Option<Receiver<Result<String, String>>>,
+}
+
+const NEWER_EVERY: Duration = Duration::from_secs(60 * 60);
+
 enum Signed {
     Checking(Option<Receiver<Result<Account, String>>>),
     In,
@@ -331,6 +346,14 @@ impl Thread {
             agy_listing: None,
             agy_listed: false,
             downloading: None,
+            claude_models: Vec::new(),
+            claude_listing: None,
+            claude_listed: None,
+            newer: None,
+            newer_asking: None,
+            newer_asked: None,
+            updating: None,
+            updated: None,
             account: None,
             rechecking: None,
             focused: true,
@@ -533,6 +556,7 @@ impl Thread {
             return;
         }
         self.error = None;
+        self.updated = None;
         if !self.lockbook() {
             if self.prefs.dir.is_none() && self.buffer.session().is_none() {
                 if let Some(dir) = scratch_dir_path() {
@@ -788,7 +812,9 @@ impl Thread {
         if let Some(listed) = arrived(&mut self.agy_listing) {
             self.antigravity_models = listed;
         }
+        self.poll_claude();
         self.poll_download();
+        self.poll_update();
         self.poll_account();
     }
 
@@ -985,23 +1011,83 @@ impl Thread {
 
     fn fetching(&self) -> Option<String> {
         let downloading = self.downloading.as_ref()?;
-        let title = downloading.harness.title();
-        let fetch = downloading
-            .fetch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        Some(match fetch {
-            Fetch::Asking => format!("Finding {title}…"),
-            Fetch::Downloading { got, of: Some(of) } if of > 0 => {
-                format!("Downloading {title} {}%", got * 100 / of)
+        Some(progress(&downloading.fetch, downloading.harness.title(), "Downloading"))
+    }
+
+    fn poll_claude(&mut self) {
+        let runs = self.agent() == Agent::Runs(Harness::ClaudeCode);
+        let real = runs
+            .then(|| std::fs::canonicalize(&self.claude).ok())
+            .flatten();
+        let Some(real) = real else { return };
+        if self.claude_listed.as_ref() != Some(&real) && self.claude_listing.is_none() {
+            self.claude_listed = Some(real.clone());
+            let claude = self.claude.clone();
+            self.claude_listing = Some(spawn(&self.ctx, move || claude_models(claude)));
+        }
+        if let Some(listed) = arrived(&mut self.claude_listing) {
+            self.claude_models = listed;
+        }
+        let due = match &self.newer_asked {
+            Some((asked, at)) => *asked != real || at.elapsed() > NEWER_EVERY,
+            None => true,
+        };
+        if due && self.newer_asking.is_none() && self.updating.is_none() {
+            self.newer_asked = Some((real, Instant::now()));
+            let claude = self.claude.clone();
+            let newer = move || {
+                lb_thread::newer(Harness::ClaudeCode, &claude)
+                    .ok()
+                    .flatten()
+            };
+            self.newer_asking = Some(spawn(&self.ctx, newer));
+        }
+        if let Some(newer) = arrived(&mut self.newer_asking) {
+            self.newer = newer;
+        }
+    }
+
+    fn newer(&self, harness: Harness) -> Option<&str> {
+        let runs = harness == Harness::ClaudeCode && self.agent() == Agent::Runs(harness);
+        self.newer.as_deref().filter(|_| runs)
+    }
+
+    fn update(&mut self) {
+        if self.updating.is_some() || self.newer(Harness::ClaudeCode).is_none() {
+            return;
+        }
+        let fetch = Arc::new(Mutex::new(Fetch::Asking));
+        let (seen, ctx, claude) = (fetch.clone(), self.ctx.clone(), self.claude.clone());
+        let done = spawn(&self.ctx, move || {
+            let on = |now| {
+                *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+                ctx.request_repaint();
+            };
+            lb_thread::update(Harness::ClaudeCode, &claude, on).map_err(|err| err.to_string())
+        });
+        self.error = None;
+        self.updated = None;
+        self.updating = Some(Updating { fetch, done: Some(done) });
+    }
+
+    fn poll_update(&mut self) {
+        let Some(updating) = &mut self.updating else { return };
+        let Some(done) = arrived(&mut updating.done) else { return };
+        self.updating = None;
+        match done {
+            Ok(version) => {
+                self.newer = None;
+                self.updated = Some(format!(
+                    "Updated Claude Code to {version}. This thread's next message runs on it."
+                ));
             }
-            Fetch::Downloading { got, .. } => {
-                format!("Downloading {title} {} MB", got / (1024 * 1024))
-            }
-            Fetch::Checking => format!("Checking {title}…"),
-            Fetch::Installing => format!("Installing {title}…"),
-        })
+            Err(err) => self.error = Some(format!("Couldn't update Claude Code: {err}")),
+        }
+    }
+
+    fn updating(&self) -> Option<String> {
+        let updating = self.updating.as_ref()?;
+        Some(progress(&updating.fetch, "Claude Code", "Updating"))
     }
 
     pub fn composing(&self) -> bool {
@@ -1456,6 +1542,41 @@ impl Agent {
             Agent::Runs(harness) => Some(harness.id().to_string()),
         }
     }
+}
+
+fn progress(fetch: &Mutex<Fetch>, title: &str, doing: &str) -> String {
+    let fetch = fetch
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match fetch {
+        Fetch::Asking => format!("Finding {title}…"),
+        Fetch::Downloading { got, of: Some(of) } if of > 0 => {
+            format!("{doing} {title} {}%", got * 100 / of)
+        }
+        Fetch::Downloading { got, .. } => format!("{doing} {title} {} MB", got / (1024 * 1024)),
+        Fetch::Checking => format!("Checking {title}…"),
+        Fetch::Installing => format!("Installing {title}…"),
+    }
+}
+
+fn claude_models(claude: PathBuf) -> Vec<Model> {
+    static LISTED: Mutex<Option<(PathBuf, Vec<Model>)>> = Mutex::new(None);
+    let real = std::fs::canonicalize(&claude).unwrap_or(claude.clone());
+    if let Ok(guard) = LISTED.lock() {
+        if let Some((path, models)) = guard.as_ref() {
+            if *path == real && !models.is_empty() {
+                return models.clone();
+            }
+        }
+    }
+    let listed = block_on(lb_thread::claude_models(&claude)).unwrap_or_default();
+    if !listed.is_empty() {
+        if let Ok(mut guard) = LISTED.lock() {
+            *guard = Some((real, listed.clone()));
+        }
+    }
+    listed
 }
 
 fn codex_models(codex: PathBuf) -> Vec<Model> {
