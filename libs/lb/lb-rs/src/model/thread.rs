@@ -103,6 +103,9 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         write: bool,
     },
+    Control {
+        action: Control,
+    },
     Task {
         task: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +118,89 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Control {
+    Send {
+        session: Uuid,
+        prompt: String,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replace: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        grant: Option<Uuid>,
+    },
+    Settings {
+        models: Vec<Model>,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+        permission: Option<String>,
+    },
+    Replacing {
+        turn: Uuid,
+    },
+    Stop {
+        turn: Uuid,
+    },
+    StopTask {
+        task: String,
+        started: Uuid,
+    },
+    Approvals {
+        turn: Option<Uuid>,
+        pending: Vec<Approval>,
+    },
+    Answer {
+        approval: String,
+        answer: Answer,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub efforts: Vec<String>,
+    pub effort: Option<String>,
+    pub service_tiers: Vec<ServiceTier>,
+    pub default: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Approval {
+    pub id: String,
+    pub call: String,
+    pub asks: String,
+    /// Raw shell command when the approval is for executing one, for syntax highlighting.
+    pub command: Option<String>,
+    pub reason: Option<String>,
+    pub wider: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Deny,
+    Allow,
+    AllowWider,
+}
+
+impl Answer {
+    pub fn allows(self) -> bool {
+        self != Answer::Deny
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -274,9 +360,11 @@ impl Body {
             | Body::End { turn, .. }
             | Body::Delivered { turn } => Some(*turn),
             Body::Task { turn, .. } => *turn,
-            Body::Fork { .. } | Body::Session { .. } | Body::Rewind { .. } | Body::Grant { .. } => {
-                None
-            }
+            Body::Control { .. }
+            | Body::Fork { .. }
+            | Body::Session { .. }
+            | Body::Rewind { .. }
+            | Body::Grant { .. } => None,
         }
     }
 }
@@ -284,6 +372,7 @@ impl Body {
 /// Where a thread's session lives.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Session<'a> {
+    pub id: Uuid,
     /// The host: the account and device that run the session.
     pub by: &'a str,
     pub device: &'a str,
@@ -478,7 +567,8 @@ impl Buffer {
                         turns.truncate(at);
                     }
                 }
-                Body::Fork { .. }
+                Body::Control { .. }
+                | Body::Fork { .. }
                 | Body::Session { .. }
                 | Body::Grant { .. }
                 | Body::Task { .. } => {}
@@ -532,11 +622,18 @@ impl Buffer {
             let Body::Session { harness, native, cwd } = &line.body else { continue };
             match &mut found {
                 None => {
-                    found =
-                        Some(Session { by: &line.by, device: &line.device, harness, native, cwd })
+                    found = Some(Session {
+                        id: line.id,
+                        by: &line.by,
+                        device: &line.device,
+                        harness,
+                        native,
+                        cwd,
+                    })
                 }
                 Some(session) if session.by == line.by && session.device == line.device => {
-                    (session.harness, session.native, session.cwd) = (harness, native, cwd);
+                    (session.id, session.harness, session.native, session.cwd) =
+                        (line.id, harness, native, cwd);
                 }
                 Some(_) => {}
             }

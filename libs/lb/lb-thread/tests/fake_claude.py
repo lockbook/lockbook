@@ -331,6 +331,21 @@ def turn(message):
     told = " with a record" if "<thread-history>" in prompt else ""
     answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
     answer += "".join(f" + {steer}" for steer in steers)
+    if "permission" in words and flag("--permission-prompt-tool") == "stdio":
+        request = f"ask-{time.time()}"
+        original = {"command": "git status"}
+        emit({"type": "control_request", "request_id": request,
+              "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                          "tool_use_id": call, "input": original}})
+        with changed:
+            changed.wait_for(lambda: request in replies or state["eof"], timeout=10)
+            reply = replies.pop(request, None) or {}
+        if reply == {"behavior": "allow", "updatedInput": original}:
+            answer = "allowed"
+        elif reply.get("behavior") == "deny":
+            answer = "denied"
+        else:
+            answer = "invalid response"
     asked = re.search(r"lockbook:(\w+):(\S+)", prompt)
     patience = re.search(r"mcp-timeout:(\d+)", prompt)
     if asked and "--mcp-config" in sys.argv:

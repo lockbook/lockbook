@@ -562,6 +562,124 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
 }
 
 #[test]
+fn a_remote_session_with_the_same_device_name_keeps_its_queue_and_settings() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    let me = Me { by: a.me.clone(), device: a.device.clone() };
+    let session = me.line(Body::Session {
+        harness: "codex".into(),
+        native: "on the laptop".into(),
+        cwd: DIR.into(),
+    });
+    let settings = me.line(Body::Control {
+        action: Control::Settings {
+            models: Vec::new(),
+            model: None,
+            effort: None,
+            permission: Some("read-only".into()),
+            service_tier: None,
+        },
+    });
+    let queued = me.line(Body::Control {
+        action: Control::Send {
+            session: session.id,
+            prompt: "keep going".into(),
+            model: Some("chosen".into()),
+            effort: Some("high".into()),
+            service_tier: Some("priority".into()),
+            replace: None,
+            grant: None,
+        },
+    });
+    let (id, turn) = (session.id, queued.id);
+    a.v3 = true;
+    a.take(vec![session, settings.clone(), queued]);
+    assert_eq!(a.host(), Host::Remote(id));
+    assert!(a.run.is_none());
+    assert!(a.state(&a.rows[0].view, 0) == State::Queued);
+    assert_eq!(a.settings().model.as_deref(), Some("chosen"));
+    assert_eq!(a.settings().effort.as_deref(), Some("high"));
+    assert_eq!(a.settings().service_tier.as_deref(), Some("priority"));
+    assert_eq!(a.settings().permission.as_deref(), Some("read-only"));
+    a.take(vec![me.line(ask(turn, "keep going")), me.line(Body::Delivered { turn })]);
+    assert_eq!(a.rows.len(), 1);
+    assert!(a.state(&a.rows[0].view, 0) == State::Running);
+    a.take(vec![me.line(Body::End { turn, outcome: Outcome::Done, detail: None })]);
+    assert!(all_ended(a, 1));
+    a.take(vec![me.line(settings.body)]);
+    assert!(a.settings().model.is_none());
+}
+
+#[test]
+fn a_tab_follows_the_run_another_window_hosts() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    let me = Me { by: a.me.clone(), device: a.device.clone() };
+    let session = me.line(Body::Session {
+        harness: "codex".into(),
+        native: "in the other window".into(),
+        cwd: DIR.into(),
+    });
+    let published = |permission: Option<&str>| {
+        me.line(Body::Control {
+            action: Control::Settings {
+                models: Vec::new(),
+                model: Some("chosen".into()),
+                effort: None,
+                permission: permission.map(str::to_string),
+                service_tier: None,
+            },
+        })
+    };
+    let turn = Uuid::new_v4();
+    let asked = Approval {
+        id: "token".into(),
+        call: String::new(),
+        asks: "run `make`".into(),
+        command: Some("make".into()),
+        reason: None,
+        wider: None,
+    };
+    let pending = Control::Approvals { turn: Some(turn), pending: vec![asked.clone()] };
+    (a.v3, a.local_session) = (true, true);
+    a.take(vec![
+        session,
+        published(Some("read-only")),
+        me.line(ask(turn, "build it")),
+        me.line(Body::Delivered { turn }),
+        me.line(Body::Control { action: pending }),
+    ]);
+    assert_eq!(a.host(), Host::Here);
+    assert_eq!(a.settings().permission.as_deref(), Some("read-only"));
+    assert_eq!(a.settings().model.as_deref(), Some("chosen"));
+    a.poll_run();
+    assert!(!a.active_turn() && a.approvals().is_empty());
+
+    let ((commands, _taken), (_ran, rx)) = (unbounded_channel(), channel());
+    let other = Run {
+        commands,
+        rx,
+        open: HashSet::from([turn]),
+        hosting: None,
+        heard: Vec::new(),
+        approvals: Vec::new(),
+        done: false,
+    };
+    Supervisor::track(id, &other);
+    a.poll_run();
+    assert!(a.active_turn() && a.working());
+    assert_eq!(a.approvals(), [asked]);
+    let now = chrono::Local::now().timestamp_millis();
+    a.take(vec![me.line(Body::Delivered { turn }), published(None)]);
+    assert!(a.state(&a.rows[0].view, now) == State::Running);
+    assert_eq!(a.settings().permission, None);
+
+    drop(other);
+    a.poll_run();
+    assert!(!a.active_turn() && a.approvals().is_empty());
+}
+
+#[test]
 fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     let now = chrono::Local::now().timestamp_millis();
     let (mut lines, underway) = sample(now);
@@ -792,11 +910,15 @@ fn access_the_agent_asks_for_is_the_users_to_give() {
         Asking { path: "/elsewhere/".into(), reason: "to compare the plans".into(), write: false };
     open(&mut t, "running.thread", asking(&me, &me, true, false));
     t.frame();
-    assert_eq!(thread(&mut t).asking, Some(asked.clone()), "asked while the turn runs");
+    assert_eq!(
+        thread(&mut t).asking.as_ref().map(|(_, a)| a),
+        Some(&asked),
+        "asked while the turn runs"
+    );
 
     open(&mut t, "asked.thread", asking(&me, &me, true, true));
     t.frame();
-    assert_eq!(thread(&mut t).asking, Some(asked));
+    assert_eq!(thread(&mut t).asking.as_ref().map(|(_, a)| a), Some(&asked));
     let shown = thread(&mut t).approvals()[0].clone();
     assert_eq!(shown.asks, "read /elsewhere/");
     assert_eq!(shown.reason.as_deref(), Some("to compare the plans"));
@@ -1374,16 +1496,7 @@ fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
     t.ws.open_file(id, true, true);
     until(&mut t, "the tab reclaims the run", |a| a.working());
     assert_eq!(thread(&mut t).approvals(), asked);
-    let deny = thread(&mut t)
-        .salt
-        .with(("approval_btn", &asked[0].id, "Deny"));
-    let pos = t
-        .ctx
-        .read_response(deny)
-        .expect("the prompt is visible")
-        .rect
-        .center();
-    click(&mut t, pos);
+    approval_button(&mut t, &asked[0], "Deny");
     until(&mut t, "denied", |a| all_ended(a, 1));
     assert!(thread(&mut t).approvals().is_empty());
     assert!(thread(&mut t).rows[0].view.answer.starts_with("decline:"));
@@ -1411,6 +1524,23 @@ fn read_only_applies_to_lockbook_tools_even_on_resume() {
     assert!(t.ws.core.get_by_path("/readonly-test.md").is_ok());
 }
 
+fn approval_button(t: &mut TestWs, approval: &Approval, label: &str) {
+    t.frame_after(0.5, Vec::new());
+    t.frame();
+    let panel = thread(t);
+    let shown = &panel.approval_code.renderer.buffer.current.text;
+    let request = approval.command.as_deref().unwrap_or(&approval.asks);
+    assert!(shown.contains(request), "{shown}");
+    let button = panel.salt.with(("approval_btn", &approval.id, label));
+    let pos = t
+        .ctx
+        .read_response(button)
+        .expect("approval button")
+        .rect
+        .center();
+    click(t, pos);
+}
+
 #[test]
 fn the_card_holds_the_whole_command() {
     let Some((mut t, _)) = open_codex() else { return };
@@ -1421,10 +1551,8 @@ fn the_card_holds_the_whole_command() {
         until(&mut t, "approval", |a| !a.approvals().is_empty());
         t.frame();
         let approval = thread(&mut t).approvals()[0].clone();
-        let shown = &thread(&mut t).approval_code.renderer.buffer.current.text;
-        assert!(shown.contains(expected), "{shown}");
-        let deny = on_card(&mut t, &approval.id, "Deny");
-        click(&mut t, deny);
+        assert!(approval.asks.contains(expected), "{approval:?}");
+        approval_button(&mut t, &approval, "Deny");
         until(&mut t, "denied", |a| all_ended(a, n));
     }
 }
@@ -1508,10 +1636,20 @@ fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
     t.ws.core.write_document(file.id, b"buy bread").unwrap();
     assert_eq!(agy_turn(&mut t, "lockbook:read:/work/note.md"), "lockbook said: buy bread");
     assert!(agy_turn(&mut t, "lockbook:read:/work/pairing.thread").starts_with("lockbook said:"));
-    assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
+    thread(&mut t).send("lockbook:read:/plan.md".into());
+    until(&mut t, "access prompt", |a| !a.approvals().is_empty());
+    let asked = thread(&mut t).approvals().remove(0);
+    approval_button(&mut t, &asked, "Deny");
+    until(&mut t, "access denied", |a| all_ended(a, 4));
+    assert!(
+        thread(&mut t).rows[3]
+            .view
+            .answer
+            .starts_with("lockbook error:")
+    );
 
     agy_turn(&mut t, "lockbook:request_access:/plan.md");
-    assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
+    assert_eq!(thread(&mut t).asking.as_ref().unwrap().1.path, "/plan.md");
     thread(&mut t).answer(true);
     until(&mut t, "grant accepted", |a| all_ended(a, 6));
     assert_eq!(agy_turn(&mut t, "lockbook:read:/plan.md"), "lockbook said: launch on Tuesday");
@@ -1559,8 +1697,7 @@ fn antigravity_approvals_work_in_the_tab() {
     t.frame();
     let approval = thread(&mut t).approvals()[0].clone();
     assert!(approval.asks.contains("echo first\necho second"), "{approval:?}");
-    let deny = on_card(&mut t, &approval.id, "Deny");
-    click(&mut t, deny);
+    approval_button(&mut t, &approval, "Deny");
     until(&mut t, "denied", |a| all_ended(a, 1));
     let answer = &thread(&mut t).rows[0].view.answer;
     assert!(answer.starts_with("reject_once:"), "{answer}");
@@ -1585,8 +1722,7 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
     let send_now = |turn: Uuid| salt.with(turn).with(("ask", 0usize));
     let remove = |turn: Uuid| salt.with(turn).with(("ask", 1usize));
 
-    let send_second = t
-        .ctx
+    t.ctx
         .read_response(send_now(second))
         .expect("first queued message shows Send now");
     assert!(
@@ -1600,6 +1736,8 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
 
     click(&mut t, remove_third.rect.center());
     until(&mut t, "third removed", |a| a.rows[2].view.ended.is_some());
+    act(&mut t, Vec::new());
+    let send_second = t.ctx.read_response(send_now(second)).unwrap();
     click(&mut t, send_second.rect.center());
     until(&mut t, "all end", |a| all_ended(a, 3));
 

@@ -55,6 +55,7 @@ pub struct Lb<S = Network, D = AsyncDocs> {
     /// it on for the devices they need before using them.
     pub attachments_folders: bool,
     pub(crate) live: Arc<service::presence::Live>,
+    pub(crate) thread_signatures: Arc<service::thread::Signatures>,
     #[cfg(all(unix, not(target_os = "ios")))]
     /// None for an instance that shares its database with no other process.
     pub(crate) ipc: Option<Arc<Ipc>>,
@@ -150,6 +151,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             syncer,
             attachments_folders: ATTACHMENTS_FOLDERS,
             live: Default::default(),
+            thread_signatures: Default::default(),
             events,
             status,
             user_last_seen,

@@ -4,7 +4,8 @@ use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::thread::{Body, Buffer, Line, Outcome, TaskStatus};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -43,7 +44,16 @@ pub async fn recover<S: Server, D: LocalDocuments>(
 ) -> Result<Vec<Line>, Error> {
     let me = Me { by: lb.get_account()?.username.clone(), device: device.to_string() };
     let Ok(lease) = Lease::take(lb, thread).await else { return Ok(Vec::new()) };
-    let lines = lost(&read(lb, thread).await?, &me);
+    let buffer = if lb.is_v3(thread).await? {
+        let buffer = lb.verified_thread(thread).await?;
+        if !crate::remote::local(&lb.config.writeable_path, thread, &buffer) {
+            return Ok(Vec::new());
+        }
+        buffer
+    } else {
+        read(lb, thread).await?
+    };
+    let lines = lost(&buffer, &me);
     for line in &lines {
         append(lb, thread, line).await?;
     }
@@ -80,13 +90,46 @@ pub fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
 pub struct Lease(#[allow(dead_code)] File);
 
 impl Lease {
+    fn dir(path: &str) -> PathBuf {
+        match path {
+            "" => std::env::temp_dir().join("lockbook-threads"),
+            path => Path::new(path).join("threads"),
+        }
+    }
+
+    fn host(path: &str, thread: Uuid) -> PathBuf {
+        Self::dir(path).join(format!("{thread}.host"))
+    }
+
+    pub fn hosted(path: &str) -> Vec<Uuid> {
+        let Ok(files) = std::fs::read_dir(Self::dir(path)) else { return Vec::new() };
+        files
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name();
+                name.to_str()?.strip_suffix(".host")?.parse().ok()
+            })
+            .collect()
+    }
+
+    pub fn session(path: &str, thread: Uuid) -> Option<Uuid> {
+        let bytes = std::fs::read(Self::host(path, thread)).ok()?;
+        Uuid::from_slice(&bytes).ok()
+    }
+
+    pub(crate) fn register(path: &str, thread: Uuid, session: Uuid) -> Result<(), Error> {
+        if Self::session(path, thread).is_none() {
+            let mut file = File::create(Self::host(path, thread))?;
+            file.write_all(session.as_bytes())?;
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+
     pub async fn take<S: Server, D: LocalDocuments>(
         lb: &Lb<S, D>, thread: Uuid,
     ) -> Result<Self, Error> {
-        let dir = match lb.config.writeable_path.as_str() {
-            "" => std::env::temp_dir().join("lockbook-threads"),
-            path => Path::new(path).join("threads"),
-        };
+        let dir = Self::dir(&lb.config.writeable_path);
         std::fs::create_dir_all(&dir)?;
         let file = OpenOptions::new()
             .create(true)

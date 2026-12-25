@@ -15,6 +15,7 @@ mod fork;
 mod harness;
 mod host;
 mod process;
+pub mod remote;
 pub mod render;
 mod session;
 mod signin;
@@ -105,6 +106,7 @@ pub struct Options {
     pub sessions: PathBuf,
     pub serve: Option<Serve>,
     pub hold: Duration,
+    pub remote: Option<remote::Permissions>,
 }
 
 pub const TOOLS: &str = "lockbook";
@@ -200,6 +202,7 @@ impl Options {
             sessions: claude::sessions(),
             serve: None,
             hold: HOLD,
+            remote: None,
         }
     }
 }
@@ -296,6 +299,9 @@ pub async fn send<S: Server, D: LocalDocuments>(
 pub async fn read<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid,
 ) -> Result<Buffer, Error> {
+    if lb.is_own_v3_thread(thread).await? {
+        return Ok(lb.verified_thread(thread).await?);
+    }
     Ok(Buffer::new(&lb.read_document(thread).await?))
 }
 
@@ -303,28 +309,53 @@ pub async fn read<S: Server, D: LocalDocuments>(
 pub(crate) async fn append<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, line: &Line,
 ) -> Result<(), Error> {
-    append_lines(lb, thread, std::slice::from_ref(line)).await
+    append_lines(lb, thread, std::slice::from_ref(line), None).await
 }
 
 /// Commit related lines in one document update so a reader cannot see half a rewind.
 pub(crate) async fn append_lines<S: Server, D: LocalDocuments>(
-    lb: &Lb<S, D>, thread: Uuid, lines: &[Line],
+    lb: &Lb<S, D>, thread: Uuid, lines: &[Line], origin: Option<Uuid>,
 ) -> Result<(), Error> {
-    let base = lb.read_document(thread).await?;
-    let mut buffer = Buffer::new(&base);
-    for line in lines {
-        buffer.push(line.clone());
+    if !lb.is_v3(thread).await? {
+        let base = lb.read_document(thread).await?;
+        let mut buffer = Buffer::new(&base);
+        for line in lines {
+            buffer.push(line.clone());
+        }
+        lb.write_from_base(thread, &base, buffer.serialize(), None)
+            .await?;
+        return Ok(());
     }
-    lb.write_from_base(thread, &base, buffer.serialize(), None)
-        .await?;
-    Ok(())
+    let mut added = Buffer::default();
+    for line in lines {
+        added.push(line.clone());
+    }
+    let added = added.serialize();
+    loop {
+        let (hmac, mut content) = lb.read_document_with_hmac(thread).await?;
+        if !content.is_empty() && !content.ends_with(b"\n") {
+            return Err(Error::Thread("The thread ends with an incomplete line.".into()));
+        }
+        content.extend_from_slice(&added);
+        match lb.safe_write_diff(thread, hmac, &content, origin).await {
+            Err(err) if err.kind == lb_rs::LbErrKind::ReReadRequired => continue,
+            other => return Ok(other.map(drop)?),
+        }
+    }
 }
 
 /// Syncs until the server has this device's version of the thread.
 pub async fn push<S: Server, D: LocalDocuments>(lb: &Lb<S, D>, thread: Uuid) -> Result<(), Error> {
+    let v3 = lb.is_v3(thread).await?;
+    if v3 && lb.local_changes().await.is_empty() {
+        return Ok(lb.sync_doc_v3(thread).await?);
+    }
     for _ in 0..5 {
         sync(lb).await?;
         if !lb.local_changes().await.contains(&thread) {
+            if v3 {
+                lb.push_doc_v3(thread).await?;
+            }
             return Ok(());
         }
     }
@@ -357,6 +388,19 @@ pub fn embeds(prompt: &str) -> Vec<&str> {
         rest = &rest[open + 2 + close..];
     }
     links
+}
+
+pub(crate) fn media(link: &str) -> Option<&'static str> {
+    if link.contains("://") {
+        return None;
+    }
+    match link.rsplit('.').next()?.to_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
 }
 
 pub struct Me {

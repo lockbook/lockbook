@@ -1,27 +1,30 @@
-use crate::claude;
 use crate::harness::{
     self, Approval, Frame, Harness, Lifecycle, Picture, Rewound, Running, Session, Shot, Spawn,
     Stream, TaskBegan, TaskEnded, Turned,
 };
+use crate::remote::{FIRST_RETRY, LAST_RETRY, PATIENCE};
 use crate::session::{Command, Lease, lost};
 use crate::{
-    Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, embeds, push,
-    read, sync,
+    Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, embeds, media,
+    push, read, sync,
 };
+use crate::{claude, remote};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
-use lb_rs::model::thread::{Body, Item, Origin, Outcome, TaskKind, TaskStatus};
+use lb_rs::model::thread::{Body, Control, Item, Origin, Outcome, TaskKind, TaskStatus};
+use lb_rs::service::events::{Actor, Event as LbEvent};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -35,14 +38,30 @@ pub async fn host<S: Server, D: LocalDocuments>(
 ) -> Result<(), Error> {
     let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
     let _lease = Lease::take(lb, thread).await?;
+    let v3 = lb.is_v3(thread).await?;
     let (dirty, finished) = (Notify::new(), AtomicBool::new(false));
     let pushing = async {
+        let mut retry = None;
         loop {
-            dirty.notified().await;
+            match &mut retry {
+                None => dirty.notified().await,
+                Some(wait) => {
+                    if timeout(*wait, dirty.notified()).await.is_err() {
+                        *wait = (*wait * 2).min(LAST_RETRY);
+                    }
+                }
+            }
             if finished.load(Ordering::SeqCst) {
                 break;
             }
+            if v3 && remote::push(lb, thread).await.is_ok() {
+                retry = None;
+                continue;
+            }
             let _ = lb.sync().await;
+            if v3 {
+                retry.get_or_insert(FIRST_RETRY);
+            }
         }
     };
     let hosting = async {
@@ -53,6 +72,11 @@ pub async fn host<S: Server, D: LocalDocuments>(
             opts,
             on_event,
             dirty: &dirty,
+            v3,
+            refresh: false,
+            expected: None,
+            ready: None,
+            published: Default::default(),
             harness: opts.harness,
             running: None,
             spawned: Settings::default(),
@@ -83,6 +107,8 @@ pub async fn host<S: Server, D: LocalDocuments>(
         };
         let hosted = host.run(&mut commands).await;
         host.shut(hosted.is_err()).await;
+        let cleared = host.publish().await;
+        let hosted = hosted.and(cleared);
         finished.store(true, Ordering::SeqCst);
         dirty.notify_one();
         (hosted, host.wrote)
@@ -127,6 +153,11 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     opts: &'a Options,
     on_event: F,
     dirty: &'a Notify,
+    v3: bool,
+    refresh: bool,
+    expected: Option<(Uuid, Instant)>,
+    ready: Option<Uuid>,
+    published: remote::Published,
 
     harness: Harness,
     running: Option<Running>,
@@ -169,7 +200,19 @@ async fn next(running: &mut Option<Running>) -> std::io::Result<Option<Vec<Frame
 impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn run(&mut self, commands: &mut UnboundedReceiver<Command>) -> Result<(), Error> {
         let mut listening = true;
+        let mut events = self.lb.subscribe();
+        let remote = self.v3 && self.opts.remote.is_some();
+        if remote && Lease::session(&self.lb.config.writeable_path, self.thread).is_some() {
+            self.check().await?;
+            self.refresh = true;
+        }
         loop {
+            self.publish().await?;
+            if remote && self.refresh && !self.closing {
+                self.refresh = false;
+                self.receive().await?;
+                continue;
+            }
             let idle = self.current.is_none() && self.waiting.is_empty();
             let quiet = idle && self.tasks.is_empty() && self.held.is_empty();
             match (quiet, self.quiet_since) {
@@ -196,7 +239,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 .held
                 .iter()
                 .map(|held| held.since + self.opts.hold)
-                .min();
+                .min()
+                .filter(|_| !remote);
             let deadline = holding.map_or(deadline, |until| until.min(deadline));
             tokio::select! {
                 command = commands.recv(), if listening => match command {
@@ -205,6 +249,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                         listening = false;
                         self.close().await?;
                     }
+                },
+                event = events.recv(), if remote && !self.closing => match event {
+                    Ok(LbEvent::DocumentWritten(id, Actor::Sync | Actor::User(Some(_)))) if id == self.thread => self.refresh = true,
+                    Ok(LbEvent::IpcChangesApplied) | Err(RecvError::Lagged(_)) => self.refresh = true,
+                    Err(RecvError::Closed) => return Ok(()),
+                    _ => {}
                 },
                 frames = next(&mut self.running) => self.frames(frames).await?,
                 _ = tokio::time::sleep_until(deadline) => {
@@ -220,12 +270,156 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
     }
 
+    async fn publish(&mut self) -> Result<(), Error> {
+        if self.v3 && self.opts.remote.is_some() {
+            let turn = self.current.or_else(|| self.waiting.first().copied());
+            if let Some(body) = self.published.update(&self.approvals, turn) {
+                self.write(body).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> Result<(), Error> {
+        if !self.checked || self.native.is_none() {
+            return Ok(());
+        }
+        let buffer = self.lb.verified_thread(self.thread).await?;
+        let Some(s) = buffer.session() else { return Ok(()) };
+        if !remote::local(&self.lb.config.writeable_path, self.thread, &buffer)
+            || s.by != self.me.by
+            || s.device != self.me.device
+            || Some(s.native) != self.native.as_deref()
+            || s.harness != self.harness.id()
+            || self.dir != Path::new(s.cwd)
+        {
+            return Err(Error::Thread("The host session changed.".into()));
+        }
+        for line in buffer.lines() {
+            let Body::Control { action } = &line.body else { continue };
+            match action {
+                Control::Answer { approval, answer } => {
+                    if let Some(approval) = self.published.answer(approval, *answer)
+                        && self.approvals.iter().any(|a| a.id == approval)
+                    {
+                        self.command(Command::Approve { approval, answer: *answer })
+                            .await?;
+                    }
+                }
+                Control::Stop { turn } if self.stopping.is_none() => {
+                    if self.current == Some(*turn) {
+                        self.stop().await?;
+                    } else if self.waiting.contains(turn) {
+                        self.unsend(*turn).await?;
+                    }
+                }
+                Control::StopTask { task, started }
+                    if self.tasks.contains_key(task)
+                        && remote::task_start(&buffer, task) == Some(*started) =>
+                {
+                    self.stop_task(task).await?;
+                }
+                _ => {}
+            }
+        }
+        if self.current.is_some()
+            || !self.waiting.is_empty()
+            || self.stopping.is_some()
+            || self.rewind.is_some()
+        {
+            return Ok(());
+        }
+        let Some(next) = remote::queued(&buffer).into_iter().next() else { return Ok(()) };
+        let Body::Control {
+            action: Control::Send { session, prompt, model, effort, service_tier, replace, grant },
+        } = &next.body
+        else {
+            return Ok(());
+        };
+        let permission_mode = match remote::settings(&buffer).map(|line| &line.body) {
+            Some(Body::Control { action: Control::Settings { permission, .. } }) => {
+                permission.clone()
+            }
+            _ => self
+                .opts
+                .remote
+                .as_ref()
+                .and_then(remote::Permissions::current),
+        };
+        if self.running.is_some()
+            && !self.tasks.is_empty()
+            && self.spawned.permission_mode != permission_mode
+        {
+            return Ok(());
+        }
+        let access = grant.and_then(|id| {
+            remote::requested(&buffer, &self.me.by)
+                .filter(|(call, _)| *call == id)
+                .map(|(_, ask)| ask)
+        });
+        let replacing = replace.is_some() && self.harness == Harness::Codex;
+        let interrupted = replacing && buffer.lines().any(|line| {
+            matches!(
+                line.body, Body::Control { action: Control::Replacing { turn } } if turn == next.id
+            )
+        });
+        if interrupted
+            || *session != s.id
+            || replace.is_some_and(|id| buffer.turn(id).is_none())
+            || (grant.is_some() && access.is_none())
+        {
+            self.write(Body::Start {
+                turn: next.id,
+                prompt: prompt.clone(),
+                checkout: None,
+                model: model.clone(),
+                effort: effort.clone(),
+                permission: permission_mode,
+                from: None,
+            })
+            .await?;
+            if interrupted {
+                return self.end(next.id, Outcome::Lost, None).await;
+            }
+            return self
+                .end(
+                    next.id,
+                    Outcome::Failed,
+                    Some("The session changed before this message arrived.".into()),
+                )
+                .await;
+        }
+        if next.device != self.me.device && self.ready != Some(next.id) {
+            self.arrive(next.id, prompt).await;
+            self.refresh = true;
+            return Ok(());
+        }
+        if replacing {
+            self.write(Body::Control { action: Control::Replacing { turn: next.id } })
+                .await?;
+        }
+        if let Some(ask) = access {
+            self.write(Body::Grant { path: ask.path, write: ask.write })
+                .await?;
+        }
+        self.rewind = *replace;
+        let settings = Settings { model: model.clone(), effort: effort.clone(), permission_mode };
+        self.send(next.id, prompt.clone(), settings, service_tier.clone())
+            .await
+    }
+
     async fn command(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Send { .. } if self.closing => Ok(()),
             Command::Send { prompt, model, effort, service_tier, permission_mode } => {
-                self.send(prompt, Settings { model, effort, permission_mode }, service_tier)
-                    .await
+                self.settling = false;
+                self.send(
+                    Uuid::new_v4(),
+                    prompt,
+                    Settings { model, effort, permission_mode },
+                    service_tier,
+                )
+                .await
             }
             Command::Stop => self.stop().await,
             Command::SendNow => self.send_now().await,
@@ -237,11 +431,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Command::Grant { path, write } => self.write(Body::Grant { path, write }).await,
             Command::StopTask(task) => self.stop_task(&task).await,
             Command::Approve { approval, answer } => {
+                if !self.approvals.iter().any(|asked| {
+                    asked.id == approval && (answer != Answer::AllowWider || asked.wider.is_some())
+                }) {
+                    return Ok(());
+                }
                 if self.release(&approval, answer).await? {
                     return Ok(());
                 }
                 if let Some(running) = &mut self.running {
-                    running.approve(&approval, answer.allows());
+                    running.approve(&approval, answer.allows()).await?;
                 }
                 self.resolved(&approval);
                 Ok(())
@@ -260,9 +459,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn write_all<const N: usize>(&mut self, bodies: [Body; N]) -> Result<(), Error> {
         let lines = bodies.map(|body| self.me.line(body));
-        crate::append_lines(self.lb, self.thread, &lines).await?;
+        crate::append_lines(self.lb, self.thread, &lines, None).await?;
         self.wrote = true;
         for line in lines {
+            if self.v3 && matches!(line.body, Body::Session { .. }) {
+                Lease::register(&self.lb.config.writeable_path, self.thread, line.id)?;
+                self.refresh = true;
+            }
             (self.on_event)(Event::Line(line));
         }
         self.dirty.notify_one();
@@ -285,6 +488,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 self.stopping = None;
             }
         }
+        self.refresh |= self.v3;
         self.write(Body::End { turn, outcome, detail }).await
     }
 
@@ -294,8 +498,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn check(&mut self) -> Result<(), Error> {
-        let _ = sync(self.lb).await;
-        let buffer = read(self.lb, self.thread).await?;
+        let buffer = if self.v3 {
+            let _ = self.lb.sync_doc_v3(self.thread).await;
+            self.lb.verified_thread(self.thread).await?
+        } else {
+            let _ = sync(self.lb).await;
+            read(self.lb, self.thread).await?
+        };
         let session = buffer.session();
         if let Some(s) = &session {
             let Some(harness) = Harness::named(s.harness) else {
@@ -308,7 +517,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             self.harness = harness;
         }
         if let Some(s) = &session
-            && (s.by != self.me.by || s.device != self.me.device)
+            && (s.by != self.me.by
+                || s.device != self.me.device
+                || (self.v3
+                    && !remote::local(&self.lb.config.writeable_path, self.thread, &buffer)))
         {
             return Err(Error::Thread(format!(
                 "This thread's session is on {}'s device {}. Fork it to continue here.",
@@ -330,7 +542,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn send(
-        &mut self, prompt: String, asked: Settings, service_tier: Option<String>,
+        &mut self, turn: Uuid, prompt: String, asked: Settings, service_tier: Option<String>,
     ) -> Result<(), Error> {
         if !self.checked {
             self.check().await?;
@@ -391,6 +603,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),
                 permission_mode: settings.permission_mode.as_deref(),
+                prompt_for_permissions: self.v3 && self.opts.remote.is_some(),
             })
             .await;
             match spawned {
@@ -405,7 +618,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
         }
 
-        let turn = Uuid::new_v4();
         let start = Body::Start {
             turn,
             prompt: prompt.clone(),
@@ -433,6 +645,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 match codex.replace(turn, &told, &pictures, service_tier).await {
                     Ok((native, cwd)) => {
                         self.native = Some(native.clone());
+                        self.dir = PathBuf::from(&cwd);
                         let harness = self.harness.id().into();
                         let session = Body::Session { harness, native, cwd };
                         self.write_all([rewind, session, start]).await?;
@@ -461,6 +674,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 self.waiting.push(turn);
                 Ok(())
             }
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                self.waiting.push(turn);
+                self.exited().await
+            }
             Err(err) => self.end(turn, Outcome::Failed, Some(err.to_string())).await,
         }
     }
@@ -483,6 +700,23 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
     }
 
+    async fn arrive(&mut self, turn: Uuid, prompt: &str) {
+        let until = match self.expected {
+            Some((expected, until)) if expected == turn => until,
+            _ => Instant::now() + PATIENCE,
+        };
+        self.expected = Some((turn, until));
+        if timeout_at(until, self.lb.syncer.lock()).await.is_ok() {
+            let _ = sync(self.lb).await;
+        }
+        let wanted = embeds(prompt).into_iter().filter_map(media).count();
+        if self.pictures(prompt).await.len() == wanted || Instant::now() >= until {
+            self.ready = Some(turn);
+        } else {
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     async fn pictures(&self, prompt: &str) -> Vec<Picture> {
         let mut found = Vec::new();
         for link in embeds(prompt) {
@@ -494,16 +728,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn picture(&self, link: &str) -> Option<Picture> {
-        if link.contains("://") {
-            return None;
-        }
-        let media = match link.rsplit('.').next()?.to_lowercase().as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            _ => return None,
-        };
+        let media = media(link)?;
         let link = urlencoding::decode(link).map_or(link.into(), |link| link.into_owned());
         let mut at = match link.starts_with('/') {
             true => self.lb.root().await.ok()?.id,
@@ -520,7 +745,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         let file = self.child(at, name).await?;
         let bytes = self.lb.read_document(file).await.ok()?;
-        Some(Picture { media, data: base64::encode(bytes) })
+        (!bytes.is_empty()).then(|| Picture { media, data: base64::encode(bytes) })
     }
 
     async fn child(&self, folder: Uuid, name: &str) -> Option<Uuid> {
@@ -710,6 +935,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     fn resolved(&mut self, approval: &str) {
+        self.published.resolved(approval);
         let asked = self.approvals.len();
         self.approvals.retain(|asking| asking.id != approval);
         if self.approvals.len() != asked {
@@ -720,7 +946,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     fn unasked(&mut self) {
         self.held.clear();
         if !self.approvals.is_empty() {
-            self.approvals.clear();
+            for approval in self.approvals.drain(..) {
+                self.published.resolved(&approval.id);
+            }
             (self.on_event)(Event::Approvals(Vec::new()));
         }
     }
@@ -896,6 +1124,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn began(&mut self, session: String, cwd: String) -> Result<(), Error> {
         if self.native.as_ref() != Some(&session) {
             self.native = Some(session.clone());
+            self.dir = PathBuf::from(&cwd);
             let harness = self.harness.id().into();
             self.write(Body::Session { harness, native: session, cwd })
                 .await?;
@@ -1150,6 +1379,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         &mut self, task: &str, status: TaskStatus, summary: Option<String>,
     ) -> Result<(), Error> {
         let Some(tracked) = self.tasks.remove(task) else { return Ok(()) };
+        self.refresh |= self.v3 && self.tasks.is_empty();
         self.write(Body::Task {
             task: task.to_string(),
             turn: tracked.turn,
