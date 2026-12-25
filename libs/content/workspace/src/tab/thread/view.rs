@@ -205,13 +205,6 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if self
-            .reviewing
-            .as_ref()
-            .is_some_and(|id| id != "access" && !self.approvals().iter().any(|a| a.id == *id))
-        {
-            self.reviewing = None;
-        }
         let settings_open = ["thread_model", "thread_authorization"]
             .into_iter()
             .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
@@ -240,7 +233,7 @@ impl Thread {
                 }
             }
         }
-        if !self.embedded && !elsewhere && self.reviewing.is_none() && !settings_open {
+        if !self.embedded && !elsewhere && !settings_open {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -394,8 +387,7 @@ impl Thread {
         let notes = usize::from(behind)
             + usize::from(self.error.is_some())
             + usize::from(self.updated.is_some())
-            + usize::from(self.signing_row())
-            + usize::from(self.asking.is_some());
+            + usize::from(self.signing_row());
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
@@ -867,15 +859,6 @@ impl Thread {
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
 
-        if let Some(asking) = self.asking.clone() {
-            let how = if asking.write { "read and write in" } else { "read" };
-            let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
-            if let Some(answer) = self.ask(ui, t, row, &text, "access", None) {
-                self.answer(answer.allows());
-            }
-            row = row.translate(vec2(0.0, WAITING_ROW));
-        }
-
         let running: Vec<&TaskView> = self
             .tasks
             .iter()
@@ -1083,122 +1066,6 @@ impl Thread {
         tip_text(ui.ctx(), &whole, text);
         label.paint(ui.painter(), at);
         placed
-    }
-
-    fn ask(
-        &mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, wider: Option<&str>,
-    ) -> Option<Answer> {
-        let button_text = |label: &str| {
-            ui.painter().layout_no_wrap(
-                label.into(),
-                FontId::proportional(TRACE_SIZE),
-                t.neutral_fg(),
-            )
-        };
-        let button_width = |label: &str| button_text(label).size().x + 2.0 * Space::Sm.pts();
-        let widening = wider.map_or(0.0, |_| button_width(ALLOW_FOLDER) + Space::Xs.pts());
-        let room = row.width()
-            - button_width("Deny")
-            - button_width("Review…").max(button_width("Allow"))
-            - 2.0 * Space::Xs.pts()
-            - Space::Sm.pts();
-        let layout = |room: f32| {
-            GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
-                .font_size(TRACE_SIZE)
-                .max_width(room.max(1.0))
-                .text_overflow(TextOverflow::EndEllipsis)
-                .build(ui.ctx())
-        };
-        let mut label = layout(room - widening);
-        // Never allow a command directly from a shortened preview.
-        let review = (key != "access" || touch(ui))
-            && (label.elided || room - widening <= 0.0 || text.contains(['\n', '\r']));
-        if review && widening > 0.0 {
-            label = layout(room);
-        }
-        let positive = if review { "Review…" } else { "Allow" };
-        let mut buttons = vec![("Deny", Answer::Deny), (positive, Answer::Allow)];
-        if wider.is_some() && !review {
-            buttons.push((ALLOW_FOLDER, Answer::AllowWider));
-        }
-        let mut right = row.right();
-        let mut answer = None;
-        for (label, chosen) in buttons {
-            let (plate, ink) = match chosen {
-                Answer::Allow => (t.neutral_fg(), t.neutral_bg()),
-                _ => (t.neutral_bg_tertiary(), t.neutral_fg()),
-            };
-            let said =
-                ui.painter()
-                    .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
-            let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
-            let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
-            let resp = tap(ui, button, self.salt.with(("thread_ask", key, label)));
-            ui.painter()
-                .rect_filled(button, Radius::Control.corner(), plate);
-            ui.painter()
-                .galley(button.center() - said.size() / 2.0, said, ink);
-            if let (Answer::AllowWider, Some(wider)) = (chosen, wider) {
-                tip_text(ui.ctx(), &resp, format!("Allow it to {wider} from now on"));
-            }
-            if resp.clicked() {
-                if review && chosen == Answer::Allow {
-                    self.reviewing = Some(key.to_owned());
-                } else {
-                    answer = Some(chosen);
-                }
-            }
-            right = button.left() - Space::Xs.pts();
-        }
-        let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
-        let said = Rect::from_min_size(at, label.size);
-        let sense = if touch(ui) { sense_click() } else { Sense::hover() };
-        let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), sense);
-        if !review {
-            tip_text(ui.ctx(), &whole, text);
-        } else if touch(ui) && whole.clicked() {
-            self.reviewing = Some(key.to_owned());
-        }
-        label.paint(ui.painter(), at);
-        if self.reviewing.as_deref() == Some(key) {
-            let size = ui.ctx().content_rect().size();
-            let modal =
-                egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
-                    ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
-                    ui.heading("Review request");
-                    ui.separator();
-                    ScrollArea::vertical()
-                        .max_height(size.y * 0.6)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(text).monospace())
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("Deny").clicked() {
-                            answer = Some(Answer::Deny);
-                        }
-                        if ui.button("Allow").clicked() {
-                            answer = Some(Answer::Allow);
-                        }
-                        if let Some(wider) = wider {
-                            let widen = ui.button(ALLOW_FOLDER);
-                            let widen =
-                                widen.on_hover_text(format!("Allow it to {wider} from now on"));
-                            if widen.clicked() {
-                                answer = Some(Answer::AllowWider);
-                            }
-                        }
-                    });
-                });
-            if answer.is_some() || modal.should_close() {
-                self.reviewing = None;
-            }
-        }
-        answer
     }
 
     fn active_approval_idx(&self, ctx: &egui::Context, len: usize) -> usize {
@@ -1447,7 +1314,7 @@ impl Thread {
                     .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
             let size = vec2(said.size().x + 2.0 * Space::Md.pts(), TOOLBAR);
             let button = Rect::from_min_size(pos2(right - size.x, y), size);
-            let resp = hand(ui, button, self.salt.with(("approval_btn", &approval.id, label)));
+            let resp = tap(ui, button, self.salt.with(("approval_btn", &approval.id, label)));
             let fill = if resp.hovered() && chosen != Answer::Allow {
                 t.wash_toward_neutral_fg(plate, Theme::HOVER_WASH)
             } else {

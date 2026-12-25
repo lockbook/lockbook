@@ -797,8 +797,24 @@ fn access_the_agent_asks_for_is_the_users_to_give() {
     open(&mut t, "asked.thread", asking(&me, &me, true, true));
     t.frame();
     assert_eq!(thread(&mut t).asking, Some(asked));
+    let shown = thread(&mut t).approvals()[0].clone();
+    assert_eq!(shown.asks, "read /elsewhere/");
+    assert_eq!(shown.reason.as_deref(), Some("to compare the plans"));
 
-    thread(&mut t).answer(true);
+    let command = Approval {
+        id: "0".into(),
+        call: String::new(),
+        asks: "run `ls`".into(),
+        command: Some("ls".into()),
+        reason: None,
+        wider: None,
+    };
+    let mut run = thread(&mut t).begin();
+    run.approvals.push(command.clone());
+    thread(&mut t).run = Some(run);
+    t.frame();
+    let allow = on_card(&mut t, &shown.id, "Allow");
+    click(&mut t, allow);
     let granted = |thread: &mut Thread| {
         let grant = Body::Grant { path: "/elsewhere/".into(), write: false };
         thread.buffer.lines().any(|line| line.body == grant)
@@ -806,6 +822,7 @@ fn access_the_agent_asks_for_is_the_users_to_give() {
     until(&mut t, "the grant is written", granted);
     let thread = thread(&mut t);
     assert_eq!(thread.asking, None);
+    assert_eq!(thread.approvals(), [command], "a command that asked meanwhile waits its turn");
     let told = |row: &Row| row.view.prompt == "Go ahead: you can read /elsewhere/.";
     assert!(thread.rows.iter().chain(&thread.sending).any(told));
 }
@@ -986,6 +1003,12 @@ fn click(t: &mut TestWs, pos: egui::Pos2) {
     t.frame_with(vec![egui::Event::PointerMoved(pos)]);
     t.frame_with(vec![button(true)]);
     act(t, vec![button(false)]);
+}
+
+fn on_card(t: &mut TestWs, approval: &str, label: &str) -> egui::Pos2 {
+    let button = thread(t).salt.with(("approval_btn", approval, label));
+    let shown = t.ctx.read_response(button);
+    shown.expect("the card shows it").rect.center()
 }
 
 fn top(t: &mut TestWs, at: usize) -> f32 {
@@ -1353,7 +1376,7 @@ fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
     assert_eq!(thread(&mut t).approvals(), asked);
     let deny = thread(&mut t)
         .salt
-        .with(("thread_ask", &asked[0].id, "Deny"));
+        .with(("approval_btn", &asked[0].id, "Deny"));
     let pos = t
         .ctx
         .read_response(deny)
@@ -1389,30 +1412,19 @@ fn read_only_applies_to_lockbook_tools_even_on_resume() {
 }
 
 #[test]
-fn a_shortened_command_requires_review_before_approval() {
+fn the_card_holds_the_whole_command() {
     let Some((mut t, _)) = open_codex() else { return };
     for (n, prompt, expected) in
         [(1, "approve multiline", "echo first\necho second"), (2, "approve long", "end of command")]
     {
         thread(&mut t).send(prompt.into());
         until(&mut t, "approval", |a| !a.approvals().is_empty());
+        t.frame();
         let approval = thread(&mut t).approvals()[0].clone();
-        assert!(approval.asks.contains(expected), "{approval:?}");
-        let salt = thread(&mut t).salt;
-        let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
-        assert!(t.ctx.read_response(button("Allow")).is_none());
-        let pos = t
-            .ctx
-            .read_response(button("Review…"))
-            .unwrap()
-            .rect
-            .center();
-        click(&mut t, pos);
-        assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
-        act(&mut t, vec![key(egui::Key::Escape)]);
-        assert!(thread(&mut t).reviewing.is_none());
-        assert_eq!(thread(&mut t).approvals(), std::slice::from_ref(&approval));
-        thread(&mut t).approve(&approval.id, Answer::Deny);
+        let shown = &thread(&mut t).approval_code.renderer.buffer.current.text;
+        assert!(shown.contains(expected), "{shown}");
+        let deny = on_card(&mut t, &approval.id, "Deny");
+        click(&mut t, deny);
         until(&mut t, "denied", |a| all_ended(a, n));
     }
 }
@@ -1540,33 +1552,18 @@ fn antigravity_checks_http_support_and_redacts_credentials_from_errors() {
 }
 
 #[test]
-fn antigravity_approvals_and_review_work_in_the_tab() {
+fn antigravity_approvals_work_in_the_tab() {
     let Some((mut t, _)) = open_antigravity() else { return };
     thread(&mut t).send("approve multiline".into());
     until(&mut t, "approval", |a| !a.approvals().is_empty());
+    t.frame();
     let approval = thread(&mut t).approvals()[0].clone();
     assert!(approval.asks.contains("echo first\necho second"), "{approval:?}");
-    let salt = thread(&mut t).salt;
-    let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
-    assert!(t.ctx.read_response(button("Allow")).is_none());
-    let pos = t
-        .ctx
-        .read_response(button("Review…"))
-        .expect("Review button is shown for multiline command")
-        .rect
-        .center();
-    click(&mut t, pos);
-    assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
-    act(&mut t, vec![key(egui::Key::Escape)]);
-    assert!(thread(&mut t).reviewing.is_none());
-    thread(&mut t).approve(&approval.id, Answer::Deny);
+    let deny = on_card(&mut t, &approval.id, "Deny");
+    click(&mut t, deny);
     until(&mut t, "denied", |a| all_ended(a, 1));
-    assert!(
-        thread(&mut t).rows[0]
-            .view
-            .answer
-            .starts_with("reject_once:")
-    );
+    let answer = &thread(&mut t).rows[0].view.answer;
+    assert!(answer.starts_with("reject_once:"), "{answer}");
 }
 
 #[test]
