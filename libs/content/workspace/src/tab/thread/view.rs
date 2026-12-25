@@ -71,6 +71,7 @@ const ALLOW_FOLDER: &str = "Allow folder";
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
 
 const RAIL: f32 = 20.0;
+const TOUCH_SLOP: f32 = 8.0;
 const MARK: egui::Vec2 = vec2(8.0, 2.0);
 const MARK_GROWN: f32 = 14.0;
 const MARK_REACH: usize = 3;
@@ -193,7 +194,7 @@ impl Thread {
         if self
             .reviewing
             .as_ref()
-            .is_some_and(|id| !self.approvals().iter().any(|a| a.id == *id))
+            .is_some_and(|id| id != "access" && !self.approvals().iter().any(|a| a.id == *id))
         {
             self.reviewing = None;
         }
@@ -280,8 +281,10 @@ impl Thread {
         self.initialized = true;
 
         let text_width = lay.width - 2.0 * BOX_PAD;
-        let text_height = (self.composer.measure_height(text_width) + TEXT_DESCENDER_PAD)
-            .clamp(2.0 * self.composer.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
+        let text_height = (self.composer.measure_height(text_width) + TEXT_DESCENDER_PAD).clamp(
+            if touch(ui) { 1.0 } else { 2.0 } * self.composer.row_height() + TEXT_DESCENDER_PAD,
+            BOX_TEXT_MAX,
+        );
         let box_height = match elsewhere {
             true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
             false => {
@@ -449,12 +452,15 @@ impl Thread {
         self.user_scrolled = ui.rect_contains_pointer(rect)
             && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
         let steps = self.marker_steps(ui, rect);
-        let following = self.following;
+        let held = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_down());
         let frame = ui.ctx().cumulative_frame_nr();
         let seek = self
             .seek
             .filter(|seek| frame == seek.1 + 1)
             .map(|seek| seek.0);
+        let seeking = self.seek.is_some_and(|seek| frame < seek.1 + 3);
+        self.jump &= !seeking;
+        let following = self.following && !seeking;
         let out = ui
             .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -607,9 +613,14 @@ impl Thread {
                             Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
                             Sense::hover(),
                         );
-                        if std::mem::take(&mut self.jump) {
+                        let pinned = following && running && !held && !self.user_scrolled;
+                        if self.jump || pinned {
                             let end = Rect::from_min_size(pos2(origin.x, y - 1.0), vec2(1.0, 1.0));
-                            ui.scroll_to_rect(end, Some(Align::BOTTOM));
+                            let animation = match following {
+                                true => ScrollAnimation::none(),
+                                false => ui.style().scroll_animation,
+                            };
+                            ui.scroll_to_rect_animation(end, Some(Align::BOTTOM), animation);
                         }
                         if running {
                             // the spinner turns and the clock counts
@@ -620,7 +631,11 @@ impl Thread {
             })
             .inner;
         let end = out.content_size.y - out.inner_rect.height();
-        self.following = out.state.clamped_offset().y >= end - 2.0;
+        let at_end = out.state.clamped_offset().y >= end - 2.0;
+        self.following = !seeking && (at_end || (following && !self.user_scrolled && !held));
+        if at_end || self.user_scrolled || held {
+            self.jump = false;
+        }
         self.rail(ui, t, rect, out.inner_rect, &out.inner, steps);
     }
 
@@ -669,7 +684,7 @@ impl Thread {
     ) {
         let n = marks.len();
         let room = rect.height() - 2.0 * EDGE;
-        if n == 0 || room <= 0.0 {
+        if n == 0 || room <= 0.0 || touch(ui) {
             return;
         }
         let turn = |at: usize| match at.checked_sub(self.rows.len()) {
@@ -1022,7 +1037,7 @@ impl Thread {
                     .layout_no_wrap((*label).into(), FontId::proportional(TRACE_SIZE), ink);
             let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
             let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
-            let resp = hand(ui, button, self.salt.with(("thread_buttons", key, *label)));
+            let resp = tap(ui, button, self.salt.with(("thread_buttons", key, *label)));
             ui.painter()
                 .rect_filled(button, Radius::Control.corner(), plate);
             ui.painter()
@@ -1074,7 +1089,7 @@ impl Thread {
         };
         let mut label = layout(room - widening);
         // Never allow a command directly from a shortened preview.
-        let review = key != "access"
+        let review = (key != "access" || touch(ui))
             && (label.elided || room - widening <= 0.0 || text.contains(['\n', '\r']));
         if review && widening > 0.0 {
             label = layout(room);
@@ -1096,7 +1111,7 @@ impl Thread {
                     .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
             let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
             let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
-            let resp = hand(ui, button, self.salt.with(("thread_ask", key, label)));
+            let resp = tap(ui, button, self.salt.with(("thread_ask", key, label)));
             ui.painter()
                 .rect_filled(button, Radius::Control.corner(), plate);
             ui.painter()
@@ -1115,9 +1130,12 @@ impl Thread {
         }
         let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
         let said = Rect::from_min_size(at, label.size);
-        let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover());
+        let sense = if touch(ui) { sense_click() } else { Sense::hover() };
+        let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), sense);
         if !review {
             tip_text(ui.ctx(), &whole, text);
+        } else if touch(ui) && whole.clicked() {
+            self.reviewing = Some(key.to_owned());
         }
         label.paint(ui.painter(), at);
         if self.reviewing.as_deref() == Some(key) {
@@ -2313,7 +2331,17 @@ fn message_fill(t: &Theme) -> Color32 {
     t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
 }
 
+fn touch(ui: &Ui) -> bool {
+    matches!(ui.ctx().os(), egui::os::OperatingSystem::IOS | egui::os::OperatingSystem::Android)
+}
+
 fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
+    ui.interact(rect, id, sense_click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn tap(ui: &Ui, rect: Rect, id: Id) -> Response {
+    let rect = if touch(ui) { rect.expand2(vec2(0.0, TOUCH_SLOP)) } else { rect };
     ui.interact(rect, id, sense_click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -2328,10 +2356,10 @@ fn copy_message(
         .ctx()
         .data(|data| data.get_temp::<f64>(id))
         .is_some_and(|until| now < until);
-    if !copied && !ui.rect_contains_pointer(message.union(button)) {
+    if !copied && !touch(ui) && !ui.rect_contains_pointer(message.union(button)) {
         return;
     }
-    let resp = hand(ui, button, id);
+    let resp = tap(ui, button, id);
     let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
     let glyph = if copied { phosphor::CHECK } else { phosphor::COPY };
     let glyph = ui
@@ -2596,7 +2624,7 @@ impl Turn<'_> {
                     answer,
                     "Copy the answer",
                 );
-                if self.forkable && ui.rect_contains_pointer(hover) {
+                if self.forkable && (touch(ui) || ui.rect_contains_pointer(hover)) {
                     self.message_action(
                         ui,
                         fork,
@@ -2624,7 +2652,7 @@ impl Turn<'_> {
     }
 
     fn message_action(&self, ui: &Ui, button: Rect, icon: &'static str, tip: &str, ask: Ask) {
-        let resp = hand(ui, button, self.salt.with(tip));
+        let resp = tap(ui, button, self.salt.with(tip));
         let ink = if resp.hovered() { self.t.neutral_fg() } else { self.t.neutral_fg_secondary() };
         let glyph = ui
             .painter()
@@ -2791,7 +2819,7 @@ impl Turn<'_> {
                 x = rect.right();
             }
         }
-        if ui.rect_contains_pointer(hover) && self.editable {
+        if (touch(ui) || ui.rect_contains_pointer(hover)) && self.editable {
             self.message_action(
                 ui,
                 pencil,
