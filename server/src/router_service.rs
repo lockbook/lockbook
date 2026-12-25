@@ -10,10 +10,9 @@ use crate::utils::get_build_info;
 use crate::{
     RequestContext, ServerError, ServerState, handle_version_header, router_service, verify_auth,
 };
-use futures::StreamExt;
 use lazy_static::lazy_static;
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper, *};
-use lb_rs::model::clock::{Timestamp, get_time};
+use lb_rs::model::clock::get_time;
 use lb_rs::model::errors::{LbErrKind, SignError};
 use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::wire::{CLIENT_HEADER, OS_HEADER, WIRE_FORMAT_HEADER, WireFormat};
@@ -384,7 +383,7 @@ where
         .or(core_req(server_state, ServerState::get_doc_chunk))
         .or(core_req(server_state, ServerState::push_doc_entry))
         .or(core_req(server_state, ServerState::get_doc_log))
-        .or(doc_events(server_state))
+        .or(live(server_state))
         .map(warp::Reply::into_response)
         .boxed()
 }
@@ -432,7 +431,7 @@ where
         .boxed()
 }
 
-fn doc_events<S, A, G, D>(
+fn live<S, A, G, D>(
     server_state: &Arc<ServerState<S, A, G, D>>,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
 where
@@ -442,50 +441,41 @@ where
     D: DocumentService,
 {
     let state = server_state.clone();
-    method(DocEventsRequest::METHOD)
-        .and(warp::path(&DocEventsRequest::ROUTE[1..]))
-        .and(warp::any().map(get_time))
-        .and(warp::body::bytes())
+    warp::path(&LiveRequest::ROUTE[1..])
+        .and(warp::path::end())
+        .and(warp::ws())
+        .and(warp::header::<String>("authorization"))
         .and(warp::header::optional::<String>("Accept-Version"))
-        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
-        .then(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
+        .then(move |ws: warp::ws::Ws, auth: String, version: Option<String>| {
             let state = state.clone();
             async move {
-                let wire = WireFormat::from_header(wire.as_deref());
-                let request = match deserialize_and_check::<DocEventsRequest>(
-                    &state.config,
-                    body,
-                    &version,
-                    wire,
-                    time,
-                ) {
-                    Ok(request) => request,
-                    Err(err) => {
-                        warn!("doc events request rejected: {:?}", err);
-                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
-                    }
+                let signed = auth
+                    .strip_prefix("Lockbook ")
+                    .and_then(|s| base64::decode(s).ok());
+                let Some(bytes) = signed else {
+                    return build_response(vec![], StatusCode::UNAUTHORIZED);
                 };
-                let pk = request.signed_request.public_key;
-                match state.may_use_v3(&pk).await {
-                    Ok(()) => {}
-                    Err(ServerError::ClientError(e)) => {
-                        let err = ErrorWrapper::Endpoint(e);
-                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
-                    }
-                    Err(ServerError::InternalError(e)) => {
-                        error!("internal: {e}");
-                        let err = ErrorWrapper::<DocLogError>::InternalError;
-                        return respond::<(), _>(
-                            wire,
-                            &Err(err),
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                        );
-                    }
+                let request = deserialize_and_check::<LiveRequest>(
+                    &state.config,
+                    bytes.into(),
+                    &version,
+                    WireFormat::Bincode,
+                    get_time(),
+                );
+                let Ok(request) = request else {
+                    return build_response(vec![], StatusCode::UNAUTHORIZED);
+                };
+                if request.signed_request.timestamped_value.value.route != LiveRequest::ROUTE {
+                    return build_response(vec![], StatusCode::UNAUTHORIZED);
                 }
-                let events = state.doc_events.subscribe(Owner(pk));
-                let events = events.map(|event| warp::sse::Event::default().json_data(event));
-                let reply = warp::sse::reply(warp::sse::keep_alive().stream(events));
-                warp::Reply::into_response(reply)
+                let owner = Owner(request.signed_request.public_key);
+                let Ok(connection) = state.open_live(owner).await else {
+                    return build_response(vec![], StatusCode::FORBIDDEN);
+                };
+                let ws = ws
+                    .max_message_size(MAX_SIGNAL_BYTES + 128)
+                    .max_frame_size(MAX_SIGNAL_BYTES + 128);
+                warp::Reply::into_response(ws.on_upgrade(move |socket| connection.serve(socket)))
             }
         })
         .boxed()

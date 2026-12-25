@@ -1,21 +1,16 @@
 use std::time::Duration;
 
-use futures::StreamExt;
+use super::v3_presence_tests::create_v3_document;
 use lb_rs::Uuid;
-use lb_rs::io::server::Server;
-use lb_rs::model::api::DocEvent;
+use lb_rs::io::server::{LiveConnection, Server};
+use lb_rs::model::api::ServerMessage;
 use lb_rs::model::file::ShareMode;
-use lb_rs::model::file_metadata::FileType;
 use test_utils::*;
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 async fn pushed_doc<S: Server>(lb: &lb_rs::Lb<S>, content: &[u8]) -> Uuid {
-    let root = lb.root().await.unwrap();
-    let name = format!("{}.md", random_name());
-    let file = lb.create_file(&name, &root.id, FileType::Document).await;
-    let id = file.unwrap().id;
-    lb.sync().await.unwrap();
+    let id = create_v3_document(lb).await;
     lb.safe_write_diff(id, None, content, None).await.unwrap();
     lb.sync_doc_v3(id).await.unwrap();
     id
@@ -27,11 +22,6 @@ async fn push_more(lb: &Lb, id: Uuid, more: &[u8]) -> Vec<u8> {
     lb.safe_write_diff(id, hmac, &content, None).await.unwrap();
     lb.sync_doc_v3(id).await.unwrap();
     content
-}
-
-fn follow(lb: &Lb) {
-    let lb = lb.clone();
-    tokio::spawn(async move { lb.follow_doc_events().await });
 }
 
 async fn comes_to_read(lb: &Lb, id: Uuid, expected: &[u8]) -> bool {
@@ -50,7 +40,7 @@ async fn a_push_reaches_a_following_device() {
     let id = pushed_doc(&first, b"one").await;
     let second = test_core_from(&first).await;
 
-    follow(&second);
+    second.start_live();
     yield_now().await;
     let content = push_more(&first, id, b" two").await;
 
@@ -65,7 +55,7 @@ async fn a_device_catches_up_when_it_starts_following() {
     second.pull_doc_v3(id).await.unwrap();
     let content = push_more(&first, id, b" two").await;
 
-    follow(&second);
+    second.start_live();
 
     assert!(comes_to_read(&second, id, &content).await);
 }
@@ -80,7 +70,7 @@ async fn a_push_reaches_an_account_the_document_is_shared_with() {
     owner.sync().await.unwrap();
     sharee.sync().await.unwrap();
 
-    follow(&sharee);
+    sharee.start_live();
     yield_now().await;
     let content = push_more(&owner, id, b" two").await;
 
@@ -93,11 +83,27 @@ async fn the_network_client_reads_events() {
         return;
     }
     let lb = http::test_core_with_account().await;
-    let events = lb.client.doc_events(lb.get_account().unwrap()).await;
-    let mut events = Box::pin(events.unwrap());
+    let mut socket = lb.client.live(lb.get_account().unwrap()).await.unwrap();
+    assert_eq!(socket.recv().await, Some(ServerMessage::ActivitySnapshot(vec![])));
 
     let id = pushed_doc(&lb, b"one").await;
 
-    let event = timeout(Duration::from_secs(5), events.next()).await;
-    assert_eq!(event.unwrap(), Some(DocEvent { id, head: 1 }));
+    let event = timeout(Duration::from_secs(5), socket.recv()).await;
+    assert_eq!(event.unwrap(), Some(ServerMessage::DocChanged { doc: id, head: 1 }));
+}
+
+#[tokio::test]
+async fn pending_heads_coalesce_and_take_priority_over_activity() {
+    let lb = test_core_with_account().await;
+    let id = pushed_doc(&lb, b"one").await;
+    let mut socket = lb.client.live(lb.get_account().unwrap()).await.unwrap();
+    assert_eq!(socket.recv().await, Some(ServerMessage::ActivitySnapshot(vec![])));
+    socket
+        .send(lb_rs::model::api::ClientMessage::SetActiveDocument(Some(id)))
+        .await
+        .unwrap();
+    push_more(&lb, id, b" two").await;
+    push_more(&lb, id, b" three").await;
+    assert_eq!(socket.recv().await, Some(ServerMessage::DocChanged { doc: id, head: 3 }));
+    assert!(matches!(socket.recv().await, Some(ServerMessage::Activity(d)) if d.doc == id));
 }

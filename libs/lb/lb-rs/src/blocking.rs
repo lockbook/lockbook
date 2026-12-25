@@ -19,6 +19,7 @@ use crate::model::path_ops::Filter;
 
 use crate::service::events::Event;
 use crate::service::import_export::{Existing, ExportFileInfo, ImportPlan, ImportStatus};
+use crate::service::presence::{Presence, Wake};
 use crate::service::usage::{UsageEntry, UsageMetrics};
 use crate::subscribers::status::Status;
 
@@ -144,6 +145,26 @@ impl Lb {
         &self, id: Uuid, base: &[u8], ours: Vec<u8>, origin: Option<Uuid>,
     ) -> LbResult<(Option<DocumentHmac>, bool)> {
         self.block_on(self.lb.write_from_base(id, base, ours, origin))
+    }
+
+    pub fn is_v3(&self, id: Uuid) -> LbResult<bool> {
+        self.block_on(self.lb.is_v3(id))
+    }
+
+    pub fn on_presence(&self, wake: Wake) {
+        self.lb.on_presence(wake);
+    }
+
+    pub fn presence(&self) -> Presence {
+        self.lb.presence()
+    }
+
+    pub fn set_active_document(&self, id: Option<Uuid>) -> LbResult<()> {
+        self.block_on(self.lb.set_active_document(id))
+    }
+
+    pub fn publish_cursor(&self, doc: Uuid, cursor: Vec<u8>) {
+        self.lb.publish_cursor(doc, cursor);
     }
 
     pub fn document_hmac(&self, id: Uuid) -> LbResult<Option<DocumentHmac>> {

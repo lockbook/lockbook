@@ -45,7 +45,7 @@ where
     pub recent_new_account_ips: Arc<Mutex<VecDeque<IpData>>>,
     /// Stamps metadata versions and `as_of_metadata_version`.
     pub clock: Arc<clock::Clock>,
-    pub doc_events: doc_events::DocEvents,
+    pub live: Arc<std::sync::Mutex<live::LiveState>>,
 }
 
 #[derive(Clone)]
@@ -108,7 +108,6 @@ pub mod billing;
 pub mod config;
 pub mod debug_info;
 pub mod defense;
-pub mod doc_events;
 pub mod doc_log_service;
 pub mod document_service;
 pub mod error_handler;
@@ -117,6 +116,7 @@ pub mod garbage_worker;
 pub mod guard;
 #[cfg(feature = "in-process")]
 pub mod in_process;
+pub mod live;
 pub mod loggers;
 pub mod metrics;
 pub mod router_service;

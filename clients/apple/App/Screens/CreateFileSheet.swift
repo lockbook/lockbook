@@ -324,25 +324,30 @@ struct CreateFileSheet: View {
     }
 
     private var typeRow: some View {
-        HStack(spacing: 12) {
-            Image(systemName: type.symbol)
-                .font(.title3)
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(type.tint)
-                .frame(width: 36, height: 36)
-                .background(RoundedRectangle(cornerRadius: 8).fill(type.tint.opacity(0.12)))
+        Button(action: showPicker) {
+            HStack(spacing: 12) {
+                Image(systemName: type.symbol)
+                    .font(.title3)
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(type.tint)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(type.tint.opacity(0.12)))
 
-            Text(type.rowLabel)
-                .fontWeight(.medium)
+                Text(type.rowLabel)
+                    .fontWeight(.medium)
+                    .foregroundStyle(Color.primary)
+                    .multilineTextAlignment(.leading)
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
 
-            Button("Change", action: showPicker)
-                .buttonStyle(.borderless)
+                Text("Change")
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.2)))
+            .contentShape(RoundedRectangle(cornerRadius: 10))
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.2)))
+        .buttonStyle(.borderless)
     }
 
     private var nameField: some View {

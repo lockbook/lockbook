@@ -137,14 +137,9 @@ struct Lay {
     narrow: bool,
 }
 
-#[derive(Clone, Copy)]
-enum SettingsPage {
-    Model,
-}
-
 #[derive(Clone)]
 enum Pick {
-    Browse(SettingsPage),
+    BrowseModels,
     OpenAgents,
     CloseAgents,
     Harness(Option<String>),
@@ -1682,6 +1677,24 @@ impl Thread {
                 if waits { "\nChanges take effect when current work finishes." } else { "" };
             format!("\n{detail}{pending}")
         };
+        let tiers = codex.map_or(&[][..], |model| model.service_tiers.as_slice());
+        let speed_actions = [
+            (&["priority", "fast"][..], phosphor::LIGHTNING),
+            (&["ultrafast"][..], phosphor::ROCKET_LAUNCH),
+        ]
+        .into_iter()
+        .filter_map(|(ids, icon)| {
+            let tier = tiers.iter().find(|tier| ids.contains(&tier.id.as_str()))?;
+            let selected = prefs.service_tier.as_deref() == Some(tier.id.as_str());
+            let next = if selected { "default".into() } else { tier.id.clone() };
+            Some(context_menu::SliderAction {
+                icon,
+                label: tier.name.clone(),
+                selected,
+                value: Pick::Speed(Some(next)),
+            })
+        })
+        .collect::<Vec<_>>();
         let mut picked = None;
         let model_description = |value: Option<&str>| -> Option<String> {
             let id = value?;
@@ -1906,32 +1919,20 @@ impl Thread {
                                 .unwrap_or_default()
                         ) + &authorization_help,
                     );
-                    let agent_page_id = model_resp.id.with("agent_page");
+                    let page_id = model_resp.id.with("agent_page");
                     let show_agents = if context_menu::is_open(&model_resp) {
-                        ui.ctx()
-                            .data_mut(|d| d.get_temp::<bool>(agent_page_id))
-                            .unwrap_or(false)
+                        ui.ctx().data(|d| d.get_temp::<bool>(page_id)).unwrap_or(false)
                     } else {
-                        ui.ctx().data_mut(|d| d.remove::<bool>(agent_page_id));
+                        ui.ctx().data_mut(|d| d.remove::<bool>(page_id));
                         false
                     };
-                    let fast_tier = codex.and_then(|model| {
-                        model
-                            .service_tiers
-                            .iter()
-                            .find(|tier| {
-                                tier.id.eq_ignore_ascii_case("fast")
-                                    || tier.id.eq_ignore_ascii_case("priority")
-                            })
-                            .or_else(|| model.service_tiers.first())
-                    });
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
                         t,
                         t.neutral_bg_secondary(),
                         |menu| {
-                            menu.set_page(usize::from(show_agents));
                             if show_agents {
+                                menu.set_page(1);
                                 let (installed, chores): (Vec<_>, Vec<_>) = harnesses
                                     .iter()
                                     .partition(|(_, v)| chore(v.as_deref()).is_none());
@@ -2004,7 +2005,7 @@ impl Thread {
                                     menu.item_submenu(
                                         "More…",
                                         selected_overflow,
-                                        Pick::Browse(SettingsPage::Model),
+                                        Pick::BrowseModels,
                                     );
                                 }
                             }
@@ -2024,34 +2025,10 @@ impl Thread {
                                         (label.clone(), Pick::Effort(value.clone()))
                                     })
                                     .collect();
-                                let flash = fast_tier.map(|tier| {
-                                    let active =
-                                        prefs.service_tier.as_deref() == Some(tier.id.as_str());
-                                    let next = if active { None } else { Some(tier.id.clone()) };
-                                    let tip = if active {
-                                        format!("{} mode on (click to turn off)", tier.name)
-                                    } else {
-                                        format!("Turn on {} mode", tier.name)
-                                    };
-                                    (active, tip, Pick::Speed(next))
-                                });
-                                menu.slider("Thinking", steps, selected_effort, flash);
-                            } else if let Some(tier) = fast_tier {
+                                menu.slider("Thinking", steps, selected_effort, speed_actions);
+                            } else if !speed_actions.is_empty() {
                                 menu.separator();
-                                let active =
-                                    prefs.service_tier.as_deref() == Some(tier.id.as_str());
-                                let next = if active { None } else { Some(tier.id.clone()) };
-                                if active {
-                                    menu.item_plain_selected(
-                                        format!("{} mode", tier.name),
-                                        Pick::Speed(next),
-                                    );
-                                } else {
-                                    menu.item_plain(
-                                        format!("{} mode", tier.name),
-                                        Pick::Speed(next),
-                                    );
-                                }
+                                menu.slider("Speed", Vec::new(), 0, speed_actions);
                             }
                             if choosing {
                                 menu.separator();
@@ -2075,7 +2052,7 @@ impl Thread {
                                 menu.item_logos("Continue with", logos, Pick::OpenAgents);
                             }
                         },
-                        |choice| matches!(choice, Pick::Browse(..)),
+                        |choice| matches!(choice, Pick::BrowseModels),
                         |choice| {
                             matches!(
                                 choice,
@@ -2087,7 +2064,7 @@ impl Thread {
 || matches!(choice, Pick::Harness(h) if chore(h.as_deref()).is_some())
                         },
                         |trigger, sub| {
-                            let Pick::Browse(SettingsPage::Model) = trigger else { return };
+                            let Pick::BrowseModels = trigger else { return };
                             for (label, value) in models.iter().skip(4) {
                                 let choice = Pick::Model(value.clone());
                                 let selected = value.as_deref() == model.as_deref();
@@ -2202,7 +2179,7 @@ impl Thread {
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
-            Some(Pick::Browse(..)) | None => {}
+            Some(Pick::BrowseModels) | None => {}
         }
 
         if (send_key || send_resp.clicked()) && can_send && signing {

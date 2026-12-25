@@ -1520,19 +1520,7 @@ impl Agent {
 }
 
 fn codex_models(codex: PathBuf) -> Vec<Model> {
-    static LISTED: std::sync::Mutex<Vec<Model>> = std::sync::Mutex::new(Vec::new());
-    let known = LISTED
-        .lock()
-        .map(|listed| listed.clone())
-        .unwrap_or_default();
-    if !known.is_empty() {
-        return known;
-    }
-    let listed = block_on(lb_thread::codex_models(&codex)).unwrap_or_default();
-    if let Ok(mut kept) = LISTED.lock() {
-        kept.clone_from(&listed);
-    }
-    listed
+    block_on(lb_thread::codex_models(&codex)).unwrap_or_default()
 }
 
 fn antigravity_models(agy: PathBuf) -> Vec<Model> {

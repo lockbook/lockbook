@@ -16,7 +16,6 @@ use lb_rs::model::pubkey;
 use lb_rs::model::server_tree::ServerTree;
 use lb_rs::model::tree_like::TreeLike;
 use rayon::prelude::*;
-use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
@@ -30,18 +29,6 @@ where
     G: GooglePlayClient,
     D: DocumentService,
 {
-    pub async fn may_use_v3(&self, requester: &pubkey::PublicKey) -> DocResult<()> {
-        if !self.config.features.v3_admins_only {
-            return Ok(());
-        }
-        let mut lock = self.index_db.lock().await;
-        let tx = ServerTx::begin(&mut lock)?;
-        if !Self::is_admin(&tx, requester, &self.config.admin.admins)? {
-            return Err(ClientError(DocLogError::NotPermissioned));
-        }
-        Ok(())
-    }
-
     async fn can_access(&self, requester: Owner, id: Uuid, write: bool) -> DocResult<()> {
         let mut lock = self.index_db.lock().await;
         let mut tx = ServerTx::begin(&mut lock)?;
@@ -76,25 +63,6 @@ where
         Err(ClientError(error))
     }
 
-    async fn users_with_access(&self, id: Uuid) -> HashSet<Owner> {
-        let db = self.index_db.lock().await;
-        let mut users = HashSet::new();
-        let mut at = id;
-        while let Some(meta) = db.schema.metas.get(&at) {
-            let shared = meta
-                .user_access_keys()
-                .iter()
-                .filter(|access| !access.deleted);
-            users.extend(shared.map(|access| Owner(access.encrypted_for)));
-            users.insert(meta.owner());
-            if meta.is_root() {
-                break;
-            }
-            at = *meta.parent();
-        }
-        users
-    }
-
     pub async fn put_doc_chunk(&self, context: RequestContext<PutChunkRequest>) -> DocResult<()> {
         let PutChunkRequest { id, hmac, chunk } = context.request;
         if chunk.value.len() > MAX_CHUNK_BYTES {
@@ -124,10 +92,13 @@ where
             return Err(ClientError(DocLogError::BadSignature));
         }
         self.can_access(Owner(context.public_key), id, true).await?;
-        let event = DocEvent { id, head: head(&entries) };
+        let head = head(&entries);
         self.document_service.push_entries(id, entries)?;
-        self.doc_events
-            .publish(&self.users_with_access(id).await, event);
+        let db = self.index_db.lock().await;
+        let readers = crate::live::readers(&db.schema, id);
+        if !readers.is_empty() {
+            self.live.lock().unwrap().changed(&readers, id, head);
+        }
         Ok(())
     }
 

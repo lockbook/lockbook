@@ -180,7 +180,21 @@ where
 
         db.last_seen.insert(req_owner, get_time().0 as u64)?;
 
+        let changes_access = |diff| !matches!(diff, Diff::New | Diff::Name | Diff::Hmac);
+        let notify_live = updates
+            .iter()
+            .any(|update| {
+                update.diff().into_iter().any(changes_access)
+                    || update.old.as_ref().is_some_and(|old| {
+                        old.timestamped_value.value.is_v3_document()
+                            && !update.new.timestamped_value.value.is_v3_document()
+                    })
+            })
+            .then(|| self.live.lock().unwrap());
         tx.end()?;
+        if let Some(mut live) = notify_live {
+            live.revalidate(&lock.schema);
+        }
 
         Ok(())
     }
@@ -317,6 +331,8 @@ where
                 }
             }
 
+            let was_v3 = current_meta.timestamped_value.value.is_v3_document();
+
             // every pull answered before this promote has an as_of at or below this version
             let new_meta = new_meta.file.add_time(get_time().0 as u64);
             let old_usage = tree.calculate_usage(tree_owner)?;
@@ -335,7 +351,11 @@ where
                     .insert((id, old_hmac), get_time().0)?;
             }
 
+            let live = was_v3.then(|| self.live.lock().unwrap());
             tx.end()?;
+            if let Some(mut live) = live {
+                live.revalidate(&lock.schema);
+            }
             drop(lock);
             Ok(())
         };
@@ -634,7 +654,9 @@ where
                 .unwrap_or_else(|| "~unknown~".to_string());
             warn!(?username, ?context.request.id, "Disappeared file");
 
+            let mut live = self.live.lock().unwrap();
             tx.end()?;
+            live.revalidate(&guard.schema);
         }
 
         for (id, version) in docs_to_delete {
@@ -1111,13 +1133,15 @@ where
                 }
             }
         }
+        let mut live = self.live.lock().unwrap();
         tx.end()?;
+        live.revalidate(&guard.schema);
         Ok(())
     }
 }
 
 /// Whether a file is implicitly deleted for checking & rebuilding server tree indexes
-fn deleted(metas: &DbHashMap<Uuid, ServerMeta>, file: &ServerMeta) -> bool {
+pub(crate) fn deleted(metas: &DbHashMap<Uuid, ServerMeta>, file: &ServerMeta) -> bool {
     let mut visited = HashSet::new();
     let mut to_visit = vec![file];
     while let Some(file) = to_visit.pop() {
