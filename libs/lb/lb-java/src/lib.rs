@@ -625,7 +625,7 @@ pub extern "system" fn Java_net_lockbook_Lb_subscribe<'local>(
         let lb_event_obj = env.new_object(&lb_event_class, "()V", &[]).unwrap();
         let mut event_handled = true;
         match event {
-            service::events::Event::MetadataChanged(_) => {
+            service::events::Event::MetadataChanged(..) => {
                 env.set_field(&lb_event_obj, "metadataChanged", "Z", JValue::Bool(1))
                     .unwrap();
             }
@@ -643,11 +643,11 @@ pub extern "system" fn Java_net_lockbook_Lb_subscribe<'local>(
                         .unwrap();
                 }
             }
-            service::events::Event::DocumentWritten(_, _) => {
+            service::events::Event::DocumentWritten(..) => {
                 env.set_field(&lb_event_obj, "documentWritten", "Z", JValue::Bool(1))
                     .unwrap();
             }
-            Event::IpcChangesApplied => {
+            Event::IpcChangesApplied(_) => {
                 env.set_field(&lb_event_obj, "ipcChangesApplied", "Z", JValue::Bool(1))
                     .unwrap();
             }

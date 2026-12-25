@@ -1460,18 +1460,18 @@ pub unsafe extern "C" fn lb_subscribe(lb: *mut Lb, notify_obj: *const c_void, no
             if let Ok(event) = rx.blocking_recv() {
                 let event = match event {
                     Event::StatusUpdated => LbEvent { status_updated: true, ..Default::default() },
-                    Event::MetadataChanged(_) => {
+                    Event::MetadataChanged(..) => {
                         LbEvent { metadata_updated: true, ..Default::default() }
                     }
                     Event::PendingSharesChanged => {
                         LbEvent { pending_shares_changed: true, ..Default::default() }
                     }
-                    Event::DocumentWritten(id, _) => LbEvent {
+                    Event::DocumentWritten(id, ..) => LbEvent {
                         doc_written: true,
                         doc_written_id: id.into(),
                         ..Default::default()
                     },
-                    Event::IpcChangesApplied => {
+                    Event::IpcChangesApplied(_) => {
                         LbEvent { ipc_changes_applied: true, ..Default::default() }
                     }
                     _ => continue,
