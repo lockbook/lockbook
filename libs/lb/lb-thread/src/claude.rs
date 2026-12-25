@@ -15,6 +15,7 @@ use crate::harness::{
     Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::process::Process;
+use crate::render::model_name;
 use crate::{Error, TOOLS};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ pub(crate) const PATCH_MAX: usize = 4_000;
 pub(crate) const TEXT_MAX: usize = 1_000;
 /// A subagent's report is its whole answer.
 pub(crate) const REPORT_MAX: usize = 4_000;
+const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 const LIST_WAIT: Duration = Duration::from_secs(20);
 
 fn config() -> PathBuf {
@@ -95,7 +97,7 @@ pub async fn models(claude: &Path) -> Result<Vec<Model>, Error> {
             let response = &frame["response"];
             if frame["type"] == "control_response" && response["request_id"] == asked.as_str() {
                 let models = response["response"]["models"].as_array();
-                return Ok(models.into_iter().flatten().filter_map(model).collect());
+                return Ok(offered(models.map_or(&[], Vec::as_slice)));
             }
         }
         Err(Error::Claude("Claude Code ended before listing its models".into()))
@@ -107,45 +109,49 @@ pub async fn models(claude: &Path) -> Result<Vec<Model>, Error> {
     listed
 }
 
-fn model(listed: &Value) -> Option<Model> {
-    let id = listed["value"].as_str()?.to_string();
-    let named = listed["resolvedModel"].as_str().and_then(versioned);
-    let shown = listed["displayName"].as_str().unwrap_or(&id).to_string();
-    let default = id == "default";
-    let name = match (default, named) {
-        (true, Some(named)) => format!("Default ({named})"),
-        (true, None) => "Default".to_string(),
-        (false, named) => named.unwrap_or(shown),
+fn offered(listed: &[Value]) -> Vec<Model> {
+    let default = listed.iter().find(|entry| entry["value"] == "default");
+    let newest = |family: &str| {
+        let kin = |entry: &&Value| {
+            let resolved = entry["resolvedModel"].as_str().unwrap_or_default();
+            let mut parts = resolved.split('-').skip(1);
+            parts.next() == Some(family) && !resolved.contains('[')
+        };
+        let alias = listed.iter().find(|entry| entry["value"] == family);
+        alias.or_else(|| listed.iter().filter(kin).max_by_key(|entry| version(entry)))
     };
+    let families = FAMILIES
+        .into_iter()
+        .filter_map(|family| Some(model(family, newest(family)?)));
+    families
+        .chain(default.map(|entry| model("default", entry)))
+        .collect()
+}
+
+fn version(listed: &Value) -> Vec<u32> {
+    let resolved = listed["resolvedModel"].as_str().unwrap_or_default();
+    let parts = resolved.split('-').filter(|part| part.len() < 8);
+    parts.filter_map(|part| part.parse().ok()).collect()
+}
+
+fn model(id: &str, listed: &Value) -> Model {
+    let resolved = listed["resolvedModel"].as_str().unwrap_or(id);
+    let name = model_name(resolved.split('[').next().unwrap_or(resolved));
+    let default = id == "default";
     let efforts = listed["supportedEffortLevels"].as_array();
-    let efforts = efforts.into_iter().flatten();
-    Some(Model {
-        id,
-        name,
+    let efforts = efforts.into_iter().flatten().filter_map(Value::as_str);
+    Model {
+        id: id.to_string(),
+        name: match default && resolved != id {
+            true => format!("Default ({name})"),
+            false => name,
+        },
         description: listed["description"].as_str().map(str::to_string),
-        efforts: efforts
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+        efforts: efforts.map(str::to_string).collect(),
         effort: None,
         service_tiers: Vec::new(),
         default,
-    })
-}
-
-fn versioned(resolved: &str) -> Option<String> {
-    let resolved = resolved.split('[').next()?;
-    let mut parts = resolved.strip_prefix("claude-")?.split('-');
-    let family = parts.next()?;
-    let mut letters = family.chars();
-    let first = letters.next().filter(char::is_ascii_alphabetic)?;
-    let family: String = first.to_uppercase().chain(letters).collect();
-    let numeric = |part: &&str| part.len() < 8 && part.chars().all(|c| c.is_ascii_digit());
-    let version: Vec<&str> = parts.take_while(numeric).collect();
-    Some(match version.is_empty() {
-        true => family,
-        false => format!("{family} {}", version.join(".")),
-    })
+    }
 }
 
 pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Option<String>> {
@@ -1174,30 +1180,44 @@ mod tests {
     }
 
     #[test]
-    fn listed_models_are_named_with_their_versions() {
-        let listed = json!([
-            {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
-             "supportedEffortLevels": ["low", "max"]},
-            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus",
-             "description": "Opus 5.5 · Best for everyday, complex tasks"},
-            {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku"},
-            {"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-5-5[1m]", "displayName": "Sonnet (1M)"},
-            {"value": "custom", "resolvedModel": "my-proxy-model", "displayName": "Custom"},
-            {"displayName": "No value"},
+    fn the_newest_model_of_each_family_is_offered_under_its_alias() {
+        let entry =
+            |value: &str, resolved: &str| json!({"value": value, "resolvedModel": resolved});
+        let named = |listed: &[Value]| -> Vec<(String, String)> {
+            let models = offered(listed).into_iter();
+            models.map(|model| (model.id, model.name)).collect()
+        };
+        let own = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            let rows = rows.iter();
+            rows.map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect()
+        };
+        let signed_in = [
+            entry("default", "claude-opus-5-6"),
+            entry("opus", "claude-opus-5-6"),
+            entry("claude-opus-5-5", "claude-opus-5-5"),
+            entry("claude-fable-5", "claude-fable-5"),
+            entry("claude-fable-5-2", "claude-fable-5-2"),
+            entry("claude-fable-5-1", "claude-fable-5-1"),
+            entry("sonnet", "claude-sonnet-5-6"),
+            entry("claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"),
+            entry("haiku", "claude-haiku-5-5"),
+        ];
+        let expected = own(&[
+            ("fable", "Fable 5.2"),
+            ("opus", "Opus 5.6"),
+            ("sonnet", "Sonnet 5.6"),
+            ("haiku", "Haiku 5.5"),
+            ("default", "Default (Opus 5.6)"),
         ]);
-        let models: Vec<Model> = listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(model)
-            .collect();
-        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, ["Default (Opus 5.5)", "Opus 5.5", "Haiku 4.5", "Sonnet 5.5", "Custom"]);
-        assert!(models[0].default && !models[1].default);
-        assert_eq!(models[0].efforts, ["low", "max"]);
-        assert_eq!(
-            models[1].description.as_deref(),
-            Some("Opus 5.5 · Best for everyday, complex tasks")
-        );
+        assert_eq!(named(&signed_in), expected);
+
+        let sparse = [
+            entry("claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"),
+            entry("sonnet[1m]", "claude-sonnet-5-6[1m]"),
+            entry("custom", "my-proxy-model"),
+            json!({"displayName": "No value"}),
+        ];
+        assert_eq!(named(&sparse), own(&[("haiku", "Haiku 4.5")]));
     }
 }

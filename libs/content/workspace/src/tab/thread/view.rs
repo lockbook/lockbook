@@ -155,6 +155,19 @@ type Options = Vec<(String, Option<String>)>;
 
 const DOWNLOAD: &str = "download:";
 
+pub(super) fn chosen_row(models: &mut Options, id: String) -> String {
+    if models.iter().any(|(_, value)| value.as_ref() == Some(&id)) {
+        return id;
+    }
+    let name = model_name(&id);
+    let same = models.iter().find(|(label, _)| *label == name);
+    if let Some((_, Some(same))) = same {
+        return same.clone();
+    }
+    models.insert(0, (name, Some(id.clone())));
+    id
+}
+
 fn options(options: &[(&str, Option<&str>)]) -> Options {
     let owned =
         |(label, value): &(&str, Option<&str>)| (label.to_string(), value.map(str::to_string));
@@ -1581,20 +1594,13 @@ impl Thread {
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
         let listed = |model: &Model| (model.name.clone(), Some(model.id.clone()));
-        let models: Options = match agent {
+        let mut models: Options = match agent {
             Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
-            Agent::Runs(Harness::ClaudeCode) if !self.claude_models.is_empty() => {
-                let (default, named): (Vec<&Model>, Vec<&Model>) =
-                    self.claude_models.iter().partition(|m| m.default);
-                let default = default
-                    .first()
-                    .map_or("Default".to_string(), |m| m.name.clone());
-                named
-                    .into_iter()
-                    .map(listed)
-                    .chain([(default, None)])
-                    .collect()
-            }
+            Agent::Runs(Harness::ClaudeCode) if !self.claude_models.is_empty() => self
+                .claude_models
+                .iter()
+                .map(|m| (m.name.clone(), (!m.default).then(|| m.id.clone())))
+                .collect(),
             Agent::Runs(Harness::ClaudeCode) => options(&MODELS),
             Agent::Runs(Harness::Codex) => self
                 .codex_models
@@ -1611,6 +1617,10 @@ impl Thread {
         };
         let own = self.models.first().filter(|_| lockbook);
         let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
+        let model = match agent {
+            Agent::Runs(Harness::ClaudeCode) => model.map(|id| chosen_row(&mut models, id)),
+            _ => model,
+        };
         let codex = match agent {
             Agent::Runs(Harness::Codex) => self.codex_model(model.as_deref()),
             _ => None,
