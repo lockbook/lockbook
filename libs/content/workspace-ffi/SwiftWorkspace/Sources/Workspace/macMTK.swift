@@ -443,8 +443,8 @@
             // Complete list derived from which features are enabled on image crate according to image-rs default features:
             // https://github.com/image-rs/image/blob/main/Cargo.toml#L70
             let imgFormats: Set = [
-                "avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "jpg", "png", "pnm", "qoi", "tga",
-                "tiff", "webp",
+                "avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "heic", "heif", "ico", "jpeg", "jpg", "png",
+                "pnm", "qoi", "tga", "tiff", "webp",
             ]
             return imgFormats.contains(ext.lowercased())
         }

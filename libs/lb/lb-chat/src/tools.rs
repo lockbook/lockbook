@@ -53,7 +53,7 @@ pub trait Tools {
 /// Whether `path` names a picture or a PDF: what a model is shown, not told.
 pub fn shown(path: &str) -> bool {
     let name = path.to_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".pdf"]
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif", ".svg", ".pdf"]
         .iter()
         .any(|ext| name.ends_with(ext))
 }
