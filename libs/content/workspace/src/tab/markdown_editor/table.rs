@@ -592,28 +592,23 @@ impl MdRender {
         Some((table, row))
     }
 
-    /// The rects of the cells `selection` takes whole, for a highlight that
-    /// shows it has them: every cell of a row it spans, and each cell whose
+    /// Whether `selection` takes the cell at `cell_box` whole, for a highlight
+    /// that shows it has it: every cell of a row it spans, and each cell whose
     /// content it reaches beyond.
-    pub fn table_cell_rects_taken_whole(&self, selection: (Grapheme, Grapheme)) -> Vec<Rect> {
+    pub fn table_cell_taken_whole(
+        &self, cell_box: TableCellBox, selection: (Grapheme, Grapheme),
+    ) -> bool {
         let (start, end) = (selection.start(), selection.end());
-        let taken = |cell_box: &&TableCellBox| {
-            let Some((_, row)) = self.table_row_of(**cell_box) else { return false };
-            if start <= row.line.start() && row.line.end() <= end {
-                return true;
-            }
-            row.cells.get(cell_box.column).is_some_and(|cell| {
-                let content = cell.content;
-                start <= content.start()
-                    && content.end() <= end
-                    && (start < content.start() || content.end() < end)
-            })
-        };
-        self.table_cell_boxes
-            .iter()
-            .filter(taken)
-            .map(|cell_box| cell_box.rect)
-            .collect()
+        let Some((_, row)) = self.table_row_of(cell_box) else { return false };
+        if start <= row.line.start() && row.line.end() <= end {
+            return true;
+        }
+        row.cells.get(cell_box.column).is_some_and(|cell| {
+            let content = cell.content;
+            start <= content.start()
+                && content.end() <= end
+                && (start < content.start() || content.end() < end)
+        })
     }
 
     /// The span of the cell painted under `pos`; under a cell the row does

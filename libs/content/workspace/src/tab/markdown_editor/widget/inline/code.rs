@@ -14,8 +14,7 @@ impl<'ast> MdRender {
 
         Format {
             color,
-            // Translucent fill that matches the opaque look over the page
-            // but lets a selection behind it show through.
+            // Translucent fill that matches the opaque look over the page.
             background: translucent_over(background, theme.neutral_bg(), 0.5),
             bold: false, // SF Mono does not have bold variants for numbers (it does have italic)
             ..self.text_format_code_block(parent)

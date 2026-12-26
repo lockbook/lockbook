@@ -125,7 +125,10 @@ impl<'ast> MdRender {
 
         let annotation_size = Vec2 { x: self.layout.indent, y: annotation_row_height };
         let annotation_space = Rect::from_min_size(top_left, annotation_size);
-        // when revealed, the raw `- [ ]` marker occupies this column instead
+        // The box takes its clicks here and paints after the item's lines,
+        // over the selection's highlight on its column. When revealed, the
+        // raw `- [ ]` marker occupies this column instead.
+        let mut checkbox = None;
         if !self.reveal_line(node, first_line) {
             // one size on every row: a body text row's height
             let checkbox_space = Rect::from_center_size(
@@ -157,17 +160,17 @@ impl<'ast> MdRender {
                 clickable_space.max + Vec2::new(4.0, 4.0),
             );
             let check_offset = self.check_offset(node);
-            let checkbox_response = self.show_checkbox(
+            let checkbox_response = self.interact_checkbox(
                 ui,
                 checkbox_id,
-                [checkbox_space, clickable_space, target],
-                checked,
+                [clickable_space, target],
                 check_offset,
                 sense,
             );
             // Click toggles; drag starts a reorder (`click_and_drag`
             // above distinguishes the two).
             self.handle_item_drag_resp(ui, node, &checkbox_response, false);
+            checkbox = Some((checkbox_space, check_offset, checkbox_response));
         }
 
         let any_children = node.children().next().is_some();
@@ -199,6 +202,10 @@ impl<'ast> MdRender {
             );
             false
         };
+
+        if let Some((space, check, response)) = checkbox {
+            self.paint_checkbox_for(ui, space, checked, check, &response);
+        }
 
         // fold button
         // todo: proper hit-testing (this ignores anything covering the space)
@@ -236,6 +243,17 @@ impl<'ast> MdRender {
         sense: Sense,
     ) -> egui::Response {
         let [space, clickable, target] = rects;
+        let response = self.interact_checkbox(ui, id, [clickable, target], check, sense);
+        self.paint_checkbox_for(ui, space, checked, check, &response);
+        response
+    }
+
+    /// A checkbox's clicks: `rects` are the area taking them and a finger's
+    /// target. Painted by [`Self::paint_checkbox_for`].
+    fn interact_checkbox(
+        &mut self, ui: &mut Ui, id: egui::Id, rects: [Rect; 2], check: Grapheme, sense: Sense,
+    ) -> egui::Response {
+        let [clickable, target] = rects;
         let response = ui.interact(clickable, id, sense);
         let toggle = Event::ToggleTask { check };
         if response.clicked() {
@@ -245,10 +263,16 @@ impl<'ast> MdRender {
             self.touch_targets.push((target, TouchTarget::Tap(toggle)));
         }
         crate::style::control_cursor(ui, clickable);
+        response
+    }
+
+    /// A checkbox in `space`, as the pointer `response` reports leaves it.
+    fn paint_checkbox_for(
+        &self, ui: &Ui, space: Rect, checked: bool, check: Grapheme, response: &egui::Response,
+    ) {
         let hovered = response.hovered() && !self.readonly && !self.touch_mode;
         let pressed = response.is_pointer_button_down_on() && !self.readonly;
         self.paint_checkbox(ui, space, checked, check, hovered, pressed);
-        response
     }
 
     /// A checkbox in `space`: an outline, or the accent fill and check,

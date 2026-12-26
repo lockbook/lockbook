@@ -59,7 +59,40 @@ impl<'ast> MdRender {
 
         let annotation_color = self.ctx.get_lb_theme().neutral_fg_secondary();
 
-        // when revealed, the raw marker occupies this column instead
+        let any_children = node.children().next().is_some();
+        let hovered = if any_children {
+            self.show_block_children(ui, node, top_left + self.layout.indent * Vec2::X);
+
+            // todo: proper hit-testing (this ignores anything covering the space)
+            let children_height = self.block_children_height(node);
+            let children_space =
+                Rect::from_min_size(top_left, Vec2::new(self.width(node), children_height));
+            children_space.contains(ui.input(|i| i.pointer.latest_pos().unwrap_or_default()))
+        } else {
+            let line = self.node_first_line(node);
+            let line_content = self.line_content(node, line);
+            let width = self.width(node) - self.layout.indent;
+            let result = self.compute_section_layout_new(
+                line_content,
+                width,
+                self.layout.row_height,
+                self.text_format_syntax(),
+            );
+            self.show_wrap_layout(ui, top_left + self.layout.indent * Vec2::X, &result);
+            self.show_block_line_prefixes(
+                ui,
+                node,
+                line,
+                top_left + self.layout.indent * Vec2::X,
+                row_height,
+            );
+            let item_rect =
+                Rect::from_min_size(top_left, Vec2::new(self.width(node), result.height));
+            item_rect.contains(ui.input(|i| i.pointer.latest_pos().unwrap_or_default()))
+        };
+
+        // The marker, over the selection's highlight on its column. When
+        // revealed, the raw marker occupies this column instead.
         if !self.reveal_line(node, first_line) {
             match list_type {
                 ListType::Bullet => {
@@ -112,38 +145,6 @@ impl<'ast> MdRender {
                 }
             }
         }
-
-        let any_children = node.children().next().is_some();
-        let hovered = if any_children {
-            self.show_block_children(ui, node, top_left + self.layout.indent * Vec2::X);
-
-            // todo: proper hit-testing (this ignores anything covering the space)
-            let children_height = self.block_children_height(node);
-            let children_space =
-                Rect::from_min_size(top_left, Vec2::new(self.width(node), children_height));
-            children_space.contains(ui.input(|i| i.pointer.latest_pos().unwrap_or_default()))
-        } else {
-            let line = self.node_first_line(node);
-            let line_content = self.line_content(node, line);
-            let width = self.width(node) - self.layout.indent;
-            let result = self.compute_section_layout_new(
-                line_content,
-                width,
-                self.layout.row_height,
-                self.text_format_syntax(),
-            );
-            self.show_wrap_layout(ui, top_left + self.layout.indent * Vec2::X, &result);
-            self.show_block_line_prefixes(
-                ui,
-                node,
-                line,
-                top_left + self.layout.indent * Vec2::X,
-                row_height,
-            );
-            let item_rect =
-                Rect::from_min_size(top_left, Vec2::new(self.width(node), result.height));
-            item_rect.contains(ui.input(|i| i.pointer.latest_pos().unwrap_or_default()))
-        };
 
         // fold button
         // todo: proper hit-testing (this ignores anything covering the space)

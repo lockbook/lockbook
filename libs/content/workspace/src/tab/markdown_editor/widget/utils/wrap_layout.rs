@@ -2061,9 +2061,9 @@ pub fn build_rows(
 // ─── paint (WrapUnitLayout → painted glyphs + MdRender::fragments) ───
 
 impl MdRender {
-    /// Paint a wrap unit. For each row, paint each fragment in
-    /// turn; the screen-space fragment is mirrored onto
-    /// `self.fragments` for cursor / hit-test lookups.
+    /// Paint a wrap unit: its backgrounds, then the selection's highlight
+    /// on it, then each row's fragments in turn; the screen-space fragment
+    /// is mirrored onto `self.fragments` for cursor / hit-test lookups.
     ///
     /// Backgrounds use smart corners: adjacent same-bg fragments
     /// square off the touching corners so the joined visual looks
@@ -2089,8 +2089,11 @@ impl MdRender {
             .filter(|e| e.intersects(&unit, false));
         misspelled.extend(errors);
 
-        for row_idx in 0..layout.rows.len() {
-            let row = &layout.rows[row_idx];
+        // backgrounds the highlight paints over, and chips' capsules, which
+        // paint over it: a chip shows it is selected by a tint
+        let mut pills: Vec<(Rect, f32, egui::Color32)> = Vec::new();
+        let mut capsules: Vec<egui::Shape> = Vec::new();
+        for row in &layout.rows {
             let bg_of = |f: &Fragment| -> Option<egui::Color32> {
                 f.style_stack
                     .last()
@@ -2146,11 +2149,23 @@ impl MdRender {
                 let radius = if chip.is_some() { bg_rect.height() / 2.0 } else { 2.0 };
                 if ui.clip_rect().intersects(bg_rect) {
                     let rounding = egui::CornerRadius::same(radius as u8);
-                    ui.painter().rect_filled(bg_rect, rounding, bg);
+                    if chip.is_some() {
+                        capsules.push(egui::Shape::rect_filled(bg_rect, rounding, bg));
+                    } else {
+                        ui.painter().rect_filled(bg_rect, rounding, bg);
+                        pills.push((bg_rect, radius, bg));
+                    }
                 }
                 i = chain_end;
             }
+        }
 
+        // The selection's highlight: over the backgrounds, under everything
+        // else the unit paints.
+        self.show_wrap_layout_selection(ui, top_left, layout, &pills);
+        ui.painter().extend(capsules);
+
+        for row in &layout.rows {
             // Pass 2: per-fragment glyphs, decorations, and mirror-
             // onto-self.fragments.
             for frag in row.fragments.iter() {
@@ -2236,8 +2251,8 @@ impl MdRender {
                         ),
                     }
 
-                    // The embed's opaque fill hides the selection slot behind it,
-                    // so tint it when the selection covers it (a partial overlap
+                    // The embed's opaque fill hides the selection's highlight under
+                    // it, so tint it when the selection covers it (a partial overlap
                     // reveals it to raw text instead). iOS draws this natively.
                     if ui.ctx().os() != egui::os::OperatingSystem::IOS {
                         use crate::theme::palette_v2::ThemeExt as _;
@@ -2301,24 +2316,129 @@ impl MdRender {
             // typing then replaces the tag and unfolds the section
             // rather than inserting next to it.
             for anchor in &row.anchors {
-                let pos = paint_top_left + Vec2::new(anchor.x, anchor.y_top);
-                let rect = Rect::from_min_size(pos, Vec2::new(0.0, anchor.height));
-                self.fragments.push(Fragment {
-                    rect,
-                    content_inset: FragmentInset::default(),
-                    source_range: anchor.source_range,
-                    style_stack: Vec::new(),
-                    content: FragmentContent::Spacer,
-                    atomic: true,
-                    interaction: None,
-                    far: false,
-                });
+                self.fragments.push(anchor_fragment(anchor, paint_top_left));
             }
 
             // Record the row's source range for Bound::Line.
             self.bounds.wrap_lines.push(row.source_range);
         }
     }
+}
+
+impl MdRender {
+    /// Paints the selection's highlight on the wrap unit `layout`, about to
+    /// paint at `top_left`: over the page or the block's fill, then again,
+    /// mixed from each of `pills`, where it lies over one.
+    fn show_wrap_layout_selection(
+        &mut self, ui: &Ui, top_left: Pos2, layout: &WrapUnitLayout,
+        pills: &[(Rect, f32, egui::Color32)],
+    ) {
+        use crate::tab::markdown_editor::input::cursor::SELECTION_RADIUS;
+        use crate::theme::palette_v2::ThemeExt as _;
+        let Some(selection) = self.selection_paint else { return };
+        let touches = |range: (Grapheme, Grapheme)| {
+            range.start() <= selection.end() && selection.start() <= range.end()
+        };
+        let any = layout.rows.iter().any(|row| {
+            row.fragments.iter().any(|f| touches(f.source_range))
+                || row.anchors.iter().any(|a| touches(a.source_range))
+        });
+        if !any || self.painting_drag_float {
+            return;
+        }
+
+        // the unit's fragments as `self.fragments` is about to have them
+        let mut fragments: Vec<Fragment> = Vec::new();
+        for row in &layout.rows {
+            for frag in &row.fragments {
+                let mut f = frag.clone();
+                f.rect = frag.rect.translate(top_left.to_vec2());
+                fragments.push(f);
+            }
+            fragments.extend(row.anchors.iter().map(|a| anchor_fragment(a, top_left)));
+        }
+        fragments.sort_by_key(|f| f.source_range);
+        let rects = self.paint_selection_over(ui, &fragments);
+
+        let theme = self.ctx.get_lb_theme();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.001;
+        for rect in rects {
+            for &(pill, radius, bg) in pills {
+                let over = rect.intersect(pill);
+                if !over.is_positive() {
+                    continue;
+                }
+                // a corner the highlight or the pill has is rounded as theirs
+                let corner = |x: f32, y: f32| {
+                    let on = |of: Rect| {
+                        let (left, top) = (x < of.center().x, y < of.center().y);
+                        near(x, if left { of.left() } else { of.right() })
+                            && near(y, if top { of.top() } else { of.bottom() })
+                    };
+                    if on(rect) {
+                        SELECTION_RADIUS
+                    } else if on(pill) {
+                        radius as u8
+                    } else {
+                        0
+                    }
+                };
+                let corners = egui::CornerRadius {
+                    nw: corner(over.left(), over.top()),
+                    ne: corner(over.right(), over.top()),
+                    sw: corner(over.left(), over.bottom()),
+                    se: corner(over.right(), over.bottom()),
+                };
+                let fill = theme.selection_on(self.ground.blend(bg));
+                ui.painter().rect_filled(over, corners, fill);
+            }
+        }
+    }
+}
+
+/// The zero-width fragment a row's `anchor` is in `MdRender::fragments`,
+/// in screen space.
+fn anchor_fragment(anchor: &Anchor, top_left: Pos2) -> Fragment {
+    let pos = top_left + Vec2::new(anchor.x, anchor.y_top);
+    Fragment {
+        rect: Rect::from_min_size(pos, Vec2::new(0.0, anchor.height)),
+        content_inset: FragmentInset::default(),
+        source_range: anchor.source_range,
+        style_stack: Vec::new(),
+        content: FragmentContent::Spacer,
+        atomic: true,
+        interaction: None,
+        far: false,
+    }
+}
+
+/// [`MdRender::fragment_idx_at_offset`] among `fragments`.
+pub(crate) fn fragment_idx_at_offset_in(
+    fragments: &[Fragment], offset: Grapheme, affinity: Affinity,
+) -> Option<usize> {
+    let contains =
+        |f: &Fragment| f.source_range.start() <= offset && offset <= f.source_range.end();
+    let downstream = fragments.iter().rposition(contains)?;
+    let row_top = fragments[downstream].rect.top();
+    let upstream = match affinity {
+        Affinity::Upstream => fragments
+            .iter()
+            .rposition(|f| contains(f) && f.rect.bottom() <= row_top),
+        Affinity::Downstream => None,
+    };
+    let row = fragments[upstream.unwrap_or(downstream)].rect.y_range();
+    // A caret at a chip's edge sits at the pill edge, not inside its padding
+    // or favicon slot: prefer the chip's boundary anchor (a zero-width Spacer
+    // at exactly `offset`, which `fragment_x` resolves to the pill edge) over
+    // the wider glyph fragments on the same row that also span the offset.
+    let anchor = fragments.iter().position(|f| {
+        f.source_range == (offset, offset)
+            && matches!(f.content, FragmentContent::Spacer)
+            && f.style_stack.last().is_some_and(|s| s.chip)
+            && f.rect.top() < row.max
+            && row.min < f.rect.bottom()
+    });
+    Some(anchor.or(upstream).unwrap_or(downstream))
 }
 
 /// Whether a fragment is part of the table cell with span `cell`.
@@ -2352,32 +2472,7 @@ impl MdRender {
     /// [`Self::fragment_at_offset`]'s index into `fragments`, for a caret
     /// with `affinity`.
     pub fn fragment_idx_at_offset(&self, offset: Grapheme, affinity: Affinity) -> Option<usize> {
-        let contains =
-            |f: &Fragment| f.source_range.start() <= offset && offset <= f.source_range.end();
-        let downstream = self.fragments.iter().rposition(contains)?;
-        let row_top = self.fragments[downstream].rect.top();
-        let upstream = match affinity {
-            Affinity::Upstream => self
-                .fragments
-                .iter()
-                .rposition(|f| contains(f) && f.rect.bottom() <= row_top),
-            Affinity::Downstream => None,
-        };
-        let row = self.fragments[upstream.unwrap_or(downstream)]
-            .rect
-            .y_range();
-        // A caret at a chip's edge sits at the pill edge, not inside its padding
-        // or favicon slot: prefer the chip's boundary anchor (a zero-width Spacer
-        // at exactly `offset`, which `fragment_x` resolves to the pill edge) over
-        // the wider glyph fragments on the same row that also span the offset.
-        let anchor = self.fragments.iter().position(|f| {
-            f.source_range == (offset, offset)
-                && matches!(f.content, FragmentContent::Spacer)
-                && f.style_stack.last().is_some_and(|s| s.chip)
-                && f.rect.top() < row.max
-                && row.min < f.rect.bottom()
-        });
-        Some(anchor.or(upstream).unwrap_or(downstream))
+        fragment_idx_at_offset_in(&self.fragments, offset, affinity)
     }
 
     /// Find the fragment whose rect contains `pos` (clip-aware

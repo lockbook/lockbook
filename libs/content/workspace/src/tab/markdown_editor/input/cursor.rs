@@ -4,6 +4,7 @@ use std::mem;
 use egui::{Color32, Pos2, Rangef, Rect, Sense, Stroke, Ui, Vec2};
 use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
 
+use crate::tab::markdown_editor::widget::utils::wrap_layout::Fragment;
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::{ContextMenuTarget, ExtendedInput as _, ExtendedOutput as _};
 use crate::theme::palette_v2::ThemeExt as _;
@@ -16,6 +17,19 @@ const SELECTION_HANDLE_RADIUS: f32 = HANDLE_SIZE / 2.0;
 /// Insertion teardrop hangs this far below the caret (`r + r√2`).
 pub(in crate::tab::markdown_editor) const SELECTION_HANDLE_HEIGHT: f32 =
     SELECTION_HANDLE_RADIUS * (1.0 + SQRT_2);
+
+/// Corner radius of the selection's highlight, at the ends of each row.
+pub(in crate::tab::markdown_editor) const SELECTION_RADIUS: u8 = 2;
+
+/// A highlight of the selection as painted this frame, kept so that one
+/// painted beside it later joins it: see [`MdRender::paint_selection`].
+pub(crate) struct SelectionPiece {
+    painter: egui::Painter,
+    shape: egui::layers::ShapeIdx,
+    rect: Rect,
+    fill: Color32,
+    corners: egui::CornerRadius,
+}
 
 #[derive(Debug, Default)]
 pub struct CursorState {
@@ -386,13 +400,103 @@ impl MdRender {
         }
     }
 
+    /// Paints the selection's highlight on `rect`, which lies over `ground`.
+    ///
+    /// Called as content paints, by whatever draws there: after its
+    /// backgrounds and before anything of its own that the highlight would
+    /// hide. Pieces that touch on a row join into one shape, rounded only at
+    /// its ends, whichever paints first: a list marker's column paints after
+    /// the text beside it.
+    pub fn paint_selection(&mut self, ui: &Ui, rect: Rect, ground: Color32) {
+        if self.painting_drag_float || !ui.is_rect_visible(rect) {
+            return;
+        }
+        let fill = self.ctx.get_lb_theme().selection_on(ground);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.001;
+        let beside = |piece: &SelectionPiece| {
+            piece.fill == fill
+                && near(piece.rect.top(), rect.top())
+                && near(piece.rect.bottom(), rect.bottom())
+        };
+        let covers =
+            |a: Rect, b: Rect| a.left() <= b.left() + 0.001 && b.right() <= a.right() + 0.001;
+
+        // An empty line's newline is highlighted with its text and again
+        // with its gutter column: the one that has the other stands.
+        let mut pieces = self.selection_pieces.iter();
+        if pieces.any(|piece| beside(piece) && covers(piece.rect, rect)) {
+            return;
+        }
+        self.selection_pieces.retain(|piece| {
+            let covered = beside(piece) && covers(rect, piece.rect);
+            if covered {
+                piece.painter.set(piece.shape, egui::Shape::Noop);
+            }
+            !covered
+        });
+
+        let mut corners = egui::CornerRadius::same(SELECTION_RADIUS);
+        for piece in self
+            .selection_pieces
+            .iter_mut()
+            .filter(|piece| beside(piece))
+        {
+            if near(piece.rect.right(), rect.left()) {
+                (piece.corners.ne, piece.corners.se) = (0, 0);
+                (corners.nw, corners.sw) = (0, 0);
+            } else if near(piece.rect.left(), rect.right()) {
+                (piece.corners.nw, piece.corners.sw) = (0, 0);
+                (corners.ne, corners.se) = (0, 0);
+            } else {
+                continue;
+            }
+            let joined = egui::Shape::rect_filled(piece.rect, piece.corners, piece.fill);
+            piece.painter.set(piece.shape, joined);
+        }
+        let painter = ui.painter().clone();
+        let shape = painter.add(egui::Shape::rect_filled(rect, corners, fill));
+        self.selection_pieces
+            .push(SelectionPiece { painter, shape, rect, fill, corners });
+    }
+
+    /// Paints the selection's highlight over `fragments`, which are about
+    /// to be or have just been painted, and returns its rects. Nothing
+    /// outside [`MdEdit::pre_render`] and [`MdEdit::post_render`].
+    pub(crate) fn paint_selection_over(&mut self, ui: &Ui, fragments: &[Fragment]) -> Vec<Rect> {
+        let Some(selection) = self.selection_paint else { return Vec::new() };
+        if self.painting_drag_float {
+            return Vec::new();
+        }
+        // the painter's clip hides what a scrolled block does
+        let rects = self.range_rects_in(fragments, selection, false);
+        let ground = self.ground;
+        for rect in &rects {
+            self.paint_selection(ui, *rect, ground);
+        }
+        rects
+    }
+
     /// Rects covering `range` in the rendered layout — the geometry behind
     /// selection, find highlights, and diff tints. Read-only labels reach it
     /// on the renderer directly.
     pub fn range_rects(&self, range: (Grapheme, Grapheme)) -> Vec<Rect> {
-        use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
+        self.range_rects_in(&self.fragments, range, true)
+    }
+
+    /// [`Self::range_rects`] over `fragments` alone, in screen space: a wrap
+    /// unit's, as it paints. `showing` leaves out what a scrolled block
+    /// hides, which is known once the frame's blocks have painted.
+    pub(crate) fn range_rects_in(
+        &self, fragments: &[Fragment], range: (Grapheme, Grapheme), showing: bool,
+    ) -> Vec<Rect> {
+        use crate::tab::markdown_editor::widget::utils::wrap_layout::{
+            FragmentContent, fragment_idx_at_offset_in,
+        };
+        let row_showing = |source: (Grapheme, Grapheme), rect: Rect| {
+            if showing { self.row_showing(source, rect) } else { Some(rect) }
+        };
         let mut result: Vec<Rect> = Vec::new();
-        for frag in self.fragments.iter() {
+        for frag in fragments.iter() {
             let frag_range = frag.source_range;
             // Empty-range fragments contribute no width — except a chip's pad
             // spacers, which carry the capsule's real side padding. Include
@@ -434,8 +538,8 @@ impl MdRender {
                 continue;
             }
             // a scrolled block hides some of what is painted on its rows
-            let showing = self.row_showing(frag.source_range, rect);
-            let Some(rect) = showing.filter(|rect| rect.area() > 0.001) else {
+            let shown = row_showing(frag.source_range, rect);
+            let Some(rect) = shown.filter(|rect| rect.area() > 0.001) else {
                 continue;
             };
             result.push(rect);
@@ -448,30 +552,40 @@ impl MdRender {
         // row's start, so it isn't covered here.)
         if !range.is_empty() {
             let slab_w = self.layout.row_height * 0.4;
-            let line_count = self.bounds.source_lines.len();
-            // a collapsed diagram's lines are one picture: no newlines to show
-            let diagrams: Vec<_> = self.collapsed_diagrams().collect();
-            for i in 0..line_count.saturating_sub(1) {
+            let lines = &self.bounds.source_lines;
+            // only a newline some fragment reaches has a row to show on
+            let reach = fragments.iter().map(|f| f.source_range);
+            let reach = reach.reduce(|a, b| (a.start().min(b.start()), a.end().max(b.end())));
+            let (from, to) = match reach {
+                Some(reach) => (range.start().max(reach.start()), range.end().min(reach.end() + 1)),
+                None => (range.end(), range.end()),
+            };
+            let first = lines.partition_point(|line| line.end() < from);
+            let last = lines.len().saturating_sub(1);
+            for line in lines.iter().take(last).skip(first) {
                 // The `\n` grapheme sits at the line's end offset (source
                 // lines exclude their trailing newline).
-                let newline = self.bounds.source_lines[i].end();
-                if newline < range.start() || newline >= range.end() {
-                    continue;
+                let newline = line.end();
+                if newline >= to {
+                    break;
                 }
-                if diagrams
-                    .iter()
+                // a collapsed diagram's lines are one picture: no newlines to show
+                if self
+                    .collapsed_diagrams()
                     .any(|d| d.start() < newline && newline < d.end())
                 {
                     continue;
                 }
                 // Match the row's content rects (bare fragment rect), not
                 // `cursor_line`'s caret-height-expanded range.
-                if let Some(frag) = self.fragment_at_offset(newline) {
+                let affinity = self.caret_affinity_at(newline);
+                let at_newline = fragment_idx_at_offset_in(fragments, newline, affinity);
+                if let Some(frag) = at_newline.map(|i| &fragments[i]) {
                     let x = self.fragment_x(frag, newline);
                     let (top, bot) = (frag.rect.min.y, frag.rect.max.y);
                     let slab = Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + slab_w, bot));
                     // a scrolled block hides it past its edge
-                    let Some(slab) = self.row_showing(frag.source_range, slab) else {
+                    let Some(slab) = row_showing(frag.source_range, slab) else {
                         continue;
                     };
                     // Extend the row's content rect rightward into the slab so

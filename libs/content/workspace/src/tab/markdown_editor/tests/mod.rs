@@ -40,6 +40,7 @@ mod links;
 mod regressions;
 mod remote_props;
 mod render_props;
+mod selection;
 mod source;
 mod spelling;
 mod tables;

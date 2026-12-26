@@ -87,6 +87,12 @@ impl Theme {
         self.bg().get_color(self.accent_hue)
     }
 
+    /// The selection's highlight where it lies over `ground`, an opaque
+    /// color: over the page, over a code block's fill, over a code span.
+    pub fn selection_on(&self, ground: Color32) -> Color32 {
+        self.accent_bg().lerp_to_gamma(ground, 0.7)
+    }
+
     /// Destructive ink — theme red.
     pub fn danger(&self) -> Color32 {
         self.fg().red

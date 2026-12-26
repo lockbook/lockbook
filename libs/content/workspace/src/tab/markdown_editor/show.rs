@@ -55,11 +55,6 @@ enum EditorMenuCmd {
 /// Hand-off between [`MdEdit::pre_render`] and [`MdEdit::post_render`].
 pub struct PreRenderState {
     focused: bool,
-    /// Painter slot reserved before block rendering so the selection
-    /// highlight paints *behind* the block content drawn afterwards
-    /// (bullets, quote bars, checkboxes — painted immediately, not via
-    /// the deferred glyph callback). Filled in `post_render`.
-    selection_shape: egui::layers::ShapeIdx,
 }
 
 /// Edits queued for a frame's input phase, applied: their response, and
@@ -583,7 +578,6 @@ impl MdEdit {
         self.renderer.table_cell_boxes.clear();
         self.renderer.unbreakable.clear();
         self.renderer.print_heading_top = None;
-        self.renderer.table_header_slots.clear();
         self.renderer.in_progress_block_drag = self.in_progress_block_drag;
         self.renderer.bounds.wrap_lines.clear();
         self.renderer.text_areas.clear();
@@ -892,7 +886,6 @@ impl MdEdit {
         let frag_len = self.renderer.fragments.len();
         let box_len = self.renderer.block_boxes.len();
         let cell_box_len = self.renderer.table_cell_boxes.len();
-        let header_slot_len = self.renderer.table_header_slots.len();
         self.renderer.painting_drag_float = true;
         ui.push_id("md_block_drag_float", |ui| {
             ui.multiply_opacity(crate::style::DRAG_OPACITY);
@@ -911,7 +904,6 @@ impl MdEdit {
         self.renderer.fragments.truncate(frag_len);
         self.renderer.block_boxes.truncate(box_len);
         self.renderer.table_cell_boxes.truncate(cell_box_len);
-        self.renderer.table_header_slots.truncate(header_slot_len);
 
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(crate::style::DRAG_OPACITY);
@@ -1372,11 +1364,20 @@ impl MdEdit {
             .in_progress_selection
             .map(|selection| self.renderer.snap_selection_into_table_cells(selection));
 
-        // Reserved before block content so the highlight sits behind it;
-        // see the `selection_shape` field.
-        let selection_shape = ui.painter().add(egui::Shape::Noop);
+        // The highlight paints with the content, each wrap unit's part over
+        // its backgrounds and under what it draws, until `post_render`. iOS
+        // draws its own; print has none.
+        let selection = self
+            .renderer
+            .in_progress_selection
+            .unwrap_or(self.renderer.buffer.current.selection);
+        let paints =
+            ui.ctx().os() != OperatingSystem::IOS && !self.renderer.print && !selection.is_empty();
+        self.renderer.selection_paint = paints.then_some(selection);
+        self.renderer.selection_pieces.clear();
+        self.renderer.ground = self.renderer.ctx.get_lb_theme().neutral_bg();
 
-        PreRenderState { focused, selection_shape }
+        PreRenderState { focused }
     }
 
     /// Per-frame teardown that runs after block rendering: cursor /
@@ -1385,8 +1386,10 @@ impl MdEdit {
     /// internal events.
     pub fn post_render(&mut self, ui: &mut Ui, rect: Rect, id: Id, pre: PreRenderState) {
         let focused = pre.focused;
+        // the content has painted, and the selection's highlight with it
+        self.renderer.selection_paint = None;
 
-        // Clip subsequent overlay paints (selection, cursor) to the editor rect
+        // Clip subsequent overlay paints (the cursor) to the editor rect
         // so they don't bleed over toolbars or sidebars. Restored before
         // returning so a caller passing its own `ui` (e.g. the chat composer)
         // isn't left with a narrowed clip that swallows its later paints.
@@ -1402,26 +1405,6 @@ impl MdEdit {
                 .in_progress_selection
                 .unwrap_or(self.renderer.buffer.current.selection);
             let theme = self.renderer.ctx.get_lb_theme();
-            let color = theme.accent_bg();
-
-            // Fill the reserved slot so the highlight paints behind the
-            // markers (drawn during block render); the cursor stays on top.
-            let sel_color = color.lerp_to_gamma(theme.neutral_bg(), 0.7);
-            let mut rects = self.range_rects(selection);
-            rects.extend(self.renderer.table_cell_rects_taken_whole(selection));
-            let highlight = |rects: &mut dyn Iterator<Item = Rect>| {
-                egui::Shape::Vec(
-                    rects
-                        .map(|r| egui::Shape::rect_filled(r, 2.0, sel_color))
-                        .collect(),
-                )
-            };
-            ui.painter()
-                .set(pre.selection_shape, highlight(&mut rects.iter().copied()));
-            for (slot, row) in std::mem::take(&mut self.renderer.table_header_slots) {
-                let in_row = &mut rects.iter().copied().filter(|r| row.intersects(*r));
-                ui.painter().set(slot, highlight(in_row));
-            }
 
             let now = ui.ctx().input(|i| i.time);
             if self.in_progress_selection.is_some()

@@ -204,9 +204,16 @@ pub struct MdRender {
     pub unbreakable: Vec<egui::Rect>,
     /// The top of the heading last painted for print, until the block after it.
     pub print_heading_top: Option<f32>,
-    /// A painter slot above each header row's background, with the row's
-    /// rect: the selection's highlight there would paint under it.
-    pub table_header_slots: Vec<(egui::layers::ShapeIdx, Rect)>,
+    /// The selection to highlight as content paints, from
+    /// [`MdEdit::pre_render`] to [`MdEdit::post_render`]. Each wrap unit
+    /// paints its part over its backgrounds and under its content.
+    pub selection_paint: Option<(Grapheme, Grapheme)>,
+    /// The opaque color content paints over: the page, or the fill of the
+    /// block being painted. The selection's highlight is mixed from it.
+    pub ground: egui::Color32,
+    /// The highlights painted this frame. One painted beside another joins
+    /// it: see [`MdRender::paint_selection`].
+    pub(crate) selection_pieces: Vec<input::cursor::SelectionPiece>,
     /// How far each table, code block, or diagram too wide for the note is
     /// scrolled.
     pub row_scrolls: HashMap<row_scroll::RowScroller, row_scroll::RowScroll>,
@@ -874,7 +881,9 @@ impl MdRender {
             table_cell_boxes: Vec::new(),
             unbreakable: Vec::new(),
             print_heading_top: None,
-            table_header_slots: Vec::new(),
+            selection_paint: None,
+            ground: egui::Color32::TRANSPARENT,
+            selection_pieces: Vec::new(),
             row_scrolls: Default::default(),
             row_scrollers: Default::default(),
             wheel: Default::default(),
@@ -1005,7 +1014,9 @@ impl MdRender {
             table_cell_boxes: Vec::new(),
             unbreakable: Vec::new(),
             print_heading_top: None,
-            table_header_slots: Vec::new(),
+            selection_paint: None,
+            ground: egui::Color32::TRANSPARENT,
+            selection_pieces: Vec::new(),
             row_scrolls: Default::default(),
             row_scrollers: Default::default(),
             wheel: Default::default(),
@@ -1275,7 +1286,9 @@ impl Editor {
             table_cell_boxes: Vec::new(),
             unbreakable: Vec::new(),
             print_heading_top: None,
-            table_header_slots: Vec::new(),
+            selection_paint: None,
+            ground: egui::Color32::TRANSPARENT,
+            selection_pieces: Vec::new(),
             row_scrolls: Default::default(),
             row_scrollers: Default::default(),
             wheel: Default::default(),
@@ -2432,7 +2445,6 @@ impl Editor {
                         self.edit.renderer.table_cell_boxes.clear();
                         self.edit.renderer.unbreakable.clear();
                         self.edit.renderer.print_heading_top = None;
-                        self.edit.renderer.table_header_slots.clear();
                         self.edit.renderer.in_progress_block_drag =
                             self.edit.in_progress_block_drag;
                         self.edit.renderer.bounds.wrap_lines.clear();
