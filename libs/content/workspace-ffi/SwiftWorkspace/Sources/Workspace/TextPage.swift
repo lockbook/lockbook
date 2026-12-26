@@ -152,6 +152,10 @@
         // MARK: - Frame output
 
         func apply(_ output: IOSResponse) {
+            isHidden = !output.has_text_interaction_rect
+            if isHidden, text.isFirstResponder {
+                mtkView.becomeFirstResponder()
+            }
             if output.has_text_interaction_rect {
                 let r = output.text_interaction_rect
                 let rect = CGRect(
