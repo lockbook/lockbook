@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
-use egui::scroll_area::ScrollBarVisibility;
+use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
 use egui::style::ScrollAnimation;
 use egui::{
     Align, Align2, Color32, FontId, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Order, Pos2,
@@ -468,6 +468,7 @@ impl Thread {
         let seeking = self.seek.is_some_and(|seek| frame < seek.1 + 3);
         self.jump &= !seeking;
         let following = self.following && !seeking;
+        let drag = if touch(ui) { DragScroll::Always } else { DragScroll::OnTouch };
         let out = ui
             .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -475,6 +476,7 @@ impl Thread {
                     .id_salt(self.salt.with("thread_turns"))
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
+                    .scroll_source(ScrollSource { drag, ..Default::default() })
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         let origin = ui.cursor().min;

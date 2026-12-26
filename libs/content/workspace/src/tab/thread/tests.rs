@@ -1137,6 +1137,41 @@ fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
 }
 
 #[test]
+fn the_first_swipe_on_a_phone_scrolls_the_conversation() {
+    use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+
+    let (lines, _) = exchange(4);
+    let mut t = TestWs::new();
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    let id = t.doc("pairing.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    let finger = |phase, pos| Event::Touch {
+        device_id: TouchDeviceId(0),
+        id: TouchId(0),
+        phase,
+        pos,
+        force: None,
+    };
+    let (over, before) = (pos2(400.0, 300.0), top(&mut t, 3));
+    let press = Event::PointerButton {
+        pos: over,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![finger(TouchPhase::Start, over), press]);
+    for moved in [20.0, 40.0, 60.0] {
+        let pos = over + egui::vec2(0.0, moved);
+        t.frame_with(vec![finger(TouchPhase::Move, pos), Event::PointerMoved(pos)]);
+    }
+    assert!(top(&mut t, 3) - before > 20.0);
+}
+
+#[test]
 fn claude_code_reads_a_note_through_lockbooks_tools() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     t.doc("todo.md", "buy milk");
