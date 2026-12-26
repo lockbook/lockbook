@@ -6,7 +6,6 @@ use std::thread;
 use egui::Context;
 use lb::blocking::Lb;
 use lb::experiments::{OnboardLook, cohort_in};
-use lb::model::api::SubscriptionInfo;
 use workspace_rs::file_cache::FileCache;
 
 use super::ShellApp;
@@ -225,7 +224,6 @@ pub(crate) enum OnboardWorkerMsg {
     CreateReady {
         core: Lb,
         files: FileCache,
-        sub_info: Option<SubscriptionInfo>,
     },
     CreateFailed(String),
     /// `import_account` succeeded and returned `username` — transition to in-place syncing screen.
@@ -237,7 +235,6 @@ pub(crate) enum OnboardWorkerMsg {
     ImportReady {
         core: Lb,
         files: FileCache,
-        sub_info: Option<SubscriptionInfo>,
     },
     /// `import_account` itself failed (invalid key / wrong server).
     ImportFailed(String),
@@ -287,7 +284,7 @@ pub(crate) fn poll_onboard_worker(app: &mut ShellApp, ctx: &Context) {
     let mut saw_terminal = false;
     for msg in msgs {
         match msg {
-            OnboardWorkerMsg::CreateReady { core, files, sub_info } => {
+            OnboardWorkerMsg::CreateReady { core, files } => {
                 saw_terminal = true;
                 clear_look_preview(app, ctx);
                 app.onboard_worker_rx = None;
@@ -296,7 +293,7 @@ pub(crate) fn poll_onboard_worker(app: &mut ShellApp, ctx: &Context) {
                 app.lb_rx = None;
                 app.recents_cache = Default::default();
                 app.shared_cache = Default::default();
-                let ready = session::Ready::new(core, files, ctx, sub_info);
+                let ready = session::Ready::new(core, files, ctx);
                 let mut nudges = Nudges::load(&ready);
                 nudges.created();
                 app.nudges = Some(nudges);
@@ -340,7 +337,7 @@ pub(crate) fn poll_onboard_worker(app: &mut ShellApp, ctx: &Context) {
                     s.sync_status = status;
                 }
             }
-            OnboardWorkerMsg::ImportReady { core, files, sub_info } => {
+            OnboardWorkerMsg::ImportReady { core, files } => {
                 saw_terminal = true;
                 app.onboard_worker_rx = None;
                 app.onboard = None;
@@ -350,7 +347,7 @@ pub(crate) fn poll_onboard_worker(app: &mut ShellApp, ctx: &Context) {
                 app.shared_cache = Default::default();
                 // Sign in lands on the empty landing page ("No file open") for privacy,
                 // with no backup nudge (never calls `nudges.created`).
-                let ready = session::Ready::new(core, files, ctx, sub_info);
+                let ready = session::Ready::new(core, files, ctx);
                 app.nudges = Some(Nudges::load(&ready));
                 app.session = Session::Ready(Box::new(ready));
             }
@@ -519,8 +516,7 @@ fn spawn_create_account(app: &mut ShellApp, ctx: &Context, uname: String, api: S
         if let Err(e) = core.sync() {
             // Account already exists locally; still open if cache builds, else surface error.
             if let Ok(files) = FileCache::new(&core) {
-                let sub_info = core.get_subscription_info().ok().flatten();
-                let _ = tx.send(OnboardWorkerMsg::CreateReady { core, files, sub_info });
+                let _ = tx.send(OnboardWorkerMsg::CreateReady { core, files });
             } else {
                 let _ = tx.send(OnboardWorkerMsg::CreateFailed(format!("Sync failed: {e}")));
             }
@@ -529,8 +525,7 @@ fn spawn_create_account(app: &mut ShellApp, ctx: &Context, uname: String, api: S
         }
         match FileCache::new(&core) {
             Ok(files) => {
-                let sub_info = core.get_subscription_info().ok().flatten();
-                let _ = tx.send(OnboardWorkerMsg::CreateReady { core, files, sub_info });
+                let _ = tx.send(OnboardWorkerMsg::CreateReady { core, files });
             }
             Err(e) => {
                 let _ =
@@ -635,8 +630,7 @@ fn run_import_sync(core: Lb, tx: &mpsc::Sender<OnboardWorkerMsg>, ctx: &Context)
     ctx.request_repaint();
     match FileCache::new(&core) {
         Ok(files) => {
-            let sub_info = core.get_subscription_info().ok().flatten();
-            let _ = tx.send(OnboardWorkerMsg::ImportReady { core, files, sub_info });
+            let _ = tx.send(OnboardWorkerMsg::ImportReady { core, files });
         }
         Err(e) => {
             let _ =
