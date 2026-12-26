@@ -3,6 +3,7 @@
 
 pub mod anthropic;
 pub mod apple;
+pub mod openai;
 
 use std::time::Duration;
 
@@ -11,15 +12,17 @@ use serde_json::Value;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::chatgpt;
 use crate::provider::Provider;
 
 pub async fn complete(
     client: &reqwest::Client, provider: &Provider, req: &Request, deltas: &UnboundedSender<Piece>,
     asking: &UnboundedSender<apple::Asked>,
 ) -> Result<Completion, String> {
-    match apple::is(&provider.model) {
-        true => apple::complete(provider, req, deltas, asking).await,
-        false => anthropic::complete(client, provider, req, deltas).await,
+    match (apple::is(&provider.model), chatgpt::is(&provider.model)) {
+        (true, _) => apple::complete(provider, req, deltas, asking).await,
+        (false, true) => openai::complete(client, provider, req, deltas).await,
+        (false, false) => anthropic::complete(client, provider, req, deltas).await,
     }
 }
 

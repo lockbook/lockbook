@@ -73,6 +73,19 @@ pub fn serve(responses: Vec<String>) -> (String, Receiver<String>) {
     (format!("http://{addr}"), rx)
 }
 
+pub fn serve_each(mut respond: impl FnMut(&str) -> String + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { break };
+            let body = read_request(&mut sock);
+            let _ = sock.write_all(respond(&body).as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
 /// Serves `first` and holds its connection open until `release` is sent,
 /// then serves `rest` to the connections after it. Request bodies come
 /// back on the channel.

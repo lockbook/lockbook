@@ -364,6 +364,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
 
 /// A model as people call it: `claude-sonnet-5-5` is "Sonnet 5.5".
 pub fn model_name(id: &str) -> String {
+    let id = id.strip_prefix("chatgpt:").unwrap_or(id);
     match id {
         "apple-on-device" => return "Apple on device".into(),
         "apple-private-cloud" => return "Apple Private Cloud".into(),
@@ -673,6 +674,7 @@ mod tests {
         assert_eq!(model_name("opus"), "Opus");
         assert_eq!(model_name("gemini-4-neon"), "Gemini 4 Neon");
         assert_eq!(model_name("gemini-2-5-pro"), "Gemini 2.5 Pro");
+        assert_eq!(model_name("chatgpt:gpt-6.2-sol"), "GPT-6.2-Sol");
         assert_eq!(duration(48_900), "48s");
         assert_eq!(duration(72_000), "1m 12s");
         assert_eq!(duration(7_500_000), "2h 5m");

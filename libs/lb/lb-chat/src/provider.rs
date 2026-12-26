@@ -6,6 +6,7 @@ use lb_rs::blocking::Lb;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::chatgpt;
 use crate::models::{self, ModelInfo};
 use crate::wire::apple;
 
@@ -51,7 +52,17 @@ impl Provider {
     /// model takes it. Asks the listing once a process; call from a plain
     /// thread.
     pub fn resolve(lb: &Lb, model: Option<&str>, effort: Option<&str>) -> Result<Provider, String> {
-        let keyed = Self::load(lb).filter(|p| p.api_key.is_some());
+        if let Some(asked) = model.filter(|model| chatgpt::is(model)) {
+            return chatgpt::provider(lb, Some(asked), effort);
+        }
+        let keyed = Self::load(lb)
+            .filter(|p| p.api_key.is_some())
+            .filter(|p| model.is_some() || !p.rejected());
+        if model.is_none() && keyed.is_none() && chatgpt::signed_in(lb) {
+            if let Ok(provider) = chatgpt::provider(lb, None, effort) {
+                return Ok(provider);
+            }
+        }
         let apples = apple::models();
         let asked = model.filter(|model| apple::is(model));
         let apple = match (asked, &keyed) {
@@ -99,6 +110,7 @@ impl Provider {
         let offered: Vec<ModelInfo> = Self::keyed(lb)
             .into_iter()
             .flatten()
+            .chain(chatgpt::models(lb))
             .chain(apple::models())
             .collect();
         (!offered.is_empty()).then_some(offered)
@@ -106,10 +118,10 @@ impl Provider {
 
     pub fn keyed(lb: &Lb) -> Option<Vec<ModelInfo>> {
         let provider = Self::load(lb).filter(|p| p.api_key.is_some())?;
-        let listed = match models::listed(&provider) {
-            Err(refused) if refused.starts_with("401") => return None,
-            listed => listed.unwrap_or_default(),
-        };
+        if provider.rejected() {
+            return None;
+        }
+        let listed = models::listed(&provider).unwrap_or_default();
         let own = listed.iter().find(|m| m.id == provider.model).cloned();
         let own = own.unwrap_or(ModelInfo { id: provider.model, ..Default::default() });
         let rest = models::latest_per_family(listed);
@@ -186,6 +198,10 @@ impl Provider {
     /// Whether this model takes pictures and PDFs.
     pub fn sees(&self) -> bool {
         self.listed.as_ref().is_none_or(|m| m.sees)
+    }
+
+    fn rejected(&self) -> bool {
+        matches!(models::listed(self), Err(refused) if refused.starts_with("401"))
     }
 
     /// The model's context window in tokens.

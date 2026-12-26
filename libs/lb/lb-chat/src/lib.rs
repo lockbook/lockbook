@@ -4,6 +4,7 @@
 //! nothing in flight is ever written. The driver has no UI; a tab, a CLI, or
 //! a daemon drives it through commands and watches it through events.
 
+pub mod chatgpt;
 mod context;
 mod driver;
 mod models;

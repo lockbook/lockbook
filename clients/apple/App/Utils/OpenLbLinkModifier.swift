@@ -64,6 +64,12 @@ struct OpenLbLinkModifier: ViewModifier {
                 return
             }
 
+            #if os(iOS)
+                if url.host() == ChatGPTSignIn.returned {
+                    return
+                }
+            #endif
+
             guard let host = url.host(), let id = UUID(uuidString: host) else {
                 AppState.shared.error = .custom(title: "Could not open link", msg: "Invalid link")
                 return
@@ -81,6 +87,13 @@ struct OpenLbLinkModifier: ViewModifier {
             syncAndOpen(id: id, heading: url.fragment)
             return
         }
+
+        #if os(iOS)
+            if url.host() == ChatGPTSignIn.host {
+                ChatGPTSignIn.shared.start(url)
+                return
+            }
+        #endif
 
         openURL(url)
     }
