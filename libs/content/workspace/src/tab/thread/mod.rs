@@ -107,7 +107,7 @@ pub struct Thread {
     sending: Vec<Row>,
     recalled: Option<usize>,
     jump: bool,
-    seek: Option<(Uuid, u64)>,
+    seek: Option<(Uuid, u64, f32)>,
     detent: Option<f32>,
     bookmarks: Vec<Uuid>,
     prefs: ThreadPrefs,

@@ -461,10 +461,7 @@ impl Thread {
         let steps = self.marker_steps(ui, rect);
         let held = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_down());
         let pass = ui.ctx().cumulative_pass_nr();
-        let seek = self
-            .seek
-            .filter(|seek| pass == seek.1 + 1)
-            .map(|seek| seek.0);
+        let seek = self.seek.filter(|seek| pass == seek.1 + 1);
         let seeking = self.seek.is_some_and(|seek| pass < seek.1 + 3);
         self.jump &= !seeking;
         let following = self.following && !seeking;
@@ -472,180 +469,189 @@ impl Thread {
         let out = ui
             .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                ScrollArea::vertical()
+                let mut turns = ScrollArea::vertical()
                     .id_salt(self.salt.with("thread_turns"))
                     .auto_shrink([false, false])
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(seek.is_none())
                     .scroll_source(ScrollSource { drag, ..Default::default() })
-                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        let origin = ui.cursor().min;
-                        let mut areas = Vec::new();
-                        let mut marks = Vec::new();
-                        let mut y = origin.y + TURN_GAP.max(BARS);
-                        if let Some((from, name)) = &self.forked_from {
-                            let name = name.as_deref().unwrap_or("another thread");
-                            let text = format!(
-                                "Forked from {name}. The agent here starts from a record of it."
-                            );
-                            let note = GlyphonLabel::new(&text, t.neutral_fg_secondary())
-                                .font_size(TRACE_SIZE)
-                                .max_width(lay.width)
-                                .build(ui.ctx());
-                            let rect = Rect::from_min_size(pos2(lay.left, y), note.size);
-                            if hand(ui, rect, self.salt.with("thread_forked_from")).clicked() {
-                                ui.ctx().open_file(*from, true);
-                            }
-                            note.paint(ui.painter(), rect.min);
-                            y = rect.bottom() + TURN_GAP;
-                        } else if self.rows.is_empty() {
-                            let hint = match (self.lockbook(), self.keyless) {
-                                (false, _) => {
-                                    "Send a message to start a session on this device. Anyone \
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+                if let Some((_, _, offset)) = seek {
+                    turns = turns.vertical_scroll_offset(offset);
+                }
+                let seek = seek.map(|seek| seek.0);
+                turns.show(ui, |ui| {
+                    let origin = ui.cursor().min;
+                    let mut areas = Vec::new();
+                    let mut marks = Vec::new();
+                    let mut y = origin.y + TURN_GAP.max(BARS);
+                    if let Some((from, name)) = &self.forked_from {
+                        let name = name.as_deref().unwrap_or("another thread");
+                        let text = format!(
+                            "Forked from {name}. The agent here starts from a record of it."
+                        );
+                        let note = GlyphonLabel::new(&text, t.neutral_fg_secondary())
+                            .font_size(TRACE_SIZE)
+                            .max_width(lay.width)
+                            .build(ui.ctx());
+                        let rect = Rect::from_min_size(pos2(lay.left, y), note.size);
+                        if hand(ui, rect, self.salt.with("thread_forked_from")).clicked() {
+                            ui.ctx().open_file(*from, true);
+                        }
+                        note.paint(ui.painter(), rect.min);
+                        y = rect.bottom() + TURN_GAP;
+                    } else if self.rows.is_empty() {
+                        let hint = match (self.lockbook(), self.keyless) {
+                            (false, _) => {
+                                "Send a message to start a session on this device. Anyone \
                                      with the thread can follow it, and fork it to continue on \
                                      theirs."
-                                }
-                                (true, false) => {
-                                    "Ask Lockbook's agent about the notes in this folder. It \
+                            }
+                            (true, false) => {
+                                "Ask Lockbook's agent about the notes in this folder. It \
                                      reads, searches and edits them, and looks things up on the \
                                      web."
-                                }
-                                (true, true) => {
-                                    "Lockbook's agent answers with Claude, through an Anthropic \
+                            }
+                            (true, true) => {
+                                "Lockbook's agent answers with Claude, through an Anthropic \
                                      API key of yours. Paste one below: it's kept in your notes \
                                      under /.agent/providers, and reaches your other devices with \
                                      them."
-                                }
-                            };
-                            let hint = GlyphonLabel::new(hint, t.neutral_fg_secondary())
-                                .role(TypeRole::Body)
-                                .max_width(lay.width)
-                                .build(ui.ctx());
-                            let top = y;
-                            y += hint.size.y;
-                            hint.paint(ui.painter(), pos2(lay.left, top));
-                        }
-                        let mut running = self.working();
-                        let sending = self.sending.iter().map(|_| State::Sending);
-                        let states: Vec<State> = self
-                            .rows
-                            .iter()
-                            .map(|row| self.state(&row.view, now))
-                            .chain(sending)
-                            .collect();
-                        let busy = states.contains(&State::Running);
-                        let asked = Cell::new(None);
-                        let agent = self.agent();
-                        let settled = self.can_edit_messages(now);
-                        let first_queued = states.iter().enumerate().find_map(|(at, state)| {
-                            let id = match at.checked_sub(self.rows.len()) {
-                                Some(at) => self.sending[at].view.id,
-                                None => self.rows[at].view.id,
-                            };
-                            (busy
-                                && *state == State::Sent
-                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id)))
-                            .then_some(id)
-                        });
-                        let mut authors = self
-                            .rows
-                            .iter()
-                            .chain(&self.sending)
-                            .filter(|row| !row.view.from_task)
-                            .map(|row| row.view.by.as_str());
-                        let multiple_authors = authors
-                            .next()
-                            .is_some_and(|first| authors.any(|author| author != first));
-                        for (at, state) in states.into_iter().enumerate() {
-                            running |= !matches!(state, State::Quiet | State::Ended(_));
-                            let row = match at.checked_sub(self.rows.len()) {
-                                Some(at) => &mut self.sending[at],
-                                None => &mut self.rows[at],
-                            };
-                            let id = row.view.id;
-                            let mine = row.view.by == self.me && row.view.device == self.device;
-                            let queued = busy
-                                && state == State::Sent
-                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
-                            let cx = Turn {
-                                t,
-                                lay,
-                                state,
-                                writing: self.writing.as_ref().filter(|w| w.turn == id),
-                                following,
-                                now,
-                                salt: self.salt.with(id),
-                                agent,
-                                show_sender: multiple_authors && row.view.by != self.me,
-                                queued,
-                                next_up: queued && first_queued == Some(id),
-                                editable: settled
-                                    && mine
-                                    && !self.embedded
-                                    && agent != Agent::Runs(Harness::Antigravity),
-                                forkable: !self.embedded
-                                    && self.forking.is_none()
-                                    && state != State::Sending,
-                                asked: &asked,
-                            };
-                            if !row.view.from_task {
-                                marks.push((at, y));
                             }
-                            if seek == Some(id) {
-                                let top = pos2(lay.left, y - TURN_GAP / 2.0);
-                                let top = Rect::from_min_size(top, vec2(lay.width, 1.0));
-                                ui.scroll_to_rect_animation(
-                                    top,
-                                    Some(Align::TOP),
-                                    ScrollAnimation::none(),
-                                );
-                            }
-                            let edit = self.editing.as_mut().filter(|edit| edit.turn == id);
-                            y = cx.show(ui, row, y, &mut areas, edit) + TURN_GAP;
+                        };
+                        let hint = GlyphonLabel::new(hint, t.neutral_fg_secondary())
+                            .role(TypeRole::Body)
+                            .max_width(lay.width)
+                            .build(ui.ctx());
+                        let top = y;
+                        y += hint.size.y;
+                        hint.paint(ui.painter(), pos2(lay.left, top));
+                    }
+                    let mut running = self.working();
+                    let sending = self.sending.iter().map(|_| State::Sending);
+                    let states: Vec<State> = self
+                        .rows
+                        .iter()
+                        .map(|row| self.state(&row.view, now))
+                        .chain(sending)
+                        .collect();
+                    let busy = states.contains(&State::Running);
+                    let asked = Cell::new(None);
+                    let agent = self.agent();
+                    let settled = self.can_edit_messages(now);
+                    let first_queued = states.iter().enumerate().find_map(|(at, state)| {
+                        let id = match at.checked_sub(self.rows.len()) {
+                            Some(at) => self.sending[at].view.id,
+                            None => self.rows[at].view.id,
+                        };
+                        (busy
+                            && *state == State::Sent
+                            && self.run.as_ref().is_some_and(|run| run.open.contains(&id)))
+                        .then_some(id)
+                    });
+                    let mut authors = self
+                        .rows
+                        .iter()
+                        .chain(&self.sending)
+                        .filter(|row| !row.view.from_task)
+                        .map(|row| row.view.by.as_str());
+                    let multiple_authors = authors
+                        .next()
+                        .is_some_and(|first| authors.any(|author| author != first));
+                    for (at, state) in states.into_iter().enumerate() {
+                        running |= !matches!(state, State::Quiet | State::Ended(_));
+                        let row = match at.checked_sub(self.rows.len()) {
+                            Some(at) => &mut self.sending[at],
+                            None => &mut self.rows[at],
+                        };
+                        let id = row.view.id;
+                        let mine = row.view.by == self.me && row.view.device == self.device;
+                        let queued = busy
+                            && state == State::Sent
+                            && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
+                        let cx = Turn {
+                            t,
+                            lay,
+                            state,
+                            writing: self.writing.as_ref().filter(|w| w.turn == id),
+                            following,
+                            now,
+                            salt: self.salt.with(id),
+                            agent,
+                            show_sender: multiple_authors && row.view.by != self.me,
+                            queued,
+                            next_up: queued && first_queued == Some(id),
+                            editable: settled
+                                && mine
+                                && !self.embedded
+                                && agent != Agent::Runs(Harness::Antigravity),
+                            forkable: !self.embedded
+                                && self.forking.is_none()
+                                && state != State::Sending,
+                            asked: &asked,
+                        };
+                        if !row.view.from_task {
+                            marks.push((at, y));
                         }
-                        if !self.embedded && (!self.rows.is_empty() || !self.sending.is_empty()) {
-                            // This padding scrolls with the conversation.
-                            y = y - TURN_GAP + CONVERSATION_BOTTOM_PAD;
+                        if seek == Some(id) {
+                            let top = pos2(lay.left, y - TURN_GAP / 2.0);
+                            let top = Rect::from_min_size(top, vec2(lay.width, 1.0));
+                            ui.scroll_to_rect_animation(
+                                top,
+                                Some(Align::TOP),
+                                ScrollAnimation::none(),
+                            );
                         }
-                        match asked.get() {
-                            Some(Ask::SendNow) => self.tell(Command::SendNow),
-                            Some(Ask::Unsend(turn)) => self.tell(Command::Unsend(turn)),
-                            Some(Ask::Edit(turn)) => self.edit(turn),
-                            Some(Ask::Fork(turn, reply)) => self.fork_message(turn, reply),
-                            None => {}
-                        }
-                        crate::paint_text(ui.painter(), ui.clip_rect(), areas);
-                        for row in self.rows.iter_mut().chain(&mut self.sending) {
-                            row.prompt.paint_over(ui);
-                        }
-                        ui.allocate_rect(
-                            Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
-                            Sense::hover(),
-                        );
-                        let pinned = following && running && !held && !self.user_scrolled;
-                        if self.jump || pinned {
-                            let end = Rect::from_min_size(pos2(origin.x, y - 1.0), vec2(1.0, 1.0));
-                            let animation = match following {
-                                true => ScrollAnimation::none(),
-                                false => ui.style().scroll_animation,
-                            };
-                            ui.scroll_to_rect_animation(end, Some(Align::BOTTOM), animation);
-                        }
-                        if running {
-                            // the spinner turns and the clock counts
-                            ui.ctx().request_repaint_after(Duration::from_millis(40));
-                        }
-                        marks
-                    })
+                        let edit = self.editing.as_mut().filter(|edit| edit.turn == id);
+                        y = cx.show(ui, row, y, &mut areas, edit) + TURN_GAP;
+                    }
+                    if !self.embedded && (!self.rows.is_empty() || !self.sending.is_empty()) {
+                        // This padding scrolls with the conversation.
+                        y = y - TURN_GAP + CONVERSATION_BOTTOM_PAD;
+                    }
+                    match asked.get() {
+                        Some(Ask::SendNow) => self.tell(Command::SendNow),
+                        Some(Ask::Unsend(turn)) => self.tell(Command::Unsend(turn)),
+                        Some(Ask::Edit(turn)) => self.edit(turn),
+                        Some(Ask::Fork(turn, reply)) => self.fork_message(turn, reply),
+                        None => {}
+                    }
+                    crate::paint_text(ui.painter(), ui.clip_rect(), areas);
+                    for row in self.rows.iter_mut().chain(&mut self.sending) {
+                        row.prompt.paint_over(ui);
+                    }
+                    ui.allocate_rect(
+                        Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
+                        Sense::hover(),
+                    );
+                    let pinned = following && running && !held && !self.user_scrolled;
+                    if self.jump || pinned {
+                        let end = Rect::from_min_size(pos2(origin.x, y - 1.0), vec2(1.0, 1.0));
+                        let animation = match following {
+                            true => ScrollAnimation::none(),
+                            false => ui.style().scroll_animation,
+                        };
+                        ui.scroll_to_rect_animation(end, Some(Align::BOTTOM), animation);
+                    }
+                    if running {
+                        // the spinner turns and the clock counts
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                    (marks, origin.y)
+                })
             })
             .inner;
+        let (marks, origin) = &out.inner;
         let end = out.content_size.y - out.inner_rect.height();
         let at_end = out.state.clamped_offset().y >= end - 2.0;
         self.following = !seeking && (at_end || (following && !self.user_scrolled && !held));
         if at_end || self.user_scrolled || held {
             self.jump = false;
         }
-        self.rail(ui, t, rect, out.inner_rect, &out.inner, steps);
+        if let Some((id, y)) = self.rail(ui, t, rect, out.inner_rect, marks, steps) {
+            let offset = y - origin - TURN_GAP / 2.0 - ui.spacing().item_spacing.y;
+            self.seek = Some((id, pass, offset.clamp(0.0, end.max(0.0))));
+            ui.ctx().request_repaint();
+        }
     }
 
     fn marker_steps(&mut self, ui: &Ui, rect: Rect) -> i32 {
@@ -690,11 +696,11 @@ impl Thread {
     fn rail(
         &mut self, ui: &mut Ui, t: &Theme, rect: Rect, view: Rect, marks: &[(usize, f32)],
         steps: i32,
-    ) {
+    ) -> Option<(Uuid, f32)> {
         let n = marks.len();
         let room = rect.height() - 2.0 * EDGE;
         if n == 0 || room <= 0.0 || touch(ui) {
-            return;
+            return None;
         }
         let turn = |at: usize| match at.checked_sub(self.rows.len()) {
             Some(at) => &self.sending[at].view,
@@ -728,18 +734,23 @@ impl Thread {
         );
         let resp = hand(ui, strip, self.salt.with("thread_rail"));
         let center = |at: usize| strip.top() + pitch * (at as f32 + 0.5);
-        let over = resp
-            .interact_pointer_pos()
-            .or(resp.hover_pos())
-            .map(|at| (((at.y - strip.top()) / pitch) as usize).min(n - 1));
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let over = pointer.map(|at| (((at.y - strip.top()) / pitch) as usize).min(n - 1));
+        let level = resp.id.with("level");
+        if let Some(at) = pointer {
+            ui.data_mut(|d| d.insert_temp(level, at.y));
+        }
+        let level = ui.data(|d| d.get_temp::<f32>(level));
+        let hovered = ui.ctx().animate_bool_with_time(
+            resp.id.with("near"),
+            pointer.is_some(),
+            HOVER_ANIM_SECS,
+        );
         for (at, mark) in marks.iter().enumerate() {
             let next = marks.get(at + 1).map_or(f32::INFINITY, |next| next.1);
             let showing = mark.1 < view.bottom() && next > view.top();
-            let near = over.map_or(0, |over| MARK_REACH.saturating_sub(over.abs_diff(at)));
-            let near =
-                ui.ctx()
-                    .animate_value_with_time(resp.id.with(at), near as f32, HOVER_ANIM_SECS)
-                    / MARK_REACH as f32;
+            let away = level.map_or(f32::INFINITY, |level| (level - center(at)).abs() / pitch);
+            let near = hovered * (1.0 - away / MARK_REACH as f32).max(0.0);
             let rest = match showing {
                 true => t.neutral_fg_secondary(),
                 false => t.neutral_bg_tertiary(),
@@ -757,23 +768,19 @@ impl Thread {
             ui.painter().rect_filled(tick, MARK.y / 2.0, ink);
         }
 
-        let chosen = over.map(|over| turn(marks[over].0).id);
+        let chosen = over.map(|over| (turn(marks[over].0).id, marks[over].1));
         let beside = strip.left() - Space::Xs.pts();
         let fits = beside - rect.left() >= MARK_CARD + 2.0 * Space::Sm.pts();
         if let Some(over) = over.filter(|_| fits && ui.input(|i| !i.any_touches())) {
             self.mark_card(ui, t, pos2(beside, center(over)), rect, turn(marks[over].0));
         }
-        let sought = match chosen.filter(|_| resp.clicked()) {
-            Some(id) if ui.input(|i| i.modifiers.command) => {
+        match chosen.filter(|_| resp.clicked()) {
+            Some((id, _)) if ui.input(|i| i.modifiers.command) => {
                 self.bookmark(id);
                 None
             }
-            Some(id) => Some(id),
-            None => stepped.map(|at| turn(marks[at].0).id),
-        };
-        if let Some(id) = sought {
-            self.seek = Some((id, pass));
-            ui.ctx().request_repaint();
+            Some(sought) => Some(sought),
+            None => stepped.map(|at| (turn(marks[at].0).id, marks[at].1)),
         }
     }
 
