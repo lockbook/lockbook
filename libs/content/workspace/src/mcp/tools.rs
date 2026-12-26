@@ -595,7 +595,7 @@ impl Tools {
 
 fn pictured(path: &str) -> bool {
     let name = path.to_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif", ".svg"]
         .iter()
         .any(|ext| name.ends_with(ext))
 }

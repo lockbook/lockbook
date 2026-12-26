@@ -43,7 +43,7 @@ use crate::task_manager;
 use crate::task_manager::{
     CompletedLoad, CompletedSave, CompletedTiming, LoadRequest, SaveRequest, TaskManager,
 };
-use crate::widgets::image_cache::ImageCache;
+use crate::widgets::image_cache::{ImageCache, register_heic_decoder};
 use crate::widgets::tab_cache::TabCache;
 use lb_rs::model::file::ShareMode;
 
@@ -173,6 +173,7 @@ impl Workspace {
         let open_guard = Arc::new(OpenGuard::new(writeable_dir, persist, last_panic));
         let http = crate::egress::http_client();
         let previews = LinkPreviews::new(ctx.clone(), http.clone(), cfg.clone());
+        register_heic_decoder();
         let images =
             ImageCache::new(ctx.clone(), http, core.clone(), Arc::clone(&files), cfg.clone());
         ctx.set_zoom_factor(cfg.get_zoom_factor());

@@ -1462,14 +1462,22 @@ fn image_import_name(name: Option<&str>, data: &[u8]) -> String {
             let human_readable_time = DateTime::from_timestamp(time.as_secs() as _, 0)
                 .expect("invalid system time")
                 .format("%Y-%m-%d_%H-%M-%S");
-            let file_extension = image::guess_format(data)
-                .unwrap_or(image::ImageFormat::Png /* shrug */)
-                .extensions_str()
-                .first()
-                .unwrap_or(&"png");
-            format!("pasted_image_{human_readable_time}.{file_extension}")
+            format!("pasted_image_{human_readable_time}.{}", image_extension(data))
         });
     name
+}
+
+fn image_extension(data: &[u8]) -> &'static str {
+    match data.get(4..12) {
+        Some(b"ftypheic" | b"ftypheix" | b"ftypheim" | b"ftypheis" | b"ftyphevc" | b"ftyphevx") => {
+            "heic"
+        }
+        Some(b"ftypmif1" | b"ftypmif2" | b"ftypmsf1") => "heif",
+        _ => image::guess_format(data)
+            .ok()
+            .and_then(|format| format.extensions_str().first().copied())
+            .unwrap_or("png"),
+    }
 }
 
 /// Import image bytes next to a document, using a unique name in its `imports` folder.
@@ -1500,11 +1508,7 @@ fn import_image_with_name(
     let clean_name = clean_name.trim().trim_start_matches('.');
     let clean_name = if clean_name.is_empty() { "attachment" } else { clean_name };
     let clean_name = if !clean_name.contains('.') {
-        let extension = image::guess_format(data)
-            .ok()
-            .and_then(|fmt| fmt.extensions_str().first().copied())
-            .unwrap_or("png");
-        format!("{clean_name}.{extension}")
+        format!("{clean_name}.{}", image_extension(data))
     } else {
         clean_name.to_owned()
     };
@@ -1554,6 +1558,18 @@ mod image_import_tests {
             let generated = image_import_name(name, &[]);
             assert!(generated.starts_with("pasted_image_"));
             assert!(generated.ends_with(".png"));
+        }
+    }
+
+    #[test]
+    fn names_a_pasted_image_after_its_format() {
+        for (data, ext) in [
+            (&b"\0\0\0\x18ftypheic\0\0\0\0"[..], ".heic"),
+            (b"\0\0\0\x18ftypmif1\0\0\0\0", ".heif"),
+            (b"\0\0\0\x18ftypavif\0\0\0\0", ".avif"),
+            (b"GIF89a", ".gif"),
+        ] {
+            assert!(image_import_name(None, data).ends_with(ext), "{ext}");
         }
     }
 }

@@ -1097,8 +1097,8 @@
             // text is the paste. A line beside an image names the image.
             let text = UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString
             let cells = text.map { $0.contains("\t") || $0.contains("\n") } ?? false
-            if let gif = UIPasteboard.general.data(forPasteboardType: UTType.gif.identifier), !cells {
-                mtkView.importContent(.imageData(gif), isPaste: true)
+            if !cells, let data = mtkView.pasteboardImageData() {
+                mtkView.importContent(.imageData(data), isPaste: true)
                 mtkView.requestFrame()
             } else if let image = UIPasteboard.general.image, !cells {
                 mtkView.importContent(.image(image), isPaste: true)
@@ -1608,12 +1608,13 @@
         /// reports the change to UIKit.
         func dropInteraction(_: UIDropInteraction, performDrop session: UIDropSession) {
             let mtkView = mtkView
-            if session.hasItemsConforming(toTypeIdentifiers: [UTType.gif.identifier]) {
+            let keptAsIs = mtkView.imageTypesKeptAsIs.map(\.identifier)
+            if let type = keptAsIs.first(where: { session.hasItemsConforming(toTypeIdentifiers: [$0]) }) {
                 for item in session.items {
-                    _ = item.itemProvider.loadDataRepresentation(forTypeIdentifier: UTType.gif.identifier) { gif, _ in
-                        guard let gif else { return }
+                    _ = item.itemProvider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                        guard let data else { return }
                         DispatchQueue.main.async {
-                            mtkView.importContent(.imageData(gif), isPaste: true)
+                            mtkView.importContent(.imageData(data), isPaste: true)
                             mtkView.requestFrame()
                         }
                     }

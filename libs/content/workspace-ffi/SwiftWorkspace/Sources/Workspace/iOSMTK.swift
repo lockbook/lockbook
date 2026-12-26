@@ -255,8 +255,8 @@
                 return
             }
 
-            if let gif = UIPasteboard.general.data(forPasteboardType: UTType.gif.identifier) {
-                mtkView.importContent(.imageData(gif), isPaste: true)
+            if let data = mtkView.pasteboardImageData() {
+                mtkView.importContent(.imageData(data), isPaste: true)
             } else if let image = UIPasteboard.general.image {
                 mtkView.importContent(.image(image), isPaste: true)
             } else if let string = UIPasteboard.general.string {
@@ -1191,6 +1191,17 @@
                 }
             }
             return commands
+        }
+
+        var imageTypesKeptAsIs: [UTType] {
+            let isThread = WorkspaceTab(rawValue: Int(current_tab(wsHandle))) == .Chat
+            return isThread ? [.gif] : [.gif, .heic, .heif]
+        }
+
+        func pasteboardImageData() -> Data? {
+            imageTypesKeptAsIs.lazy
+                .compactMap { UIPasteboard.general.data(forPasteboardType: $0.identifier) }
+                .first
         }
 
         func importContent(_ importFormat: SupportedImportFormat, isPaste: Bool) {
