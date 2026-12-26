@@ -341,7 +341,10 @@ impl FileCache {
                         }
                         ctx.request_repaint();
                     }
-                    Ok(Event::Sync(SyncIncrement::SyncFinished(_))) => ctx.request_repaint(),
+                    Ok(Event::Sync(SyncIncrement::SyncFinished(_)))
+                    | Ok(Event::DocumentWritten(_, lb_rs::service::events::Actor::Sync)) => {
+                        ctx.request_repaint()
+                    }
                     Ok(_) => {}
                     Err(RecvError::Closed) => return,
                 }

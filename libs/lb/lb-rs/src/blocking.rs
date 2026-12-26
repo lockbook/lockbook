@@ -101,6 +101,11 @@ impl Lb {
         self.block_on(async { self.lb.begin_tx().await.end() });
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.rt.spawn(work);
+    }
+
     pub fn create_account(
         &self, username: &str, api_url: &str, welcome_doc: bool,
     ) -> LbResult<Account> {
@@ -149,6 +154,20 @@ impl Lb {
 
     pub fn is_v3(&self, id: Uuid) -> LbResult<bool> {
         self.block_on(self.lb.is_v3(id))
+    }
+
+    pub fn is_own_v3_thread(&self, id: Uuid) -> LbResult<bool> {
+        self.block_on(self.lb.is_own_v3_thread(id))
+    }
+
+    pub fn verified_thread(&self, id: Uuid) -> LbResult<crate::model::thread::Buffer> {
+        self.block_on(self.lb.verified_thread(id))
+    }
+
+    pub fn verified_thread_with_hmac(
+        &self, id: Uuid,
+    ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
+        self.block_on(self.lb.verified_thread_with_hmac(id))
     }
 
     pub fn on_presence(&self, wake: Wake) {

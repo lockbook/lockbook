@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use lb_rs::io::docs::{DocumentStore, LocalDocuments, PendingDocument};
@@ -44,6 +45,28 @@ pub enum Point {
 pub trait Gate: Send + Sync + 'static {
     /// The operation runs once this returns.
     async fn pass(&self, point: Point);
+
+    fn down(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Outage(Arc<AtomicBool>);
+
+impl Outage {
+    pub fn set(&self, down: bool) {
+        self.0.store(down, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Gate for Outage {
+    async fn pass(&self, _: Point) {}
+
+    fn down(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// `D` with every async operation passed through `gate` first.
@@ -146,6 +169,9 @@ macro_rules! gated {
             async fn $endpoint(&self, account: &Account, request: $request) -> ApiResult<$request> {
                 let endpoint = stringify!($endpoint);
                 self.gate.pass(Point::Sent { endpoint }).await;
+                if self.gate.down() {
+                    return Err(ApiError::SendFailed(endpoint.into()));
+                }
                 let answer = self.server.$endpoint(account, request).await;
                 self.gate.pass(Point::Answered { endpoint }).await;
                 answer

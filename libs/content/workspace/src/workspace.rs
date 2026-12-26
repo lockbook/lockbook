@@ -110,6 +110,8 @@ pub struct Workspace {
 
     pub core: Lb,
     pub lb_rx: events::Receiver<Event>,
+    #[cfg(not(target_family = "wasm"))]
+    thread_watcher: Option<tokio::sync::watch::Sender<()>>,
     /// The file cache's generation last seen.
     files_generation: u64,
 
@@ -179,6 +181,8 @@ impl Workspace {
 
         #[cfg(not(target_family = "wasm"))]
         FileCache::keep(&files, core, ctx);
+        #[cfg(not(target_family = "wasm"))]
+        let thread_watcher = Supervisor::watch(core, ctx, cfg.clone());
         let mut ws = Self {
             tabs: TabCache::new(),
             tab_strip: Vec::new(),
@@ -217,6 +221,8 @@ impl Workspace {
             landing_rename_target: None,
             landing_rename_buffer: String::new(),
             lb_rx: core.subscribe(),
+            #[cfg(not(target_family = "wasm"))]
+            thread_watcher,
             preview: None,
             preview_pending: None,
             last_search: SearchState::default(),
@@ -529,6 +535,7 @@ impl Workspace {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn shut_down_threads(&mut self, within: std::time::Duration) {
+        self.thread_watcher.take();
         let mut hosting: Vec<_> = self
             .tabs
             .values_mut()
@@ -2652,6 +2659,14 @@ impl WsPersistentStore {
         let data = self.data.read().unwrap();
         let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
         prefs.cloned().unwrap_or_default()
+    }
+
+    pub fn thread_permission(&self, thread: Uuid, harness: Option<String>) -> Option<String> {
+        let data = self.data.read().unwrap();
+        let prefs = data.threads.get(&thread)?;
+        (prefs.harness == harness)
+            .then(|| prefs.permission.clone())
+            .flatten()
     }
 
     pub fn get_model_effort(&self, key: &str) -> Option<String> {

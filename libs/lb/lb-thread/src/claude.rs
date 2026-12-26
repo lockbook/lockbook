@@ -12,7 +12,8 @@
 //! was last checked against.
 
 use crate::harness::{
-    Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
+    Approval, Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded,
+    Turned,
 };
 use crate::process::Process;
 use crate::render::model_name;
@@ -225,6 +226,10 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     if let Some(effort) = spawn.effort {
         command.args(["--effort", effort]);
     }
+    if spawn.prompt_for_permissions {
+        command.args(["--permission-prompt-tool", "stdio"]);
+        command.args(["--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode"]);
+    }
     if let Some(mode) = spawn.permission_mode {
         command.args(["--permission-mode", mode]);
     }
@@ -333,12 +338,26 @@ impl Running {
         &mut self, request: &str, reply: Option<Value>,
     ) -> Result<(), Error> {
         let reply = reply.unwrap_or_else(|| json!({"jsonrpc": "2.0", "id": 0, "result": {}}));
+        self.respond(request, json!({"mcp_response": reply})).await
+    }
+
+    pub(crate) async fn approve(&mut self, request: &str, allow: bool) -> Result<(), Error> {
+        let Some(input) = self.import.permissions.remove(request) else { return Ok(()) };
+        let reply = if allow {
+            json!({"behavior": "allow", "updatedInput": input})
+        } else {
+            json!({"behavior": "deny", "message": "The user declined this request."})
+        };
+        self.respond(request, reply).await
+    }
+
+    async fn respond(&mut self, request: &str, reply: Value) -> Result<(), Error> {
         self.write(json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
                 "request_id": request,
-                "response": {"mcp_response": reply},
+                "response": reply,
             },
         }))
         .await
@@ -365,6 +384,7 @@ pub(crate) struct Import {
     /// The folder the session works in, which paths are shown from.
     cwd: String,
     calls: HashMap<String, Called>,
+    permissions: HashMap<String, Value>,
     shots: Vec<Shot>,
 }
 
@@ -470,6 +490,41 @@ impl Import {
                 })
             }
             (Some("stream_event"), _) => stream(&frame).map_or(Frame::Other, Frame::Stream),
+            (Some("control_cancel_request"), _) => {
+                let Some(id) = text("/request_id") else { return Frame::Other };
+                self.permissions.remove(id);
+                Frame::Resolved(id.to_string())
+            }
+            (Some("control_request"), _) if text("/request/subtype") == Some("can_use_tool") => {
+                let (Some(id), Some(name), Some(input)) = (
+                    text("/request_id"),
+                    text("/request/tool_name"),
+                    frame.pointer("/request/input"),
+                ) else {
+                    return Frame::Other;
+                };
+                let command = (name == "Bash"
+                    && input.as_object().is_some_and(|args| {
+                        args.keys()
+                            .all(|k| matches!(k.as_str(), "command" | "description"))
+                    }))
+                .then(|| input["command"].as_str())
+                .flatten();
+                let asks = match command {
+                    Some(cmd) => format!("run `{cmd}`"),
+                    None => format!("{name}\n{input}"),
+                };
+                let reason = text("/request/description").filter(|s| Some(*s) != command);
+                self.permissions.insert(id.to_string(), input.clone());
+                Frame::Approval(Approval {
+                    id: id.to_string(),
+                    call: text("/request/tool_use_id").unwrap_or(id).to_string(),
+                    asks,
+                    command: command.map(str::to_string),
+                    reason: reason.map(str::to_string),
+                    wider: None,
+                })
+            }
             (Some("control_request"), _) => {
                 let ours = text("/request/subtype") == Some("mcp_message")
                     && text("/request/server_name") == Some(TOOLS);

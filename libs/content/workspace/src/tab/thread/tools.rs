@@ -85,14 +85,19 @@ impl ThreadTools {
     }
 
     fn grants(&self) -> Vec<Grant> {
-        let (Ok(account), Ok(bytes)) = (self.lb.get_account(), self.lb.read_document(self.thread))
-        else {
-            return Vec::new();
+        let Ok(account) = self.lb.get_account() else { return Vec::new() };
+        let by = &account.username;
+        let thread = match self.lb.is_v3(self.thread) {
+            Ok(true) => self.lb.verified_thread(self.thread),
+            Ok(false) => self
+                .lb
+                .read_document(self.thread)
+                .map(|bytes| Buffer::new(&bytes)),
+            Err(_) => return Vec::new(),
         };
-        let by = account.username.clone();
-        let thread = Buffer::new(&bytes);
+        let Ok(thread) = thread else { return Vec::new() };
         let granted = thread.lines().filter_map(|line| match &line.body {
-            Body::Grant { path, write } if line.by == by => {
+            Body::Grant { path, write } if &line.by == by => {
                 Some(Grant { path: path.clone(), write: *write })
             }
             _ => None,
