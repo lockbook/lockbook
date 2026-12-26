@@ -1081,6 +1081,49 @@ fn a_running_turn_is_followed_until_a_mark_is_clicked() {
 }
 
 #[test]
+fn a_mark_goes_to_its_message_where_the_host_runs_each_pass_itself() {
+    let (lines, _) = exchange(4);
+    let Some((mut t, _)) = open(&lines) else { return };
+    let pass = |t: &mut TestWs, events: Vec<egui::Event>| {
+        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, t.size));
+        t.ctx
+            .begin_pass(egui::RawInput { screen_rect, events, ..Default::default() });
+        t.ctx
+            .root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
+        t.ctx.end_pass().textures_delta.clear();
+    };
+    pass(&mut t, vec![]);
+    pass(&mut t, vec![]);
+    assert!(thread(&mut t).following);
+    assert!(top(&mut t, 1) < 0.0);
+
+    let over = mark(&mut t, 1);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: over,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    pass(&mut t, vec![egui::Event::PointerMoved(over)]);
+    pass(&mut t, vec![button(true)]);
+    pass(&mut t, vec![button(false)]);
+    for _ in 0..3 {
+        pass(&mut t, vec![]);
+    }
+    let landed = top(&mut t, 1);
+    assert!(landed > 0.0 && !thread(&mut t).following);
+
+    thread(&mut t).send("another".into());
+    let started = Instant::now();
+    while !thread(&mut t).following {
+        assert!(started.elapsed() < Duration::from_secs(30), "the view never went to the end");
+        pass(&mut t, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 5));
+}
+
+#[test]
 fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
 

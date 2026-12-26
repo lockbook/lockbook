@@ -460,12 +460,12 @@ impl Thread {
             && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
         let steps = self.marker_steps(ui, rect);
         let held = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_down());
-        let frame = ui.ctx().cumulative_frame_nr();
+        let pass = ui.ctx().cumulative_pass_nr();
         let seek = self
             .seek
-            .filter(|seek| frame == seek.1 + 1)
+            .filter(|seek| pass == seek.1 + 1)
             .map(|seek| seek.0);
-        let seeking = self.seek.is_some_and(|seek| frame < seek.1 + 3);
+        let seeking = self.seek.is_some_and(|seek| pass < seek.1 + 3);
         self.jump &= !seeking;
         let following = self.following && !seeking;
         let out = ui
@@ -698,11 +698,11 @@ impl Thread {
             Some(at) => &self.sending[at].view,
             None => &self.rows[at].view,
         };
-        let frame = ui.ctx().cumulative_frame_nr();
+        let pass = ui.ctx().cumulative_pass_nr();
         let landed = view.top() + TURN_GAP / 2.0 + ui.spacing().item_spacing.y;
         let heading = self
             .seek
-            .filter(|seek| frame < seek.1 + 3)
+            .filter(|seek| pass < seek.1 + 3)
             .and_then(|seek| marks.iter().position(|mark| turn(mark.0).id == seek.0));
         let more = steps.unsigned_abs() as usize;
         let stepped = match (steps.signum(), heading) {
@@ -770,7 +770,7 @@ impl Thread {
             None => stepped.map(|at| turn(marks[at].0).id),
         };
         if let Some(id) = sought {
-            self.seek = Some((id, frame));
+            self.seek = Some((id, pass));
             ui.ctx().request_repaint();
         }
     }
