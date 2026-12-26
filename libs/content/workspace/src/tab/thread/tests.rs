@@ -1124,6 +1124,75 @@ fn a_mark_goes_to_its_message_where_the_host_runs_each_pass_itself() {
 }
 
 #[test]
+fn a_click_on_a_mark_shows_its_message_on_the_next_frame() {
+    let (lines, _) = exchange(4);
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+    assert!(top(&mut t, 1) < 0.0);
+
+    let over = mark(&mut t, 1);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: over,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(over)]);
+    t.frame_with(vec![button(true)]);
+    t.frame_with(vec![button(false)]);
+    t.frame();
+    let landed = top(&mut t, 1);
+    assert!(landed > 0.0);
+    for _ in 0..4 {
+        t.frame();
+        assert!((top(&mut t, 1) - landed).abs() < 1.0);
+    }
+    assert!(!thread(&mut t).following);
+}
+
+#[test]
+fn the_marks_swell_under_the_pointer_as_it_moves() {
+    let (lines, _) = exchange(12);
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+    let rail = thread(&mut t).salt.with("thread_rail");
+    let strip = t.ctx.read_response(rail).expect("the rail draws").rect;
+    let widest = |t: &mut TestWs, y: f32| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+            events: vec![egui::Event::PointerMoved(pos2(strip.center().x, y))],
+            ..Default::default()
+        };
+        let mut out = t.ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
+        });
+        out.textures_delta.clear();
+        let ticks = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if strip.contains_rect(shape.rect) => Some(shape.rect),
+                _ => None,
+            });
+        ticks
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .map(|tick| tick.center().y)
+            .expect("the marks draw")
+    };
+    let pitch = strip.height() / 12.0;
+    let center = |at: usize| strip.top() + pitch * (at as f32 + 0.5);
+    for _ in 0..20 {
+        widest(&mut t, center(0));
+    }
+    for at in 1..12 {
+        let swollen = widest(&mut t, center(at));
+        assert!((swollen - center(at)).abs() < 1.0, "the swell is behind the pointer at mark {at}");
+    }
+}
+
+#[test]
 fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
 
