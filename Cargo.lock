@@ -4629,12 +4629,14 @@ dependencies = [
 name = "lb-chat"
 version = "26.12.4"
 dependencies = [
+ "base64 0.13.1",
  "chrono",
  "lb-rs",
  "lb-thread",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "test_utils",
  "tokio",
  "tracing",

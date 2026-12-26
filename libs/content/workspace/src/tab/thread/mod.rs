@@ -91,6 +91,10 @@ pub struct Thread {
     keying: bool,
     asked: bool,
     offering: Option<Receiver<Offered>>,
+    chatgpt: bool,
+    chatgpt_signing: Option<ChatGptSigning>,
+    chatgpt_leaving: Option<Receiver<Result<(), String>>>,
+    adopting: bool,
 
     buffer: Buffer,
     v3: bool,
@@ -352,7 +356,19 @@ fn wire(
 
 const COMPOSER_TEXT_SIZE: f32 = 15.0;
 
-type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
+type Offered = (Option<Vec<ModelInfo>>, bool, bool, Option<String>);
+
+struct ChatGptSigning {
+    link: Receiver<String>,
+    stop: Arc<AtomicBool>,
+    done: Option<Receiver<Result<bool, String>>>,
+}
+
+impl Drop for ChatGptSigning {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
@@ -409,6 +425,10 @@ impl Thread {
             keying: false,
             asked: false,
             offering: None,
+            chatgpt: false,
+            chatgpt_signing: None,
+            chatgpt_leaving: None,
+            adopting: false,
             buffer: Buffer::new(bytes),
             v3: !embedded && res.core.is_own_v3_thread(id).unwrap_or(false),
             local_session: false,
@@ -643,6 +663,8 @@ impl Thread {
             }
         }
         let prefs = self.settings();
+        let own = self.models.first().filter(|_| self.lockbook());
+        let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
         let now = chrono::Local::now().timestamp_millis();
         let mut echo = self.row(TurnView {
             id: Uuid::new_v4(),
@@ -684,7 +706,7 @@ impl Thread {
         }
         let command = Command::Send {
             prompt: text,
-            model: prefs.model,
+            model,
             effort: prefs.effort,
             service_tier: prefs.service_tier,
             permission_mode: prefs.permission,
@@ -984,7 +1006,7 @@ impl Thread {
     }
 
     fn offer(&mut self, key: Option<String>) {
-        let lb = self.core.clone();
+        let (lb, adopting) = (self.core.clone(), self.adopting);
         let offer = move || {
             let kept = key.map(|key| Provider::keep_key(&lb, &key));
             let keyed = Provider::keyed(&lb).is_some();
@@ -993,9 +1015,59 @@ impl Thread {
                 (Some(Ok(())), false) => Some("Anthropic didn't accept that key.".to_string()),
                 _ => None,
             };
-            (Provider::offered(&lb), keyed, error)
+            let offered = Provider::offered(&lb);
+            let trouble = adopting.then(|| lb_chat::chatgpt::unlisted(&lb));
+            (offered, keyed, lb_chat::chatgpt::signed_in(&lb), error.or(trouble.flatten()))
         };
         self.offering = Some(spawn(&self.ctx, offer));
+    }
+
+    fn continue_with_chatgpt(&mut self) {
+        self.error = None;
+        let (lb, ctx) = (self.core.clone(), self.ctx.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        let (links, link) = channel();
+        let done = spawn(&self.ctx, move || {
+            lb_chat::chatgpt::sign_in(&lb, &halt, |url| {
+                let _ = links.send(url);
+                ctx.request_repaint();
+            })
+        });
+        self.chatgpt_signing = Some(ChatGptSigning { link, stop, done: Some(done) });
+    }
+
+    fn leave_chatgpt(&mut self) {
+        let lb = self.core.clone();
+        self.chatgpt_signing = None;
+        self.chatgpt_leaving = Some(spawn(&self.ctx, move || lb_chat::chatgpt::sign_out(&lb)));
+        let prefs = self.settings();
+        if prefs.model.as_deref().is_some_and(lb_chat::chatgpt::is) {
+            self.set_prefs(ThreadPrefs { model: None, effort: None, ..prefs });
+        }
+    }
+
+    fn poll_chatgpt(&mut self) {
+        if let Some(left) = arrived(&mut self.chatgpt_leaving) {
+            self.error = left.err().or(self.error.take());
+            self.offer(None);
+        }
+        let Some(signing) = &mut self.chatgpt_signing else { return };
+        if let Ok(url) = signing.link.try_recv() {
+            self.ctx.open_url(egui::OpenUrl { url, new_tab: true });
+        }
+        let done = arrived(&mut signing.done);
+        if signing.done.is_none() {
+            self.chatgpt_signing = None;
+        }
+        match done {
+            Some(Ok(true)) => {
+                self.adopting = true;
+                self.offer(None);
+            }
+            Some(Err(err)) => self.error = Some(err),
+            Some(Ok(false)) | None => {}
+        }
     }
 
     fn poll_offer(&mut self) {
@@ -1006,13 +1078,22 @@ impl Thread {
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
         }
-        if let Some((offered, keyed, error)) = arrived(&mut self.offering) {
+        if let Some((offered, keyed, chatgpt, error)) = arrived(&mut self.offering) {
             self.keyless = offered.is_none();
             self.keyed = keyed;
+            self.chatgpt = chatgpt;
             self.keying &= !keyed && !self.keyless;
             self.models = offered.unwrap_or_default();
             self.error = error.or(self.error.take());
+            let plan = self.models.iter().find(|m| lb_chat::chatgpt::is(&m.id));
+            let plan = plan.map(|m| m.id.clone());
+            if let (true, Some(model)) = (std::mem::take(&mut self.adopting), plan) {
+                self.keying = false;
+                let prefs = self.settings();
+                self.set_prefs(ThreadPrefs { model: Some(model), effort: None, ..prefs });
+            }
         }
+        self.poll_chatgpt();
         let codex = self.agent() == Agent::Runs(Harness::Codex);
         if codex && !std::mem::replace(&mut self.listed, true) {
             let codex = self.codex.clone();

@@ -26,8 +26,8 @@ use crate::style::{
 };
 use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
-use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
+use crate::widgets::{GlyphonLabel, ShapedLabel};
 
 const GAP: f32 = 16.0;
 /// The widest the column of messages gets.
@@ -58,6 +58,7 @@ const TOOLBAR: f32 = 28.0;
 const SETTINGS_HEIGHT: f32 = 34.0;
 const SETTINGS_PAD: f32 = Space::Sm.pts();
 const WAITING_ROW: f32 = 24.0;
+const ERROR_LINES: usize = 5;
 const APPROVAL_TOP_RADIUS: u8 = 16;
 const APPROVAL_SIDE_INSET: f32 = 16.0;
 const APPROVAL_PAD: f32 = 16.0;
@@ -87,6 +88,10 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
 ];
 const ADD_KEY: &str = "anthropic-key";
+const CHATGPT_IN: &str = "chatgpt-sign-in";
+const CHATGPT_OUT: &str = "chatgpt-sign-out";
+const CHATGPT_USAGE: &str = "chatgpt-usage";
+const ACTIONS: [&str; 4] = [ADD_KEY, CHATGPT_IN, CHATGPT_OUT, CHATGPT_USAGE];
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -385,10 +390,9 @@ impl Thread {
             .iter()
             .any(|task| task.status == TaskStatus::Running);
         let notes = usize::from(behind)
-            + usize::from(self.error.is_some())
             + usize::from(self.updated.is_some())
             + usize::from(self.signing_row());
-        let notes_height = notes as f32 * WAITING_ROW;
+        let notes_height = notes as f32 * WAITING_ROW + self.error_height(ui, lay.width);
         let turns = match self.embedded {
             true => full,
             false => {
@@ -846,10 +850,12 @@ impl Thread {
     fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect) {
         let mut row = Rect::from_min_size(rect.min, vec2(rect.width(), WAITING_ROW));
         if let Some(error) = self.error.clone() {
-            if self.note(ui, t, row, &error, t.danger(), "Dismiss") {
+            let tall = vec2(row.width(), self.error_height(ui, row.width()));
+            let tall = Rect::from_min_size(row.min, tall);
+            if self.note(ui, t, tall, &error, t.danger(), "Dismiss") {
                 self.error = None;
             }
-            row = row.translate(vec2(0.0, WAITING_ROW));
+            row = row.translate(vec2(0.0, tall.height()));
         }
 
         if let Some(updated) = self.updated.clone() {
@@ -921,12 +927,14 @@ impl Thread {
         }
     }
 
+    fn error_height(&self, ui: &Ui, width: f32) -> f32 {
+        let Some(error) = &self.error else { return 0.0 };
+        let said = note_label(ui, error, Color32::TRANSPARENT, width).size.y;
+        if said > WAITING_ROW { said + 2.0 * Space::Xs.pts() } else { WAITING_ROW }
+    }
+
     fn note(&self, ui: &Ui, t: &Theme, row: Rect, text: &str, ink: Color32, tip: &str) -> bool {
-        let label = GlyphonLabel::new(&text.replace('\n', " "), ink)
-            .font_size(TRACE_SIZE)
-            .max_width(row.width() - WAITING_ROW - Space::Xs.pts())
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
+        let label = note_label(ui, text, ink, row.width());
         let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
         let said = Rect::from_min_size(at, label.size);
         let whole = ui.interact(said, self.salt.with((tip, "said")), Sense::hover());
@@ -1493,9 +1501,24 @@ impl Thread {
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
+        let plan: &[(&str, &str)] = match self.chatgpt {
+            false => &[("Continue with ChatGPT", CHATGPT_IN)],
+            true => {
+                &[("Manage ChatGPT usage…", CHATGPT_USAGE), ("Sign out of ChatGPT", CHATGPT_OUT)]
+            }
+        };
+        let plan = plan
+            .iter()
+            .map(|(label, action)| (label.to_string(), Some(action.to_string())));
         let listed = |model: &Model| (model.name.clone(), Some(model.id.clone()));
         let mut models: Options = match agent {
-            Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
+            Agent::Lockbook => self
+                .models
+                .iter()
+                .map(offered)
+                .chain(key)
+                .chain(plan)
+                .collect(),
             Agent::Runs(Harness::ClaudeCode) if !self.claude_models.is_empty() => self
                 .claude_models
                 .iter()
@@ -1633,7 +1656,9 @@ impl Thread {
                     .iter()
                     .find(|m| m.id == id)
                     .and_then(|m| m.description.clone()),
-                Agent::Lockbook => None,
+                Agent::Lockbook => {
+                    lb_chat::chatgpt::is(id).then(|| "Using ChatGPT plan".to_string())
+                }
             }
         };
         let newer = match agent {
@@ -1944,9 +1969,10 @@ impl Thread {
                                 return;
                             }
 
-                            if models.len() > 1
-                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
-                            {
+                            let acts = |id: &Option<String>| {
+                                id.as_deref().is_some_and(|id| ACTIONS.contains(&id))
+                            };
+                            if models.len() > 1 || models.iter().any(|(_, id)| acts(id)) {
                                 let inline_count = if models.len() <= 5 { models.len() } else { 4 };
                                 menu.header("Model");
                                 for (label, value) in models.iter().take(inline_count) {
@@ -2026,7 +2052,7 @@ impl Thread {
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
                                     | Pick::Update
-                            ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
+                            ) || matches!(choice, Pick::Model(m) if !m.as_deref().is_some_and(|m| ACTIONS.contains(&m)))
 || matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
                         },
                         |trigger, sub| {
@@ -2111,6 +2137,16 @@ impl Thread {
                 self.set_prefs(ThreadPrefs { permission, ..prefs })
             }
             Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
+            Some(Pick::Model(model)) if model.as_deref() == Some(CHATGPT_IN) => {
+                self.continue_with_chatgpt()
+            }
+            Some(Pick::Model(model)) if model.as_deref() == Some(CHATGPT_OUT) => {
+                self.leave_chatgpt()
+            }
+            Some(Pick::Model(model)) if model.as_deref() == Some(CHATGPT_USAGE) => {
+                let url = lb_chat::chatgpt::USAGE.to_string();
+                ui.ctx().open_url(egui::OpenUrl { url, new_tab: true });
+            }
             Some(Pick::Model(model)) => {
                 let listed = match agent {
                     Agent::Runs(harness @ (Harness::Codex | Harness::Antigravity)) => {
@@ -2302,6 +2338,15 @@ fn message_fill(t: &Theme) -> Color32 {
 
 fn touch(ui: &Ui) -> bool {
     matches!(ui.ctx().os(), egui::os::OperatingSystem::IOS | egui::os::OperatingSystem::Android)
+}
+
+fn note_label(ui: &Ui, text: &str, ink: Color32, width: f32) -> ShapedLabel {
+    GlyphonLabel::new(&text.replace('\n', " "), ink)
+        .font_size(TRACE_SIZE)
+        .max_width(width - WAITING_ROW - Space::Xs.pts())
+        .text_overflow(TextOverflow::EndEllipsis)
+        .max_lines(if touch(ui) { ERROR_LINES } else { 1 })
+        .build(ui.ctx())
 }
 
 fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
