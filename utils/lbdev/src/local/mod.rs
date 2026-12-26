@@ -249,7 +249,7 @@ pub fn apple_run_macos() -> CliResult<()> {
 pub fn apple_device_name_completor(prompt: &str) -> CliResult<Vec<String>> {
     Ok(apple_devices()?
         .into_iter()
-        .map(|d| d.device_properties.name)
+        .map(|d| d.properties.state.name)
         .filter(|name| name.starts_with(prompt))
         .collect())
 }
@@ -264,15 +264,15 @@ pub fn get_device_id(query: &str) -> CliResult<String> {
     let exact: Vec<&Device> = devices
         .iter()
         .filter(|d| {
-            d.device_properties.name == query
+            d.properties.state.name == query
                 || fold(&d.identifier) == q
-                || d.hardware_properties.udid.as_deref().map(fold) == Some(q.clone())
+                || d.properties.hardware.udid.as_deref().map(fold) == Some(q.clone())
         })
         .collect();
     let matches = if exact.is_empty() {
         devices
             .iter()
-            .filter(|d| fold(&d.device_properties.name).contains(&q))
+            .filter(|d| fold(&d.properties.state.name).contains(&q))
             .collect()
     } else {
         exact
@@ -280,7 +280,7 @@ pub fn get_device_id(query: &str) -> CliResult<String> {
 
     let list = |ds: &[&Device]| {
         ds.iter()
-            .map(|d| format!("  {}", d.device_properties.name))
+            .map(|d| format!("  {}", d.properties.state.name))
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -316,7 +316,7 @@ fn apple_devices() -> CliResult<Vec<Device>> {
             "devices",
             "--hide-default-columns",
             "--filter",
-            "Reality == 'physical' AND State != 'unavailable'",
+            "Fidelity == 'physical' AND State != 'unavailable'",
             "-q",
             "-j",
             json_path_str,
@@ -343,16 +343,17 @@ struct ResultField {
 #[derive(Debug, Deserialize)]
 struct Device {
     identifier: String,
-
-    #[serde(rename = "deviceProperties")]
-    device_properties: DeviceProperties,
-
-    #[serde(rename = "hardwareProperties")]
-    hardware_properties: HardwareProperties,
+    properties: DeviceProperties,
 }
 
 #[derive(Debug, Deserialize)]
 struct DeviceProperties {
+    hardware: HardwareProperties,
+    state: StateProperties,
+}
+
+#[derive(Debug, Deserialize)]
+struct StateProperties {
     name: String,
 }
 
