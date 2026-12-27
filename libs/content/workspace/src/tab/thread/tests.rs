@@ -1511,6 +1511,20 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
 }
 
 #[test]
+fn what_claude_code_asks_to_do_is_allowed_on_the_card() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("approve".into());
+    until(&mut t, "claude code asks", |thread| !thread.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert_eq!(approval.command.as_deref(), Some("git push"));
+    let allow = on_card(&mut t, &approval.id, "Allow");
+    click(&mut t, allow);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    assert!(thread(&mut t).approvals().is_empty());
+    assert_eq!(thread(&mut t).rows[0].view.answer, "allowed: heard 0 earlier: approve");
+}
+
+#[test]
 fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
     let Some((mut t, id)) = open_codex() else { return };
     thread(&mut t).send("approve".into());

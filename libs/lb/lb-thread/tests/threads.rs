@@ -986,6 +986,49 @@ async fn asked(events: &mut UnboundedReceiver<Event>) -> Vec<lb_thread::Approval
         .expect("never asked")
 }
 
+async fn ruled(then: impl Fn(String) -> Command) -> Option<Buffer> {
+    let opts = device("mac")?;
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    let events = hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("approve")).unwrap();
+        let approvals = asked(&mut events).await;
+        let [approval] = &approvals[..] else { panic!("one approval: {approvals:?}") };
+        assert_eq!(approval.command.as_deref(), Some("git push"));
+        assert_eq!(approval.reason.as_deref(), Some("Push the branch"));
+        commands.send(then(approval.id.clone())).unwrap();
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+    let last = events.iter().rev().find_map(|event| match event {
+        Event::Approvals(approvals) => Some(approvals.clone()),
+        _ => None,
+    });
+    assert_eq!(last, Some(Vec::new()), "it is no longer asked");
+    Some(read(&lb, id).await.unwrap())
+}
+
+#[tokio::test]
+async fn what_claude_code_asks_to_do_goes_ahead_once_allowed() {
+    let allow = |approval| Command::Approve { approval, answer: Answer::Allow };
+    let Some(buffer) = ruled(allow).await else { return };
+    assert_eq!(answers(&buffer), ["allowed: heard 0 earlier: approve"]);
+}
+
+#[tokio::test]
+async fn what_claude_code_is_denied_is_declined() {
+    let deny = |approval| Command::Approve { approval, answer: Answer::Deny };
+    let Some(buffer) = ruled(deny).await else { return };
+    assert_eq!(answers(&buffer), ["declined: heard 0 earlier: approve"]);
+}
+
+#[tokio::test]
+async fn stopping_withdraws_what_claude_code_asked() {
+    let Some(buffer) = ruled(|_| Command::Stop).await else { return };
+    assert_eq!(ends(&buffer), [Some(Outcome::Stopped)]);
+}
+
 #[tokio::test]
 async fn a_read_outside_waits_on_the_user_and_goes_ahead_when_they_let_it() {
     let Some(mut opts) = device("mac") else { return };

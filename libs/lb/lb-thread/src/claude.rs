@@ -12,10 +12,11 @@
 //! was last checked against.
 
 use crate::harness::{
-    Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
+    Approval, Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded,
+    Turned,
 };
 use crate::process::Process;
-use crate::render::model_name;
+use crate::render::{DECLINED, model_name};
 use crate::{Error, TOOLS};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
@@ -204,6 +205,10 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
         "--include-partial-messages",
         "--thinking-display",
         "summarized",
+        "--permission-prompt-tool",
+        "stdio",
+        "--disallowedTools",
+        "AskUserQuestion,EnterPlanMode,ExitPlanMode",
     ]);
     let fresh = matches!(spawn.session, Session::New(_));
     match spawn.session {
@@ -333,12 +338,25 @@ impl Running {
         &mut self, request: &str, reply: Option<Value>,
     ) -> Result<(), Error> {
         let reply = reply.unwrap_or_else(|| json!({"jsonrpc": "2.0", "id": 0, "result": {}}));
+        self.respond(request, json!({"mcp_response": reply})).await
+    }
+
+    pub(crate) async fn approve(&mut self, approval: &str, allow: bool) -> bool {
+        let Some(input) = self.import.asked.remove(approval) else { return false };
+        let answer = match allow {
+            true => json!({"behavior": "allow", "updatedInput": input}),
+            false => json!({"behavior": "deny", "message": DECLINED}),
+        };
+        self.respond(approval, answer).await.is_ok()
+    }
+
+    async fn respond(&mut self, request: &str, response: Value) -> Result<(), Error> {
         self.write(json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
                 "request_id": request,
-                "response": {"mcp_response": reply},
+                "response": response,
             },
         }))
         .await
@@ -359,12 +377,31 @@ impl Running {
     }
 }
 
+fn approval(id: &str, call: &str, tool: &str, input: &Value) -> Approval {
+    let known = ["command", "description", "timeout", "run_in_background"];
+    let args = || input.as_object().into_iter().flatten();
+    let plain = tool == "Bash" && args().all(|(key, _)| known.contains(&key.as_str()));
+    let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_string);
+    let command = text("command").filter(|_| plain);
+    let asks = match &command {
+        Some(command) => format!("run `{command}`"),
+        None => args().fold(tool.to_string(), |asks, (key, value)| match value.as_str() {
+            Some(value) if value.contains('\n') => format!("{asks}\n{key}:\n{value}"),
+            Some(value) => format!("{asks}\n{key}: {value}"),
+            None => format!("{asks}\n{key}: {value}"),
+        }),
+    };
+    let reason = text("description").filter(|_| command.is_some());
+    Approval { id: id.into(), call: call.into(), asks, command, reason, wider: None }
+}
+
 /// Reads frames into items, remembering each call until its result comes.
 #[derive(Default)]
 pub(crate) struct Import {
     /// The folder the session works in, which paths are shown from.
     cwd: String,
     calls: HashMap<String, Called>,
+    asked: HashMap<String, Value>,
     shots: Vec<Shot>,
 }
 
@@ -470,6 +507,24 @@ impl Import {
                 })
             }
             (Some("stream_event"), _) => stream(&frame).map_or(Frame::Other, Frame::Stream),
+            (Some("control_cancel_request"), _) => {
+                let Some(request) = text("/request_id") else { return Frame::Other };
+                match self.asked.remove(request) {
+                    Some(_) => Frame::Resolved(request.to_string()),
+                    None => Frame::Other,
+                }
+            }
+            (Some("control_request"), _) if text("/request/subtype") == Some("can_use_tool") => {
+                let asked = (text("/request_id"), text("/request/tool_name"));
+                let ((Some(id), Some(tool)), Some(input)) =
+                    (asked, frame.pointer("/request/input"))
+                else {
+                    return Frame::Other;
+                };
+                self.asked.insert(id.to_string(), input.clone());
+                let call = text("/request/tool_use_id").unwrap_or_default();
+                Frame::Approval(approval(id, call, tool, input))
+            }
             (Some("control_request"), _) => {
                 let ours = text("/request/subtype") == Some("mcp_message")
                     && text("/request/server_name") == Some(TOOLS);
@@ -1219,5 +1274,48 @@ mod tests {
             json!({"displayName": "No value"}),
         ];
         assert_eq!(named(&sparse), own(&[("haiku", "Haiku 4.5")]));
+    }
+
+    fn asks(import: &mut Import, tool: &str, input: Value) -> Approval {
+        let frame = json!({"type": "control_request", "request_id": "r1",
+            "request": {"subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "t1",
+                "description": "a.txt", "input": input}});
+        match import.frame(&frame.to_string()) {
+            Frame::Approval(approval) => approval,
+            other => panic!("not an approval: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_command_asks_with_what_it_runs_and_why() {
+        let input = json!({"command": "touch a", "description": "Make a", "timeout": 2000});
+        let asked = asks(&mut import(), "Bash", input);
+        assert_eq!((asked.id.as_str(), asked.call.as_str()), ("r1", "t1"));
+        assert_eq!(asked.command.as_deref(), Some("touch a"));
+        assert_eq!(asked.reason.as_deref(), Some("Make a"));
+    }
+
+    #[test]
+    fn whatever_else_a_tool_is_given_is_shown() {
+        let input = json!({"file_path": "/w/a.txt", "old_string": "hi\nbye", "new_string": "yo",
+            "replace_all": false});
+        let asked = asks(&mut import(), "Edit", input);
+        let shown =
+            "Edit\nfile_path: /w/a.txt\nold_string:\nhi\nbye\nnew_string: yo\nreplace_all: false";
+        assert_eq!((asked.asks.as_str(), asked.command, asked.reason), (shown, None, None));
+
+        let input = json!({"command": "touch a", "dangerouslyDisableSandbox": true});
+        let asked = asks(&mut import(), "Bash", input);
+        assert_eq!(asked.asks, "Bash\ncommand: touch a\ndangerouslyDisableSandbox: true");
+        assert_eq!(asked.command, None);
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_resolved_once() {
+        let mut import = import();
+        asks(&mut import, "Bash", json!({"command": "touch a"}));
+        let cancel = json!({"type": "control_cancel_request", "request_id": "r1"}).to_string();
+        assert_eq!(import.frame(&cancel), Frame::Resolved("r1".into()));
+        assert_eq!(import.frame(&cancel), Frame::Other);
     }
 }

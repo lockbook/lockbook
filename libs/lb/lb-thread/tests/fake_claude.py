@@ -107,6 +107,7 @@ def control(frame):
                 queued.clear()
             if state["turning"]:
                 interrupt.set()
+                changed.notify_all()
         for message in cancelled:
             lifecycle(message, "cancelled")
         with changed:
@@ -154,6 +155,23 @@ def lockbook(name, arguments, timeout=10):
         return "timed out"
     content = ((reply.get("mcp_response") or {}).get("result") or {}).get("content") or []
     return "".join(block.get("text", "") for block in content) or "no answer"
+
+
+def permission(call):
+    request = f"ask-{time.time()}"
+    given = {"command": "git push", "description": "Push the branch"}
+    emit({"type": "control_request", "request_id": request,
+          "request": {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": call,
+                      "input": given, "description": given["description"]}})
+    with changed:
+        changed.wait_for(lambda: request in replies or state["eof"] or interrupt.is_set())
+        reply = replies.pop(request, None)
+    if reply is None:
+        emit({"type": "control_cancel_request", "request_id": request})
+        return "withdrawn"
+    if reply == {"behavior": "allow", "updatedInput": given}:
+        return "allowed"
+    return "declined" if reply.get("behavior") == "deny" else f"bad reply {reply}"
 
 
 def read():
@@ -297,6 +315,11 @@ def turn(message):
 
     waits = re.search(r"sleep:(\d+)", prompt)
     until = time.time() + (int(waits.group(1)) / 1000 if waits else 0)
+    ruling = None
+    if "approve" in words and flag("--permission-prompt-tool") == "stdio":
+        ruling = permission(call)
+        if ruling == "withdrawn":
+            until = float("inf")
     while time.time() < until:
         if interrupt.is_set():
             open(kept + ".interrupted", "w").close()
@@ -331,6 +354,8 @@ def turn(message):
     told = " with a record" if "<thread-history>" in prompt else ""
     answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
     answer += "".join(f" + {steer}" for steer in steers)
+    if ruling:
+        answer = f"{ruling}: {answer}"
     asked = re.search(r"lockbook:(\w+):(\S+)", prompt)
     patience = re.search(r"mcp-timeout:(\d+)", prompt)
     if asked and "--mcp-config" in sys.argv:

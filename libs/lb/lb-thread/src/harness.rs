@@ -299,9 +299,9 @@ impl Running {
         }
     }
 
-    pub(crate) fn approve(&mut self, approval: &str, allow: bool) -> bool {
+    pub(crate) async fn approve(&mut self, approval: &str, allow: bool) -> bool {
         match self {
-            Running::Claude(_) => false,
+            Running::Claude(running) => running.approve(approval, allow).await,
             Running::Codex(running) => running.approve(approval, allow),
             Running::Antigravity(running) => running.approve(approval, allow),
         }
