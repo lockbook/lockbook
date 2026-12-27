@@ -11,6 +11,7 @@ use super::typography;
 const MODE_PREF_ID: &str = "design_mode_preference";
 const THEME_FAMILY_ID: &str = "design_theme_family";
 const THEME_ACCENT_ID: &str = "design_theme_accent";
+const THEME_CONTRAST_ID: &str = "design_theme_contrast";
 const DETECTED_MODE_ID: &str = "design_detected_system_mode";
 const OS_PROBE_TTL_SECS: f64 = 1.0;
 
@@ -91,8 +92,8 @@ impl ThemeFamily {
         }
     }
 
-    pub fn build(self, mode: Mode) -> Theme {
-        Theme::from_colors(Colors::derive(self.seed(), mode, Contrast::Standard))
+    pub fn build(self, mode: Mode, contrast: Contrast) -> Theme {
+        Theme::from_colors(Colors::derive(self.seed(), mode, contrast))
     }
 }
 
@@ -201,8 +202,14 @@ pub fn set_theme_accent(ctx: &Context, accent: Palette) {
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
 }
 
+pub fn set_theme_contrast(ctx: &Context, contrast: Contrast) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(THEME_CONTRAST_ID), contrast));
+    ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
-    let theme = theme_family(ctx).build(mode);
+    let contrast = ctx.data(|d| d.get_temp(Id::unique(THEME_CONTRAST_ID)));
+    let theme = theme_family(ctx).build(mode, contrast.unwrap_or_default());
     match ctx
         .data(|d| d.get_temp::<Option<Palette>>(Id::unique(THEME_ACCENT_ID)))
         .flatten()

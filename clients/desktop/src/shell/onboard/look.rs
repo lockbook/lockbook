@@ -35,8 +35,15 @@ const TITLE: &str = "Choose a look";
 const SUBTITLE: &str =
     "Pick an accent color and font for your notes. You can change both anytime in Settings.";
 
-const HUES: [Palette; 6] =
-    [Palette::Red, Palette::Yellow, Palette::Green, Palette::Cyan, Palette::Blue, Palette::Magenta];
+const ACCENTS: [Palette; 7] = [
+    Palette::Black,
+    Palette::Red,
+    Palette::Yellow,
+    Palette::Green,
+    Palette::Cyan,
+    Palette::Blue,
+    Palette::Magenta,
+];
 
 const SPECIMEN_MD: &str = "\
 ---
@@ -69,7 +76,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         .settings
         .theme_accent
         .unwrap_or_else(|| app.settings.theme_family.seed().accent.into());
-    let mut hue = HUES.iter().position(|&p| p == saved_accent);
+    let mut hue = ACCENTS.iter().position(|&p| p == saved_accent);
     let font_idx = slots.iter().position(|&s| Some(s) == chosen_slot);
 
     let (toggle_row, up, down, lr_step) = ui.input_mut(|i| {
@@ -93,7 +100,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     let mut font_committed = false;
     if lr_step != 0 {
         if focus_row == 0 {
-            queue.push(A::SetThemeAccent(HUES[cycle(hue, lr_step, HUES.len())]));
+            queue.push(A::SetThemeAccent(ACCENTS[cycle(hue, lr_step, ACCENTS.len())]));
             accent_committed = true;
         } else if !slots.is_empty() {
             let slot = slots[cycle(font_idx, lr_step, slots.len())];
@@ -186,13 +193,13 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
             ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             paint_row_label(ui, t, "Accent", row_h, focus_row == 0);
-            let colors = HUES.map(|p| (t.fill(p), t.on_fill(p)));
+            let colors = ACCENTS.map(|p| (t.fill(p), t.on_fill(p)));
             let (resp, hovered) = swatches_with_hover(ui, t, &colors, &mut hue);
             hovered_swatch = hovered;
             if resp.changed() {
                 focus_row = 0;
                 if let Some(i) = hue {
-                    queue.push(A::SetThemeAccent(HUES[i]));
+                    queue.push(A::SetThemeAccent(ACCENTS[i]));
                     accent_committed = true;
                 }
             }
@@ -274,7 +281,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     if !busy {
         if !accent_committed {
             let want = hovered_swatch
-                .map(|i| HUES[i])
+                .map(|i| ACCENTS[i])
                 .filter(|&h| h != saved_accent);
             if want != cur_preview_accent {
                 queue.push(A::PreviewThemeAccent(want));

@@ -453,6 +453,7 @@ pub enum Action {
     CancelSubscription,
     ConfirmCancelSub,
     SetThemeMode(crate::components::ModePreference),
+    SetThemeContrast(lb_ui::color::Contrast),
     SetThemeFamily(crate::components::ThemeFamily),
     /// Shows a family without saving it; `None` shows the saved theme again.
     PreviewThemeFamily(Option<crate::components::ThemeFamily>),
@@ -611,6 +612,7 @@ impl Action {
             Self::CancelSubscription => "CancelSubscription",
             Self::ConfirmCancelSub => "ConfirmCancelSub",
             Self::SetThemeMode(_) => "SetThemeMode",
+            Self::SetThemeContrast(_) => "SetThemeContrast",
             Self::SetThemeFamily(_) => "SetThemeFamily",
             Self::PreviewThemeFamily(_) => "PreviewThemeFamily",
             Self::SetThemeAccent(_) => "SetThemeAccent",

@@ -28,7 +28,9 @@ use super::action::{
 use super::ops::{is_pinned, note_files_changed, refresh_pinned};
 use super::prefs::AccountPanel;
 use super::session::Ready;
-use crate::components::{set_mode_preference, set_theme_accent, set_theme_family};
+use crate::components::{
+    set_mode_preference, set_theme_accent, set_theme_contrast, set_theme_family,
+};
 use tracing::instrument;
 
 #[instrument(level = "trace", skip_all, fields(action = action.name()))]
@@ -761,6 +763,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::SetThemeMode(pref) => {
             app.settings.theme_mode = pref;
             set_mode_preference(ctx, pref);
+            let _ = app.settings.to_file();
+        }
+        A::SetThemeContrast(contrast) => {
+            app.settings.theme_contrast = contrast;
+            set_theme_contrast(ctx, contrast);
             let _ = app.settings.to_file();
         }
         A::SetThemeFamily(fam) => {

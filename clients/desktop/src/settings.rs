@@ -2,12 +2,14 @@ use std::{fs, io, path::PathBuf};
 
 use crate::components::{ModePreference, ThemeFamily};
 use crate::util::data_dir;
+use lb_ui::color::Contrast;
 use workspace_rs::theme::palette_v2::Palette;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme_mode: ModePreference,
+    pub theme_contrast: Contrast,
     #[serde(rename = "theme_name")]
     pub theme_family: ThemeFamily,
     /// Overrides the theme's accent; cleared when the theme changes.
@@ -79,6 +81,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme_mode: ModePreference::System,
+            theme_contrast: Contrast::Standard,
             theme_family: ThemeFamily::default(),
             theme_accent: None,
             sidebar_usage: true,

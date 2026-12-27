@@ -28,6 +28,7 @@ use egui::{
     TextWrapMode, Ui, UiBuilder, vec2,
 };
 
+use lb_ui::color::Contrast;
 use workspace_rs::style::swatches::swatches;
 use workspace_rs::theme::palette_v2::Palette;
 
@@ -348,6 +349,11 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             };
             queue.push(A::SetThemeMode(pref));
         }
+        let mut high = (app.settings.theme_contrast == Contrast::High) as usize;
+        if form_segmented(ui, t, "Contrast", &["Standard", "High"], &mut high).changed() {
+            let contrast = if high == 1 { Contrast::High } else { Contrast::Standard };
+            queue.push(A::SetThemeContrast(contrast));
+        }
         let names: Vec<&str> = ThemeFamily::ALL.iter().map(|f| f.label()).collect();
         let saved = app.settings.theme_family;
         let mut fam = ThemeFamily::ALL
@@ -363,7 +369,8 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 queue.push(A::PreviewThemeFamily((want != saved).then_some(want)));
             }
         }
-        const HUES: [Palette; 6] = [
+        const ACCENTS: [Palette; 7] = [
+            Palette::Black,
             Palette::Red,
             Palette::Yellow,
             Palette::Green,
@@ -371,12 +378,12 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             Palette::Blue,
             Palette::Magenta,
         ];
-        let colors = HUES.map(|p| (t.fill(p), t.on_fill(p)));
-        let mut hue = HUES.iter().position(|&p| p == t.accent_hue);
+        let colors = ACCENTS.map(|p| (t.fill(p), t.on_fill(p)));
+        let mut hue = ACCENTS.iter().position(|&p| p == t.accent_hue);
         form_row(ui, t, "Accent", |ui| {
             if swatches(ui, t, &colors, &mut hue).changed() {
                 if let Some(i) = hue {
-                    queue.push(A::SetThemeAccent(HUES[i]));
+                    queue.push(A::SetThemeAccent(ACCENTS[i]));
                 }
             }
         });
