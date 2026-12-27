@@ -15,7 +15,7 @@ This is the secure place for your ideas:
 
 
 > [!NOTE] 
-> Markdown allows you to write rich formated text, explore the cheat sheet for more info.
+> Markdown allows you to write rich formatted text, explore the cheat sheet for more info.
 
 ### 🗒 Markdown Cheat Sheet<!-- {"fold":true} -->
 Markdown is a simple way to format text:
@@ -212,7 +212,7 @@ ___
 
 
 ## 🤾 **Get Involved** 
-Want to request a feature or encounterd an issue? Bring it up in our [Discord](https://discord.gg/lockbook). We love hearing from you.
+Want to request a feature or encountered an issue? Bring it up in our [Discord](https://discord.gg/lockbook). We love hearing from you.
 Lockbook is simple but powerful. To extend it, check out  Lockbook's docs or read the source code on GitHub.
 
 ```rust
