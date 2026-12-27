@@ -651,7 +651,7 @@ impl<'ast> MdRender {
         let folder = self.card_folder(&place);
         let heading = Self::named_heading(&place, wiki_fragment(name).1);
         self.card_header(header_ui, &place, heading, folder, header.width());
-        let rule = egui::Stroke::new(1.0, t.neutral_bg_tertiary());
+        let rule = egui::Stroke::new(1.0, t.hairline());
         ui.painter().hline(rect.x_range(), title.bottom(), rule);
         self.tab_embeds.paint(ui, key, place.clone(), rect, band);
         // a mouse lifts the embed by its band, beneath the Open button

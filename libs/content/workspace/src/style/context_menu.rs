@@ -1039,7 +1039,7 @@ fn paint_rows<T: Clone>(
                 ui.painter().hline(
                     (rect.left() + inset)..=(rect.right() - inset),
                     rect.center().y,
-                    Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+                    Stroke::new(STROKE_HAIRLINE, t.hairline()),
                 );
                 ui.add(Spacer::new(Space::Xxs));
                 out.push(PaintRowOut { clicked: false, hovered: false, rect, emitted: None });
@@ -1137,7 +1137,7 @@ fn paint_slider_row<T: Clone>(
             .interact(btn, row_id.with(("action", index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let ink = if action.selected {
-            t.accent()
+            t.on_raised(t.accent_hue)
         } else if resp.hovered() {
             t.neutral_fg()
         } else {
@@ -1190,11 +1190,11 @@ fn paint_slider_row<T: Clone>(
             pos2(track_right, control_cy + track_h * 0.5),
         );
         ui.painter()
-            .rect_filled(track_rect, track_h * 0.5, t.neutral_bg_tertiary());
+            .rect_filled(track_rect, track_h * 0.5, t.track());
         if cur_t > 0.0 {
             let fill_rect = Rect::from_min_max(track_rect.min, pos2(cur_x, track_rect.max.y));
             ui.painter()
-                .rect_filled(fill_rect, track_h * 0.5, t.accent());
+                .rect_filled(fill_rect, track_h * 0.5, t.accent_fill());
         }
 
         // Step tick dots inset inside the rounded track ends

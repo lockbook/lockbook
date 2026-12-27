@@ -13,7 +13,7 @@ use crate::style::phosphor::{CHECK_CIRCLE, CIRCLE, GIT_MERGE, GIT_PULL_REQUEST, 
 use crate::style::{Pill, PillLead, Radius, Space, TypeRole, context_menu};
 use crate::tab::markdown_editor::MdRender;
 use crate::tab::markdown_editor::widget::inline::link::LinkMetaLookup;
-use crate::theme::palette_v2::{Theme, ThemeExt as _};
+use crate::theme::palette_v2::{Palette, Theme, ThemeExt as _};
 use crate::widgets::GlyphonLabel;
 use crate::widgets::TextOverflow;
 
@@ -247,9 +247,9 @@ impl MdRender {
             let quiet = t.neutral_bg_secondary();
             if let Some((add, del)) = &changes {
                 let spans = vec![
-                    (add.as_str(), t.fg().green),
+                    (add.as_str(), t.on_raised(Palette::Green)),
                     (" ", t.neutral_fg()),
-                    (del.as_str(), t.fg().red),
+                    (del.as_str(), t.on_raised(Palette::Red)),
                 ];
                 ui.add(Pill::new(spans, quiet));
             }

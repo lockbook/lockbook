@@ -88,12 +88,11 @@ impl<'ast> MdRender {
     fn text_format_front_matter_chip(&self, tag: bool) -> Format {
         let t = self.ctx.get_lb_theme();
         if tag {
-            Format {
-                family: FontFamily::Mono,
-                color: t.accent(),
-                background: t.accent().gamma_multiply(0.14),
-                ..self.text_format_document()
-            }
+            let (background, color) = match t.derived(t.accent_hue) {
+                Some(accent) => (accent.tint, accent.on_raised),
+                None => (t.accent().gamma_multiply(0.14), t.accent()),
+            };
+            Format { family: FontFamily::Mono, color, background, ..self.text_format_document() }
         } else {
             Format { background: t.neutral_bg_secondary(), ..self.text_format_document() }
         }
@@ -347,7 +346,11 @@ impl<'ast> MdRender {
         let key_fmt =
             Format { background: t.neutral_bg_secondary(), ..self.text_format_front_matter_key() };
         let value_fmt = Format { background: t.neutral_bg_secondary(), ..plain.clone() };
-        let tag_fmt = Format { family: FontFamily::Mono, color: t.accent(), ..value_fmt.clone() };
+        let tag_fmt = Format {
+            family: FontFamily::Mono,
+            color: t.on_raised(t.accent_hue),
+            ..value_fmt.clone()
+        };
         let source_fmt =
             Format { background: t.neutral_bg_secondary(), ..self.text_format_syntax() };
         let mut l = Layout::new(fm.node());

@@ -383,11 +383,11 @@ impl MdRender {
         }
         let theme = self.ctx.get_lb_theme();
         let (fill, edge, ink) = if context_menu::is_open(&resp) {
-            (theme.accent(), theme.accent(), theme.neutral_bg())
+            (theme.accent_fill(), theme.accent_fill(), theme.on_accent_fill())
         } else if resp.hovered() {
             (theme.neutral_bg(), theme.neutral(), theme.neutral_fg())
         } else {
-            (theme.neutral_bg(), theme.neutral_bg_tertiary(), theme.neutral_fg_secondary())
+            (theme.neutral_bg(), theme.hairline(), theme.neutral_fg_secondary())
         };
         let painter = ui.painter();
         painter.rect_filled(pill, 4.0, fill);
@@ -476,7 +476,7 @@ impl MdEdit {
         // Source slot: an empty ghost of the card.
         let card_corner = CornerRadius::same(4);
         let fill = theme.neutral_bg();
-        let stroke = Stroke::new(0.5_f32, theme.neutral_bg_tertiary());
+        let stroke = Stroke::new(0.5_f32, theme.hairline());
         painter.rect_filled(src_rect, card_corner, fill);
         painter.rect_stroke(src_rect, card_corner, stroke, StrokeKind::Inside);
 
@@ -496,7 +496,7 @@ impl MdEdit {
                 let top_corners = CornerRadius { sw: 0, se: 0, ..card_corner };
                 painter.rect_filled(cell, top_corners, theme.neutral_bg_secondary());
             } else {
-                let rule = Stroke::new(1.0_f32, theme.neutral_bg_tertiary());
+                let rule = Stroke::new(1.0_f32, theme.hairline());
                 painter.hline(cell.x_range(), cell.top(), rule);
             }
         }

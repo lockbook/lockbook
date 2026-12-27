@@ -11881,6 +11881,7 @@ dependencies = [
  "lb-fonts",
  "lb-rs",
  "lb-thread",
+ "lb-ui",
  "linkify",
  "lyon",
  "memmap2",

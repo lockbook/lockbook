@@ -136,7 +136,7 @@ impl DiagramTheme {
             (ThemeRole::Line, theme.neutral_fg_secondary()),
             (ThemeRole::EdgeLabelBackground, bg),
             (ThemeRole::ClusterBackground, bg.lerp_to_gamma(theme.neutral_bg_secondary(), 0.5)),
-            (ThemeRole::ClusterBorder, theme.neutral_bg_tertiary()),
+            (ThemeRole::ClusterBorder, theme.hairline()),
             (ThemeRole::NoteBackground, note),
             (ThemeRole::NoteBorder, fg.yellow),
             (ThemeRole::NoteText, theme.neutral_fg()),

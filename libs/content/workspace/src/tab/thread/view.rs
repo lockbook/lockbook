@@ -753,7 +753,7 @@ impl Thread {
             let near = hovered * (1.0 - away / MARK_REACH as f32).max(0.0);
             let rest = match showing {
                 true => t.neutral_fg_secondary(),
-                false => t.neutral_bg_tertiary(),
+                false => t.hairline(),
             };
             let ink = match self.bookmarks.contains(&turn(mark.0).id) {
                 true => t.accent(),
@@ -811,7 +811,7 @@ impl Thread {
         let rule = |ui: &mut Ui| {
             let (line, _) =
                 ui.allocate_exact_size(vec2(MARK_CARD, Space::Sm.pts()), Sense::hover());
-            let stroke = Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary());
+            let stroke = Stroke::new(STROKE_HAIRLINE, t.hairline());
             ui.painter().hline(line.x_range(), line.center().y, stroke);
         };
         egui::Area::new(self.salt.with("thread_mark_card"))
@@ -841,7 +841,7 @@ impl Thread {
                     }
                     rule(ui);
                     for hint in hints.into_iter().flatten() {
-                        ui.label(TypeRole::Body.rich(hint).color(t.neutral()));
+                        ui.label(TypeRole::Body.rich(hint).color(t.placeholder()));
                     }
                 });
             });
@@ -1204,7 +1204,7 @@ impl Thread {
                 (&next_resp, phosphor::CARET_RIGHT, idx + 1 < count),
             ] {
                 let ink = if !enabled {
-                    t.neutral()
+                    t.placeholder()
                 } else if resp.hovered() {
                     t.neutral_fg()
                 } else {
@@ -1377,11 +1377,11 @@ impl Thread {
             let hint = ui.painter().layout_no_wrap(
                 hint.into(),
                 FontId::proportional(COMPOSER_TEXT_SIZE),
-                t.neutral(),
+                t.placeholder(),
             );
             let top = text_rect.top() + (row - hint.size().y) / 2.0;
             ui.painter()
-                .galley(pos2(text_rect.left(), top), hint, t.neutral());
+                .galley(pos2(text_rect.left(), top), hint, t.placeholder());
         }
 
         let bar_bottom = rect.bottom() - BOX_TOOLBAR_BOTTOM_PAD;
@@ -1406,7 +1406,7 @@ impl Thread {
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
             true => (t.neutral_fg(), t.neutral_bg()),
-            false => (t.neutral_bg_tertiary(), t.neutral()),
+            false => (t.neutral_bg_tertiary(), t.placeholder()),
         };
         ui.painter()
             .rect_filled(send_rect, Radius::Control.corner(), plate);
@@ -2138,7 +2138,7 @@ impl Thread {
     /// What stands in for the message box where the session is another device's: whose it is,
     /// and the way to continue from here.
     fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
-        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
+        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.hairline());
         let inner = rect.shrink2(vec2(14.0, Space::Sm.pts()));
 
         let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
@@ -2262,7 +2262,10 @@ fn composer_fill(t: &Theme) -> Color32 {
 }
 
 fn message_fill(t: &Theme) -> Color32 {
-    t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
+    match &t.colors {
+        Some(c) => c.accent().tint,
+        None => t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24),
+    }
 }
 
 fn touch(ui: &Ui) -> bool {
@@ -3016,7 +3019,7 @@ fn effort_label(effort: &str) -> String {
 
 /// A ring with a quarter of it turning.
 fn spinner(ui: &Ui, t: &Theme, center: Pos2) {
-    paint_spinner(ui, center, t.neutral_bg_tertiary(), t.fg().get_color(Palette::Yellow));
+    paint_spinner(ui, center, t.track(), t.fg().get_color(Palette::Yellow));
 }
 
 fn paint_spinner(ui: &Ui, center: Pos2, track: Color32, ink: Color32) {

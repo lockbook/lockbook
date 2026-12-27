@@ -1406,7 +1406,10 @@ impl MdEdit {
 
             // Fill the reserved slot so the highlight paints behind the
             // markers (drawn during block render); the cursor stays on top.
-            let sel_color = color.lerp_to_gamma(theme.neutral_bg(), 0.7);
+            let sel_color = match &theme.colors {
+                Some(c) => c.accent().selection,
+                None => color.lerp_to_gamma(theme.neutral_bg(), 0.7),
+            };
             let mut rects = self.range_rects(selection);
             rects.extend(self.renderer.table_cell_rects_taken_whole(selection));
             let highlight = |rects: &mut dyn Iterator<Item = Rect>| {
@@ -1433,6 +1436,8 @@ impl MdEdit {
             // `bright` is the washed primaryContainer in light.
             let caret = if ui.ctx().os() == OperatingSystem::Android {
                 theme.accent()
+            } else if theme.colors.is_some() {
+                theme.accent_fill()
             } else {
                 theme.bright.get_color(theme.accent_hue)
             };

@@ -287,9 +287,9 @@ impl<'ast> MdRender {
         }
         if look.fill > 0.0 {
             let fill = if hovered {
-                theme.wash_toward_neutral_fg(theme.accent(), Theme::HOVER_WASH)
+                theme.wash_toward_neutral_fg(theme.accent_fill(), Theme::HOVER_WASH)
             } else {
-                theme.accent()
+                theme.accent_fill()
             };
             ui.painter().rect_filled(
                 Rect::from_center_size(box_rect.center(), box_rect.size() * look.fill),
@@ -298,9 +298,8 @@ impl<'ast> MdRender {
             );
         }
 
-        // checked: page colour, which `readable()` keeps legible on every accent
         if look.fill > 0.0 {
-            let color = theme.neutral_bg().gamma_multiply(look.fill);
+            let color = theme.on_accent_fill().gamma_multiply(look.fill);
             paint_check(ui, box_rect, look.draw, look.check_scale, color);
         }
         // unchecked and hovered: a faint preview of the click, rising as the fill leaves

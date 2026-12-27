@@ -22,7 +22,7 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::{
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::markdown_editor::{Syntax, View};
 use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet};
-use crate::theme::palette_v2::{ThemeExt as _, readable_on};
+use crate::theme::palette_v2::{Palette, ThemeExt as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use crate::resolvers::LinkState;
@@ -32,28 +32,41 @@ use crate::widgets::GlyphonLabel;
 /// Width cap of a link's hover card.
 const LINK_TIP_W: f32 = 300.0;
 
+/// The hue that says what's wrong with a link; one that works takes the accent.
+fn link_hue(state: &LinkState) -> Option<Palette> {
+    match state {
+        LinkState::Normal => None,
+        LinkState::Warning { .. } => Some(Palette::Yellow),
+        LinkState::Broken { .. } => Some(Palette::Red),
+        LinkState::Placeholder { .. } => Some(Palette::Cyan),
+    }
+}
+
+fn in_highlight(node: &AstNode<'_>) -> bool {
+    matches!(node.data.borrow().value, NodeValue::Highlight)
+        || node.parent().is_some_and(in_highlight)
+}
+
 impl<'ast> MdRender {
     pub fn text_format_link(&self, parent: &AstNode<'_>, state: LinkState) -> Format {
         let parent_text_format = self.text_format(parent);
         let theme = self.ctx.get_lb_theme();
-        let color = match state {
-            LinkState::Normal => theme.accent(),
-            LinkState::Warning { .. } => theme.fg().yellow,
-            LinkState::Broken { .. } => theme.fg().red,
-            LinkState::Placeholder { .. } => theme.fg().cyan,
+        let color = match link_hue(&state) {
+            Some(hue) => theme.fg().get_color(hue),
+            // the accent isn't made to read on a highlight; the underline says it's a link
+            None if theme.colors.is_some() && in_highlight(parent) => theme.neutral_fg(),
+            None => theme.accent(),
         };
         Format { color, underline: true, ..parent_text_format }
     }
 
-    /// A chip's format: the link colour on a surface washed toward it, read
-    /// against that surface, with no underline (the pill is the affordance).
+    /// A chip's format: a plate in the link's colour, with no underline (the
+    /// pill is the affordance).
     /// Paired with `StyleInfo { chip: true }`, the wrap layout paints the pill.
     pub fn text_format_link_pill(&self, parent: &AstNode<'_>, state: LinkState) -> Format {
-        let link = self.text_format_link(parent, state);
-        let surface = self.ctx.get_lb_theme().neutral_bg_secondary();
-        let background = surface.lerp_to_gamma(link.color, CHIP_WASH);
-        let color = readable_on(link.color, background);
-        Format { background, underline: false, color, ..link }
+        let theme = self.ctx.get_lb_theme();
+        let (background, color) = theme.tint(link_hue(&state).unwrap_or(theme.accent_hue));
+        Format { background, underline: false, color, ..self.text_format(parent) }
     }
 
     pub(crate) fn link_is_auto(&self, node: &'ast AstNode<'ast>, url: &str) -> bool {
@@ -993,8 +1006,6 @@ pub enum LinkMenuAction {
 const ICON_SLOT: &str = "\u{2003}";
 /// Chips wider than this, in points, are cut short, wherever they are.
 const CHIP_MAX: f32 = 300.0;
-/// How far a chip's surface leans toward its link colour.
-const CHIP_WASH: f32 = 0.1;
 /// How far a cut chip's fade reaches back into its text, in ems.
 const CHIP_FADE_EMS: f32 = 1.5;
 

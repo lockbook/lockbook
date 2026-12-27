@@ -6,6 +6,8 @@ use epaint::hex_color;
 use serde::{Deserialize, Serialize};
 
 use crate::style::color::{oklch_to_srgb, srgb_to_oklch};
+use lb_ui::color::{Accent, Colors, Hue, HueColors};
+pub use lb_ui::color::{Mode, apca};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Theme {
@@ -17,6 +19,11 @@ pub struct Theme {
 
     /// The hue behind selection, the cursor, links, and checked boxes.
     pub accent_hue: Palette,
+
+    /// The design system's colors, which the fields above were filled from.
+    /// Unset for themes that set those fields themselves, as on mobile.
+    #[serde(skip)]
+    pub colors: Option<Colors>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -77,14 +84,61 @@ impl Theme {
         }
     }
 
-    /// Accent ink (selection, folders, links).
+    /// Accent for text and icons on the page: links, status, focus.
     pub fn accent(&self) -> Color32 {
+        if let Some(c) = &self.colors {
+            return c.accent().on_page;
+        }
         self.fg().get_color(self.accent_hue)
     }
 
     /// Accent from the background pole, for washes and tints under content.
     pub fn accent_bg(&self) -> Color32 {
+        if let Some(c) = &self.colors {
+            return c.accent().fill;
+        }
         self.bg().get_color(self.accent_hue)
+    }
+
+    /// [`Theme::fg`] for text on a panel, a control or a tint, where the color
+    /// that reads on the page may not.
+    pub fn on_raised(&self, p: Palette) -> Color32 {
+        self.derived(p)
+            .map_or(self.fg().get_color(p), |c| c.on_raised)
+    }
+
+    /// A hue to fill shapes with: buttons, switches, dots, bars. For text and
+    /// icons use [`Theme::fg`], which is darkened or lightened to read as text.
+    pub fn fill(&self, p: Palette) -> Color32 {
+        self.derived(p).map_or(self.fg().get_color(p), |c| c.fill)
+    }
+
+    /// Text and marks on [`Theme::fill`].
+    pub fn on_fill(&self, p: Palette) -> Color32 {
+        self.derived(p).map_or(self.neutral_bg(), |c| c.on_fill)
+    }
+
+    /// The background of a tag or a pill, and the text on it.
+    pub fn tint(&self, p: Palette) -> (Color32, Color32) {
+        if let Some(c) = self.derived(p) {
+            return (c.tint, c.on_raised);
+        }
+        let ink = self.fg().get_color(p);
+        let tint = self.neutral_bg_secondary().lerp_to_gamma(ink, 0.1);
+        (tint, readable_on(ink, tint))
+    }
+
+    /// The design system's colors for `p`, on a theme that has them.
+    pub fn derived(&self, p: Palette) -> Option<HueColors> {
+        self.colors.map(|c| c.with_accent(p.into()).accent())
+    }
+
+    pub fn accent_fill(&self) -> Color32 {
+        self.fill(self.accent_hue)
+    }
+
+    pub fn on_accent_fill(&self) -> Color32 {
+        self.on_fill(self.accent_hue)
     }
 
     /// Destructive ink — theme red.
@@ -123,6 +177,9 @@ impl Theme {
     /// mode, off-white in dark mode. Used for de-emphasized foreground elements
     /// like markdown list markers and file tree icons.
     pub fn neutral_fg_secondary(&self) -> Color32 {
+        if let Some(c) = &self.colors {
+            return c.neutral.muted;
+        }
         match self.current {
             Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.5),
             Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.5),
@@ -131,6 +188,9 @@ impl Theme {
 
     /// Mid neutral (grey) — borders / strokes.
     pub fn neutral(&self) -> Color32 {
+        if let Some(c) = &self.colors {
+            return c.neutral.outline;
+        }
         match self.current {
             Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.3),
             Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.25),
@@ -149,9 +209,45 @@ impl Theme {
 
     /// Tertiary background — controls / raised plates on secondary bg.
     pub fn neutral_bg_tertiary(&self) -> Color32 {
+        if let Some(c) = &self.colors {
+            return c.neutral.control;
+        }
         match self.current {
             Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.15),
             Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.15),
+        }
+    }
+
+    /// The unfilled part of a bar. Quieter than a line, or an empty bar looks
+    /// full.
+    pub fn track(&self) -> Color32 {
+        match &self.colors {
+            Some(c) => c.neutral.pressed,
+            None => self.neutral_bg_tertiary(),
+        }
+    }
+
+    /// Dividers and table lines.
+    pub fn hairline(&self) -> Color32 {
+        match &self.colors {
+            Some(c) => c.neutral.outline,
+            None => self.neutral_bg_tertiary(),
+        }
+    }
+
+    /// Behind found words and matching brackets.
+    pub fn match_bg(&self) -> Color32 {
+        match &self.colors {
+            Some(c) => c.neutral.pressed,
+            None => self.neutral_bg_tertiary(),
+        }
+    }
+
+    /// Hints and unavailable controls.
+    pub fn placeholder(&self) -> Color32 {
+        match &self.colors {
+            Some(c) => c.neutral.muted,
+            None => self.neutral(),
         }
     }
 
@@ -199,25 +295,6 @@ pub fn translucent_over(target: Color32, background: Color32, alpha: f32) -> Col
 /// mode's page to read as text.
 pub const MIN_TEXT_LC: f32 = 50.0;
 
-/// APCA (0.0.98G-4g) lightness contrast of `text` on `background`, as
-/// |Lc|, 0 to about 106. Unlike WCAG's ratio it weighs which is text and
-/// which is ground, so light-on-dark and dark-on-light score differently.
-pub fn apca(text: Color32, background: Color32) -> f32 {
-    fn luminance(c: Color32) -> f32 {
-        let channel = |v: u8| (v as f32 / 255.0).powf(2.4);
-        let y = 0.2126729 * channel(c.r()) + 0.7151522 * channel(c.g()) + 0.072175 * channel(c.b());
-        // soft clamp near black
-        if y < 0.022 { y + (0.022 - y).powf(1.414) } else { y }
-    }
-    let (t, b) = (luminance(text), luminance(background));
-    let c = if b > t {
-        (b.powf(0.56) - t.powf(0.57)) * 1.14
-    } else {
-        (b.powf(0.65) - t.powf(0.62)) * 1.14
-    };
-    if c.abs() < 0.1 { 0.0 } else { (c.abs() - 0.027) * 100.0 }
-}
-
 /// Accents keep at most this OKLCH chroma; a tint made for a filled
 /// control is too saturated for text.
 pub const MAX_TEXT_CHROMA: f32 = 0.20;
@@ -250,13 +327,6 @@ pub fn readable_on(color: Color32, background: Color32) -> Color32 {
         }
     }
     color.lerp_to_gamma(target, hi)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Mode {
-    #[default]
-    Light,
-    Dark,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -300,6 +370,50 @@ impl ThemeVariant {
     }
 }
 
+impl Palette {
+    /// The hue this names; none for black and white.
+    pub const fn hue(self) -> Option<Hue> {
+        match self {
+            Self::Red => Some(Hue::Red),
+            Self::Green => Some(Hue::Green),
+            Self::Yellow => Some(Hue::Yellow),
+            Self::Blue => Some(Hue::Blue),
+            Self::Magenta => Some(Hue::Magenta),
+            Self::Cyan => Some(Hue::Cyan),
+            Self::Black | Self::White => None,
+        }
+    }
+}
+
+/// Black and white are the theme's own text color.
+impl From<Palette> for Accent {
+    fn from(p: Palette) -> Self {
+        p.hue().map_or(Self::Mono, Self::Hue)
+    }
+}
+
+impl From<Accent> for Palette {
+    fn from(accent: Accent) -> Self {
+        match accent {
+            Accent::Mono => Self::Black,
+            Accent::Hue(hue) => hue.into(),
+        }
+    }
+}
+
+impl From<Hue> for Palette {
+    fn from(hue: Hue) -> Self {
+        match hue {
+            Hue::Red => Self::Red,
+            Hue::Green => Self::Green,
+            Hue::Yellow => Self::Yellow,
+            Hue::Blue => Self::Blue,
+            Hue::Magenta => Self::Magenta,
+            Hue::Cyan => Self::Cyan,
+        }
+    }
+}
+
 impl TryFrom<&str> for Palette {
     type Error = ();
 
@@ -326,7 +440,43 @@ impl Theme {
     pub fn from_android_material(
         current: Mode, dim: ThemeVariant, bright: ThemeVariant, accent_hue: Palette,
     ) -> Self {
-        Self { current, dim, bright, accent_hue }.readable()
+        Self { current, dim, bright, accent_hue, colors: None }.readable()
+    }
+
+    /// A theme that paints with the design system's colors.
+    pub fn from_colors(colors: Colors) -> Self {
+        let [light, dark] = [Mode::Light, Mode::Dark]
+            .map(|mode| if mode == colors.mode { colors } else { colors.with_mode(mode) });
+        let texts = |c: &Colors| Hue::ALL.map(|h| c.hue(h).on_page);
+        let fills = |c: &Colors| Hue::ALL.map(|h| c.hue(h).fill);
+        // `dim` is light mode's text and dark mode's fills; `bright` the reverse
+        let (dim, bright) = match colors.mode {
+            Mode::Light => (texts(&light), fills(&light)),
+            Mode::Dark => (fills(&dark), texts(&dark)),
+        };
+        let variant = |[red, green, yellow, blue, magenta, cyan]: [Color32; 6]| ThemeVariant {
+            red,
+            green,
+            yellow,
+            blue,
+            magenta,
+            cyan,
+            black: dark.neutral.page,
+            grey: dark.neutral.panel,
+            white: dark.neutral.text,
+        };
+        Self {
+            current: colors.mode,
+            dim: variant(dim),
+            bright: ThemeVariant {
+                black: light.neutral.text,
+                grey: light.neutral.panel,
+                white: light.neutral.page,
+                ..variant(bright)
+            },
+            accent_hue: colors.accent.into(),
+            colors: Some(colors),
+        }
     }
 
     /// The theme with each accent moved just far enough to read as text on
@@ -347,12 +497,16 @@ impl Theme {
     }
 
     pub fn with_mode(mut self, mode: Mode) -> Self {
+        if let Some(c) = self.colors {
+            return Self::from_colors(c.with_mode(mode));
+        }
         self.current = mode;
         self
     }
 
     pub fn with_accent(mut self, accent_hue: Palette) -> Self {
         self.accent_hue = accent_hue;
+        self.colors = self.colors.map(|c| c.with_accent(accent_hue.into()));
         self
     }
 
@@ -372,6 +526,7 @@ impl Theme {
                 grey: hex_color!("#1D1D1D"),
             },
             accent_hue: Palette::Blue,
+            colors: None,
             bright: ThemeVariant {
                 black: hex_color!("#101010"),
                 grey: hex_color!("#F6F6F6"),
@@ -402,6 +557,7 @@ impl Theme {
                 cyan: hex_color!("#00C0E8"),
             },
             accent_hue: Palette::Blue,
+            colors: None,
             bright: ThemeVariant {
                 black: hex_color!("#000000"),
                 grey: hex_color!("#F6F6F6"),
@@ -449,6 +605,7 @@ impl Theme {
                 cyan: hex_color!("#8BE9FD"),
             },
             accent_hue: Palette::Blue,
+            colors: None,
         }
         .readable()
     }
@@ -479,6 +636,7 @@ impl Theme {
                 cyan: hex_color!("#A9B7C6"),
             },
             accent_hue: Palette::Blue,
+            colors: None,
         }
         .readable()
     }
@@ -509,6 +667,7 @@ impl Theme {
                 cyan: hex_color!("#3478C6"),
             },
             accent_hue: Palette::Cyan,
+            colors: None,
         }
         .readable()
     }
@@ -539,6 +698,7 @@ impl Theme {
                 cyan: hex_color!("#179299"),
             },
             accent_hue: Palette::Red,
+            colors: None,
         }
         .readable()
     }
@@ -568,16 +728,15 @@ impl Theme {
             override_text_color: None,
             window_fill: self.neutral_bg_secondary(),
             extreme_bg_color: self.neutral_bg(),
-            selection: {
-                let accent = self.accent();
-                let paper = self.neutral_bg();
-                style::Selection {
-                    bg_fill: paper.lerp_to_gamma(accent, 0.25),
-                    // In egui, `selection.stroke.color` is painted as the
-                    // selected text color (and TextEdit caret), so it needs
-                    // full foreground contrast over `bg_fill`.
-                    stroke: Stroke::new(1.0_f32, self.neutral_fg()),
-                }
+            selection: style::Selection {
+                bg_fill: match &self.colors {
+                    Some(c) => c.accent().selection,
+                    None => self.neutral_bg().lerp_to_gamma(self.accent(), 0.25),
+                },
+                // In egui, `selection.stroke.color` is painted as the
+                // selected text color (and TextEdit caret), so it needs
+                // full foreground contrast over `bg_fill`.
+                stroke: Stroke::new(1.0_f32, self.neutral_fg()),
             },
             hyperlink_color: self.accent(),
             faint_bg_color: self.neutral_bg_secondary(),
@@ -598,18 +757,25 @@ impl Theme {
         base.widgets.inactive.fg_stroke.color = self.neutral_fg();
         base.widgets.inactive.bg_stroke.color = self.neutral();
 
-        // Hover/press are programmatic ink washes on the resting control plate
+        // Hover/press are small steps from the resting control plate
         // (tertiary), not a jump to `neutral()` hairline grey.
-        let control_rest = self.neutral_bg_tertiary();
-        base.widgets.hovered.bg_fill = self.wash_toward_neutral_fg(control_rest, Self::HOVER_WASH);
-        base.widgets.hovered.weak_bg_fill =
-            self.wash_toward_neutral_fg(control_rest, Self::HOVER_WASH);
+        let (hovered, pressed) = match &self.colors {
+            Some(c) => (c.neutral.hovered, c.neutral.pressed),
+            None => {
+                let rest = self.neutral_bg_tertiary();
+                (
+                    self.wash_toward_neutral_fg(rest, Self::HOVER_WASH),
+                    self.wash_toward_neutral_fg(rest, Self::PRESS_WASH),
+                )
+            }
+        };
+        base.widgets.hovered.bg_fill = hovered;
+        base.widgets.hovered.weak_bg_fill = hovered;
         base.widgets.hovered.fg_stroke.color = self.neutral_fg();
         base.widgets.hovered.bg_stroke.color = self.neutral();
 
-        base.widgets.active.bg_fill = self.wash_toward_neutral_fg(control_rest, Self::PRESS_WASH);
-        base.widgets.active.weak_bg_fill =
-            self.wash_toward_neutral_fg(control_rest, Self::PRESS_WASH);
+        base.widgets.active.bg_fill = pressed;
+        base.widgets.active.weak_bg_fill = pressed;
         base.widgets.active.fg_stroke.color = self.neutral_fg();
         base.widgets.active.bg_stroke.color = self.neutral();
 
@@ -669,6 +835,23 @@ mod tests {
                     [target.r(), target.g(), target.b()]
                 );
             }
+        }
+    }
+
+    /// The app names accents with [`Palette`], and lb-ui with its own types.
+    #[test]
+    fn an_accent_is_the_color_it_names() {
+        for (name, seed) in lb_ui::color::Seed::ALL {
+            let theme = Theme::from_colors(Colors::derive(seed, Mode::Dark, Default::default()));
+            for hue in Hue::ALL {
+                let picked = theme.with_accent(hue.into());
+                assert_eq!(picked.accent(), theme.fg().get_color(hue.into()), "{name}");
+                assert_eq!(picked.accent_fill(), theme.fill(hue.into()), "{name}");
+                assert_eq!(picked.with_mode(Mode::Dark).accent(), picked.accent(), "{name}");
+            }
+            let neutral = theme.with_accent(Palette::Black);
+            assert_eq!(neutral.accent(), theme.neutral_fg(), "{name}");
+            assert_eq!(neutral.on_accent_fill(), theme.neutral_bg(), "{name}");
         }
     }
 

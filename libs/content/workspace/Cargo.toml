@@ -69,6 +69,7 @@ indexmap = { version = "2.5.0", features = ["rayon"] }
 lazy_static = "1.4.0"
 lb-fonts = { git = "https://github.com/lockbook/lb-fonts" }
 lb-rs = { path = "../../lb/lb-rs" }
+lb-ui = { path = "../lb-ui" }
 linkify = "0.10.0"
 lyon = "1.0.1"
 rand = "0.8.5"

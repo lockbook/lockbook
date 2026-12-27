@@ -284,7 +284,7 @@ impl<'ast> MdRender {
     /// styles weighted as they render.
     pub fn syntax_format(&self, role: Role, mut format: Format) -> Format {
         let theme = self.ctx.get_lb_theme();
-        let accent = |p| theme.fg().get_color(p);
+        let accent = |p| theme.on_raised(p);
         format.color = match role {
             Role::Text => theme.neutral_fg(),
             Role::Comment => theme.neutral_fg_secondary(),

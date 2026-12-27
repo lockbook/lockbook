@@ -9,8 +9,7 @@ impl<'ast> MdRender {
     pub fn text_format_code(&self, parent: &AstNode<'_>) -> Format {
         let theme = self.ctx.get_lb_theme();
         let background = theme.neutral_bg_secondary();
-        // the theme's accents read on its secondary background
-        let color = theme.accent();
+        let color = theme.on_raised(theme.accent_hue);
 
         Format {
             color,

@@ -40,7 +40,7 @@ impl<'ast> MdRender {
         }
 
         // draw interior decorations
-        let stroke = Stroke { width: 1., color: self.ctx.get_lb_theme().neutral_bg_tertiary() };
+        let stroke = Stroke { width: 1., color: self.ctx.get_lb_theme().hairline() };
         if !is_header_row {
             ui.painter()
                 .hline(Rangef::new(top_left.x, top_left.x + width), top_left.y, stroke);

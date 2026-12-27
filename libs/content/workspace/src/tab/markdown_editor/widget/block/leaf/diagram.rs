@@ -260,7 +260,7 @@ impl<'ast> MdRender {
                 painter.rect_stroke(
                     rect,
                     RADIUS,
-                    Stroke::new(1.0_f32, theme.neutral_bg_tertiary()),
+                    Stroke::new(1.0_f32, theme.hairline()),
                     StrokeKind::Inside,
                 );
                 let label =

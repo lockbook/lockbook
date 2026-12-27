@@ -294,7 +294,7 @@ fn show_table_picker(
                         } else {
                             t.neutral_bg_secondary()
                         };
-                        let edge = if lit { t.accent() } else { t.neutral_bg_tertiary() };
+                        let edge = if lit { t.accent() } else { t.hairline() };
                         painter.rect_filled(cell, 2.0, fill);
                         painter.rect_stroke(
                             cell,

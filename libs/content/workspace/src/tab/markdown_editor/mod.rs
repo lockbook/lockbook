@@ -2627,7 +2627,7 @@ impl Editor {
                         // but before text callback runs
                         if !self.find.matches.is_empty() {
                             let theme = self.edit.renderer.ctx.get_lb_theme();
-                            let highlight_color = theme.neutral_bg_tertiary();
+                            let highlight_color = theme.match_bg();
                             let current_color =
                                 theme.fg().yellow.lerp_to_gamma(theme.neutral_bg(), 0.5);
                             for (i, &match_range) in self.find.matches.iter().enumerate() {
@@ -2648,7 +2648,7 @@ impl Editor {
                         }
 
                         if let Some(pair) = self.edit.bracket_pair(root) {
-                            let color = self.edit.renderer.ctx.get_lb_theme().neutral_bg_tertiary();
+                            let color = self.edit.renderer.ctx.get_lb_theme().match_bg();
                             for bracket in pair {
                                 self.edit.show_range(ui, bracket, color);
                             }

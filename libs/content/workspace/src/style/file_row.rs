@@ -86,7 +86,7 @@ pub fn paint_thread_badge(painter: &egui::Painter, icon: Rect, badge: ThreadBadg
     match badge {
         ThreadBadge::None => {}
         ThreadBadge::Unseen => {
-            painter.circle_filled(at, 3.0, t.accent());
+            painter.circle_filled(at, 3.0, t.accent_fill());
         }
         ThreadBadge::Running => {
             painter.circle_stroke(at, 2.5, egui::Stroke::new(1.5, t.accent()));
@@ -322,7 +322,7 @@ impl<'a> FileRow<'a> {
         let ink = if self.muted { t.neutral_fg_secondary() } else { t.neutral_fg() };
         let accent_icon =
             matches!(self.icon, phosphor::FOLDER | phosphor::FOLDER_OPEN | phosphor::HOUSE);
-        let icon_ink = if accent_icon || self.spinning { t.accent() } else { ink };
+        let icon_ink = if accent_icon || self.spinning { t.on_raised(t.accent_hue) } else { ink };
         let painter = ui
             .painter()
             .with_clip_rect(ui.clip_rect().intersect(paint_rect));

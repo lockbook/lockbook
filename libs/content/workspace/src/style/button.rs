@@ -17,6 +17,7 @@ use crate::style::interact::{ControlFills, sense_click};
 use crate::style::layout::{inset, paint_control_pads};
 use crate::style::space::control as control_space;
 use crate::style::typography::TypeRole;
+use crate::theme::palette_v2::Palette;
 
 #[derive(Clone, Copy)]
 enum Treatment {
@@ -440,6 +441,16 @@ impl<'a> Button<'a> {
 
         match self.treatment {
             Treatment::Primary => {
+                let hue = match self.tone {
+                    Tone::Brand => Palette::Black,
+                    Tone::Danger => Palette::Red,
+                    Tone::Accent => t.accent_hue,
+                };
+                if let Some(c) = t.derived(hue) {
+                    let fills =
+                        ControlFills { rest: c.fill, hover: c.fill_hovered, press: c.fill_pressed };
+                    return (fills, c.on_fill);
+                }
                 let base = match self.tone {
                     Tone::Brand => t.neutral_fg(),
                     Tone::Danger => t.danger(),
@@ -457,8 +468,8 @@ impl<'a> Button<'a> {
             Treatment::Secondary => {
                 let ink = match self.tone {
                     Tone::Brand => t.neutral_fg(),
-                    Tone::Danger => t.danger(),
-                    Tone::Accent => t.accent(),
+                    Tone::Danger => t.on_raised(Palette::Red),
+                    Tone::Accent => t.on_raised(t.accent_hue),
                 };
                 (crate::style::interact::quiet_secondary_fills(t), ink)
             }

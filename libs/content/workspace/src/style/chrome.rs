@@ -242,7 +242,7 @@ pub fn paint_plate_shadow(
 pub fn paint_doc_border(
     painter: &egui::Painter, rect: Rect, radius: impl Into<CornerRadius>, t: &Theme,
 ) {
-    let stroke = egui::Stroke::new(1.0, t.neutral_bg_tertiary());
+    let stroke = egui::Stroke::new(1.0, t.hairline());
     painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
 }
 

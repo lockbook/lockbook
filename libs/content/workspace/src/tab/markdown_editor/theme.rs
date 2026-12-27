@@ -11,7 +11,7 @@ impl MdRender {
 
         let rounding = egui::CornerRadius::same(2);
         let expansion = 0.0;
-        let bg_stroke = Stroke::new(1.0_f32, theme.neutral_bg_tertiary());
+        let bg_stroke = Stroke::new(1.0_f32, theme.hairline());
         let fg_stroke = Stroke::new(1.5_f32, self.ctx.get_lb_theme().neutral_fg());
         ui.visuals_mut().widgets = Widgets {
             noninteractive: WidgetVisuals {

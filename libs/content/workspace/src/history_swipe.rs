@@ -311,10 +311,10 @@ impl Workspace {
         let alpha = (progress * 1.5).min(1.0) * fade;
         let radius = RADIUS * (1.0 + 0.08 * armed);
         let bubble = Rect::from_center_size(pos2(x, y), Vec2::splat(2.0 * radius));
-        let fill = t.neutral_bg().lerp_to_gamma(t.accent(), armed);
+        let fill = t.neutral_bg().lerp_to_gamma(t.accent_fill(), armed);
         let ink = t
             .neutral_fg_secondary()
-            .lerp_to_gamma(t.neutral_bg(), armed);
+            .lerp_to_gamma(t.on_accent_fill(), armed);
         let mut shadow = overlay_shadow(&t);
         shadow.color = shadow.color.gamma_multiply(alpha);
         let glyph = match pull.dir {
