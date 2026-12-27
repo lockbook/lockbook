@@ -220,6 +220,7 @@ mod tests {
                 model: None,
                 effort: None,
                 permission: None,
+                service_tier: None,
                 from: None,
             });
             let item = Item::Said { text: answer.into(), model: "m".into() };

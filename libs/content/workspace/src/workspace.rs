@@ -2291,8 +2291,7 @@ pub struct WsPresistentData {
     /// Pending share roots as of the last time Shared with me was shown.
     #[serde(default)]
     seen_pending_shares: Vec<Uuid>,
-    /// How each thread's turns run on this device; the nil id holds the last chosen, which a
-    /// thread without its own starts from.
+    /// How each thread's turns run on this device.
     #[serde(default)]
     threads: HashMap<Uuid, ThreadPrefs>,
     #[serde(default)]
@@ -2648,10 +2647,9 @@ impl WsPersistentStore {
         device
     }
 
-    pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
+    pub fn get_thread_prefs(&self, thread: Uuid) -> Option<ThreadPrefs> {
         let data = self.data.read().unwrap();
-        let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
-        prefs.cloned().unwrap_or_default()
+        data.threads.get(&thread).cloned()
     }
 
     pub fn get_model_effort(&self, key: &str) -> Option<String> {
@@ -2685,7 +2683,6 @@ impl WsPersistentStore {
             return;
         }
         data.threads.insert(thread, prefs.clone());
-        data.threads.insert(Uuid::nil(), prefs.clone());
         drop(data);
         self.write_to_file();
     }

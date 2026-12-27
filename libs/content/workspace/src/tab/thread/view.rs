@@ -176,6 +176,7 @@ impl Thread {
     pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
         self.poll_run();
         self.poll_offer();
+        self.poll_inherited(Duration::ZERO);
         if !self.embedded {
             self.persistence.set_thread_unseen(self.id, false);
         }

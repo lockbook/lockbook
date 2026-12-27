@@ -158,6 +158,7 @@ async fn a_message_fork_includes_only_context_through_the_selected_line() {
             model: None,
             effort: None,
             permission: None,
+            service_tier: None,
             from: None,
         })
     };
@@ -893,6 +894,7 @@ async fn a_thread_is_hosted_once_and_its_lost_turns_are_ended() {
         model: None,
         effort: None,
         permission: None,
+        service_tier: None,
         from: None,
     };
     assert_eq!(abandoned.by, me);

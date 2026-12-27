@@ -342,10 +342,11 @@ async fn speed_can_change_between_turns_without_restarting_codex() {
         .iter()
         .filter(|e| matches!(e, Event::Process(Some(_))));
     assert_eq!(started.count(), 1);
-    assert_eq!(
-        answers(&read(&lb, id).await.unwrap()),
-        ["priority high", "default high", "inherit high"]
-    );
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["priority high", "default high", "inherit high"]);
+    let turns = buffer.turns();
+    let speeds: Vec<Option<&str>> = turns.iter().map(|turn| turn.service_tier).collect();
+    assert_eq!(speeds, [Some("priority"), Some("default"), None]);
 }
 
 #[tokio::test]

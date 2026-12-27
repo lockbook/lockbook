@@ -76,6 +76,8 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<Origin>,
     },
     Item {
@@ -349,6 +351,7 @@ pub struct Turn<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub permission: Option<&'a str>,
+    pub service_tier: Option<&'a str>,
     pub from: Option<Origin>,
     pub delivered: Option<i64>,
     pub end: Option<(&'a Line, Outcome)>,
@@ -436,7 +439,16 @@ impl Buffer {
         let mut turns: Vec<Turn> = Vec::new();
         for line in self.lines() {
             match &line.body {
-                Body::Start { turn, prompt, checkout, model, effort, permission, from } => {
+                Body::Start {
+                    turn,
+                    prompt,
+                    checkout,
+                    model,
+                    effort,
+                    permission,
+                    service_tier,
+                    from,
+                } => {
                     if turns.iter().all(|t| t.id != *turn) {
                         turns.push(Turn {
                             id: *turn,
@@ -446,6 +458,7 @@ impl Buffer {
                             model: model.as_deref(),
                             effort: effort.as_deref(),
                             permission: permission.as_deref(),
+                            service_tier: service_tier.as_deref(),
                             from: *from,
                             delivered: None,
                             end: None,
@@ -571,6 +584,7 @@ mod tests {
                 model: None,
                 effort: None,
                 permission: None,
+                service_tier: None,
                 from: None,
             },
         )
@@ -660,6 +674,7 @@ mod tests {
                     model: None,
                     effort: None,
                     permission: Some("acceptEdits".into()),
+                    service_tier: None,
                     from: Some(Origin::Task),
                 },
             ),

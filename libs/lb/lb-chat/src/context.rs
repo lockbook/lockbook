@@ -437,6 +437,7 @@ mod tests {
             model: None,
             effort: None,
             permission: None,
+            service_tier: None,
             from: None,
         };
         let item = |turn, item| Body::Item { turn, agent: None, item };

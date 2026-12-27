@@ -474,6 +474,7 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 permission: None,
+                service_tier: None,
                 from: None,
             })
         });
@@ -552,6 +553,7 @@ mod tests {
             model: None,
             effort: None,
             permission: None,
+            service_tier: None,
             from: None,
         };
         let task = |status| Body::Task {
@@ -597,6 +599,7 @@ mod tests {
             model: None,
             effort: None,
             permission: None,
+            service_tier: None,
             from: None,
         };
         let handed = thread::Item::Subagent {
