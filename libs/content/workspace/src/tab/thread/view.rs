@@ -101,11 +101,8 @@ const PERMISSIONS: [(&str, Option<&str>); 3] = [
     ("Bypass permissions", Some("bypassPermissions")),
 ];
 const PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
-    (None, "Claude Code is refused whatever it would have to ask for, such as edits and commands"),
-    (
-        Some("acceptEdits"),
-        "Edits go ahead. Commands Claude Code would have to ask about are refused",
-    ),
+    (None, "Claude Code asks before edits and commands that need permission"),
+    (Some("acceptEdits"), "Edits go ahead. Claude Code asks before commands that need permission"),
     (Some("bypassPermissions"), "Everything goes ahead without asking"),
 ];
 const CODEX_PERMISSIONS: [(&str, Option<&str>); 3] = [

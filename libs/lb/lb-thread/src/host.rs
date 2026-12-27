@@ -241,7 +241,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     return Ok(());
                 }
                 if let Some(running) = &mut self.running {
-                    running.approve(&approval, answer.allows());
+                    running.approve(&approval, answer.allows()).await;
                 }
                 self.resolved(&approval);
                 Ok(())
