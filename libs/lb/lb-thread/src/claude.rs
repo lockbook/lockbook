@@ -40,6 +40,7 @@ pub(crate) const TEXT_MAX: usize = 1_000;
 pub(crate) const REPORT_MAX: usize = 4_000;
 const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 const LIST_WAIT: Duration = Duration::from_secs(20);
+const SETTINGS_WAIT: Duration = Duration::from_secs(5);
 
 fn config() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -84,34 +85,54 @@ pub async fn models(claude: &Path) -> Result<Vec<Model>, Error> {
     let stdout = BufReader::new(stdout).lines();
     let import = Import::default();
     let mut running = Running { process, stdin: Some(stdin), stdout, import, fresh: false };
-    let asked = Uuid::new_v4().to_string();
-    let listed = async {
-        running
-            .write(json!({
-                "type": "control_request",
-                "request_id": asked,
-                "request": {"subtype": "initialize"},
-            }))
-            .await?;
-        while let Some(line) = running.stdout.next_line().await? {
-            let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
-            let response = &frame["response"];
-            if frame["type"] == "control_response" && response["request_id"] == asked.as_str() {
-                let models = response["response"]["models"].as_array();
-                return Ok(offered(models.map_or(&[], Vec::as_slice)));
-            }
-        }
-        Err(Error::Claude("Claude Code ended before listing its models".into()))
-    };
-    let listed = tokio::time::timeout(LIST_WAIT, listed)
+    let listed = tokio::time::timeout(LIST_WAIT, ask(&mut running, "initialize"))
         .await
         .unwrap_or_else(|_| Err(Error::Claude("Claude Code didn't list its models".into())));
+    let settings = match &listed {
+        Ok(_) => tokio::time::timeout(SETTINGS_WAIT, ask(&mut running, "get_settings"))
+            .await
+            .ok()
+            .and_then(Result::ok),
+        Err(_) => None,
+    };
     running.finish(Duration::ZERO).await;
-    listed
+    let listed = listed?;
+    let models = listed["models"].as_array().map_or(&[][..], Vec::as_slice);
+    let applied = settings
+        .as_ref()
+        .and_then(|settings| settings.pointer("/applied/model")?.as_str());
+    Ok(offered(models, applied))
 }
 
-fn offered(listed: &[Value]) -> Vec<Model> {
+async fn ask(running: &mut Running, subtype: &str) -> Result<Value, Error> {
+    let asked = Uuid::new_v4().to_string();
+    running
+        .write(json!({
+            "type": "control_request",
+            "request_id": asked,
+            "request": {"subtype": subtype},
+        }))
+        .await?;
+    while let Some(line) = running.stdout.next_line().await? {
+        let Ok(mut frame) = serde_json::from_str::<Value>(&line) else { continue };
+        let response = &mut frame["response"];
+        if response["request_id"] == asked.as_str() {
+            return Ok(response["response"].take());
+        }
+    }
+    Err(Error::Claude(format!("Claude Code ended before answering {subtype}")))
+}
+
+fn offered(listed: &[Value], applied: Option<&str>) -> Vec<Model> {
     let default = listed.iter().find(|entry| entry["value"] == "default");
+    let default = default.map(|entry| match applied {
+        Some(applied) if entry["resolvedModel"] != applied => listed
+            .iter()
+            .find(|entry| entry["resolvedModel"] == applied)
+            .cloned()
+            .unwrap_or_else(|| json!({"resolvedModel": applied})),
+        _ => entry.clone(),
+    });
     let newest = |family: &str| {
         let kin = |entry: &&Value| {
             let resolved = entry["resolvedModel"].as_str().unwrap_or_default();
@@ -125,7 +146,7 @@ fn offered(listed: &[Value]) -> Vec<Model> {
         .into_iter()
         .filter_map(|family| Some(model(family, newest(family)?)));
     families
-        .chain(default.map(|entry| model("default", entry)))
+        .chain(default.map(|entry| model("default", &entry)))
         .collect()
 }
 
@@ -1239,7 +1260,7 @@ mod tests {
         let entry =
             |value: &str, resolved: &str| json!({"value": value, "resolvedModel": resolved});
         let named = |listed: &[Value]| -> Vec<(String, String)> {
-            let models = offered(listed).into_iter();
+            let models = offered(listed, None).into_iter();
             models.map(|model| (model.id, model.name)).collect()
         };
         let own = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -1317,5 +1338,26 @@ mod tests {
         let cancel = json!({"type": "control_cancel_request", "request_id": "r1"}).to_string();
         assert_eq!(import.frame(&cancel), Frame::Resolved("r1".into()));
         assert_eq!(import.frame(&cancel), Frame::Other);
+    }
+
+    #[test]
+    fn the_default_is_named_for_the_model_that_will_run() {
+        let listed = [
+            json!({"value": "default", "resolvedModel": "claude-opus-5-6", "description": "O"}),
+            json!({"value": "claude-fable-5-2", "resolvedModel": "claude-fable-5-2",
+                "description": "F"}),
+        ];
+        let default = |applied: Option<&str>| {
+            let model = offered(&listed, applied).pop().unwrap();
+            assert!(model.default);
+            (model.id, model.name, model.description)
+        };
+        let row = |name: &str, description: Option<&str>| {
+            ("default".to_string(), name.to_string(), description.map(str::to_string))
+        };
+        assert_eq!(default(Some("claude-fable-5-2")), row("Default (Fable 5.2)", Some("F")));
+        assert_eq!(default(Some("claude-opus-5-6")), row("Default (Opus 5.6)", Some("O")));
+        assert_eq!(default(Some("claude-sonnet-5-6[1m]")), row("Default (Sonnet 5.6)", None));
+        assert_eq!(default(None), row("Default (Opus 5.6)", Some("O")));
     }
 }
