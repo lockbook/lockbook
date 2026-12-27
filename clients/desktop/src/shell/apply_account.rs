@@ -132,11 +132,12 @@ pub(crate) fn spawn_billing_refresh(app: &mut ShellApp, ctx: &Context) {
     app.billing.refresh_rx = Some(rx);
     app.billing.last_poll = Some(Instant::now());
 
+    let sub_account = super::sub_accounts::is_sub_account(&r.workspace.account.username);
     let core = r.workspace.core.clone();
     let ctx = ctx.clone();
     thread::spawn(move || {
         let usage = core.refresh_usage().ok();
-        let sub_info = core.get_subscription_info().ok();
+        let sub_info = if sub_account { None } else { core.get_subscription_info().ok() };
         let _ = tx.send(BillingRefreshResult { usage, sub_info });
         ctx.request_repaint();
     });

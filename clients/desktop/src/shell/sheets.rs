@@ -83,6 +83,7 @@ pub fn show_modals(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &m
 
     match kind {
         ModalKind::Settings => {
+            super::apply::poll_sub_accounts(app, ctx);
             settings::show(app, ctx, t, queue);
         }
         ModalKind::Delete => {
