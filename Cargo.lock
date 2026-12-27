@@ -1476,6 +1476,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "component-catalog"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-winit",
+ "egui_wgpu_renderer",
+ "lb-ui",
+ "wgpu",
+ "winit",
+ "workspace",
+]
+
+[[package]]
 name = "comrak"
 version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -8,6 +8,7 @@ members = [
     "libs/lb/test_utils",
     "libs/lb/lb-thread",
     "libs/content/lb-ui",
+    "libs/content/component-catalog",
     "libs/content/workspace",
     "libs/content/workspace-ffi",
     "libs/lb-fs",

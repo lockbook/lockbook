@@ -330,6 +330,7 @@ pub fn share_font_system(ctx: &Context, font_system: Arc<Mutex<FontSystem>>) {
     ctx.data_mut(|d| d.insert_temp(Id::NULL, Arc::new(Mutex::new(GlyphonCache::new()))));
 }
 
+pub mod host;
 pub mod pdf;
 pub mod print;
 
