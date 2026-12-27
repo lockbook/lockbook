@@ -2,6 +2,7 @@
 //! Mode preference defaults to system; pin via [`set_mode_preference`].
 
 use egui::{Context, FontDefinitions, Id, Theme as EguiTheme, Vec2};
+use lb_ui::color::{Colors, Contrast, Seed};
 use workspace_rs::theme::palette_v2::{Mode, Palette, Theme, ThemeExt};
 
 use super::chrome::HOVER_ANIM_SECS;
@@ -27,7 +28,7 @@ pub enum ThemeFamily {
     #[default]
     Mnemonic,
     Apple,
-    Darcula,
+    Dracula,
     IntelliJ,
     VsCode,
     Catppuccin,
@@ -37,7 +38,7 @@ impl ThemeFamily {
     pub const ALL: [ThemeFamily; 6] = [
         Self::Mnemonic,
         Self::Apple,
-        Self::Darcula,
+        Self::Dracula,
         Self::IntelliJ,
         Self::VsCode,
         Self::Catppuccin,
@@ -45,6 +46,10 @@ impl ThemeFamily {
 
     /// The family saved under `name`; the default for a name no family has.
     pub fn from_name(name: &str) -> Self {
+        // what Dracula was saved as until it was renamed
+        if name == "darcula" {
+            return Self::Dracula;
+        }
         Self::ALL
             .into_iter()
             .find(|f| f.name() == name)
@@ -56,7 +61,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => "mnemonic",
             Self::Apple => "apple",
-            Self::Darcula => "darcula",
+            Self::Dracula => "dracula",
             Self::IntelliJ => "intellij",
             Self::VsCode => "vscode",
             Self::Catppuccin => "catppuccin",
@@ -68,22 +73,26 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => "Mnemonic",
             Self::Apple => "Apple",
-            Self::Darcula => "Darcula",
+            Self::Dracula => "Dracula",
             Self::IntelliJ => "IntelliJ",
             Self::VsCode => "VS Code",
             Self::Catppuccin => "Catppuccin",
         }
     }
 
-    pub fn build(self, mode: Mode) -> Theme {
+    pub const fn seed(self) -> Seed {
         match self {
-            Self::Mnemonic => Theme::mnemonic(mode),
-            Self::Apple => Theme::apple(mode),
-            Self::Darcula => Theme::darcula(mode),
-            Self::IntelliJ => Theme::intellij(mode),
-            Self::VsCode => Theme::vscode(mode),
-            Self::Catppuccin => Theme::catppuccin(mode),
+            Self::Mnemonic => Seed::MNEMONIC,
+            Self::Apple => Seed::APPLE,
+            Self::Dracula => Seed::DRACULA,
+            Self::IntelliJ => Seed::INTELLIJ,
+            Self::VsCode => Seed::VS_CODE,
+            Self::Catppuccin => Seed::CATPPUCCIN,
         }
+    }
+
+    pub fn build(self, mode: Mode) -> Theme {
+        Theme::from_colors(Colors::derive(self.seed(), mode, Contrast::Standard))
     }
 }
 

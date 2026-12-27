@@ -53,7 +53,7 @@ impl PadContent for NudgeCard<'_> {
             rect,
             Radius::Control.corner(),
             bg,
-            Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+            Stroke::new(STROKE_HAIRLINE, t.hairline()),
             StrokeKind::Inside,
         );
 
@@ -82,7 +82,7 @@ impl PadContent for NudgeCard<'_> {
         let bar_y = y0 + HEADER_H + HEADER_TO_BAR;
         let track = Rect::from_min_max(pos2(x0, bar_y), pos2(x1, bar_y + BAR_H));
         ui.painter()
-            .rect_filled(track, CornerRadius::same(2), t.neutral_bg_tertiary());
+            .rect_filled(track, CornerRadius::same(2), t.track());
         let (frac, bar_color) = if self.has_files {
             (2.0 / 3.0, accent)
         } else {
@@ -180,11 +180,8 @@ impl PadContent for NudgeCard<'_> {
             };
             let fill = interact_fill_response(ui.ctx(), &resp, fills);
             ui.painter().rect_filled(r3_rect, Radius::Sm.corner(), fill);
-            ui.painter().circle_stroke(
-                pos2(x0 + 8.0, r3_cy),
-                6.2,
-                Stroke::new(1.2, t.neutral_bg_tertiary()),
-            );
+            ui.painter()
+                .circle_stroke(pos2(x0 + 8.0, r3_cy), 6.2, Stroke::new(1.2, t.hairline()));
             paint_clipped_label(
                 ui,
                 x0,

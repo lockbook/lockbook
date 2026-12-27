@@ -4977,6 +4977,7 @@ dependencies = [
  "env_logger",
  "image 0.25.10",
  "lb-rs",
+ "lb-ui",
  "libc",
  "log",
  "objc2 0.5.2",

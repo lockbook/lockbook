@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Area, Frame, Id, Order, Sense, vec2};
+use workspace_rs::theme::palette_v2::Palette;
 
 use crate::components::{Radius, Space, Theme, TypeRole, overlay_shadow};
 
@@ -136,7 +137,7 @@ impl ToastHost {
             let a = (fade_in * fade_out).clamp(0.0, 1.0);
 
             let text_color = match it.kind {
-                ToastKind::Error => t.danger(),
+                ToastKind::Error => t.on_raised(Palette::Red),
                 ToastKind::Info => t.neutral_fg(),
             };
             let fill = t.neutral_bg_secondary();

@@ -21,6 +21,7 @@ image = { version = "0.25", default-features = false, features = [
     "ico",
 ] }
 lb = { package = "lb-rs", path = "../../libs/lb/lb-rs", default-features = false }
+lb-ui = { path = "../../libs/content/lb-ui" }
 log = "0.4"
 tracing = "0.1"
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }

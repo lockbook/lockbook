@@ -485,7 +485,7 @@ fn paint_progress_bar(ui: &mut Ui, t: &Theme) {
     let bar = Rect::from_min_size(pos2(start_x, track.top()), vec2(bar_w, h)).intersect(track);
     if bar.width() > 0.0 {
         ui.painter()
-            .rect_filled(bar, Radius::Sm.corner(), t.accent());
+            .rect_filled(bar, Radius::Sm.corner(), t.accent_fill());
     }
 }
 

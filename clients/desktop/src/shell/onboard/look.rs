@@ -68,7 +68,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     let saved_accent = app
         .settings
         .theme_accent
-        .unwrap_or_else(|| app.settings.theme_family.build(t.current).accent_hue);
+        .unwrap_or_else(|| app.settings.theme_family.seed().accent.into());
     let mut hue = HUES.iter().position(|&p| p == saved_accent);
     let font_idx = slots.iter().position(|&s| Some(s) == chosen_slot);
 
@@ -186,7 +186,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
             ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             paint_row_label(ui, t, "Accent", row_h, focus_row == 0);
-            let colors = HUES.map(|p| t.fg().get_color(p));
+            let colors = HUES.map(|p| (t.fill(p), t.on_fill(p)));
             let (resp, hovered) = swatches_with_hover(ui, t, &colors, &mut hue);
             hovered_swatch = hovered;
             if resp.changed() {

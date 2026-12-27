@@ -39,9 +39,9 @@ impl SyncDot {
     /// Mode-aware hue for push / dirty / pull.
     pub fn color(self, t: &Theme) -> Color32 {
         match self {
-            SyncDot::Pushing => t.fg().get_color(Palette::Green),
-            SyncDot::Dirty => t.fg().get_color(Palette::Yellow),
-            SyncDot::Pulling => t.fg().get_color(Palette::Blue),
+            SyncDot::Pushing => t.fill(Palette::Green),
+            SyncDot::Dirty => t.fill(Palette::Yellow),
+            SyncDot::Pulling => t.fill(Palette::Blue),
         }
     }
 }

@@ -109,5 +109,8 @@ mod tests {
         assert_eq!(old.theme_family, ThemeFamily::default());
         let resaved = serde_json::to_string(&old).unwrap();
         assert!(resaved.contains(r#""theme_name":"mnemonic""#), "{resaved}");
+
+        let renamed: Settings = serde_json::from_str(r#"{"theme_name":"darcula"}"#).unwrap();
+        assert_eq!(renamed.theme_family, ThemeFamily::Dracula);
     }
 }

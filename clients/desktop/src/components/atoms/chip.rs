@@ -5,9 +5,7 @@ use egui::{Color32, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use workspace_rs::theme::palette_v2::Palette;
 
 use crate::components::foundation::chrome::{Radius, STROKE_HAIRLINE};
-use crate::components::foundation::color::{
-    CHIP_DISMISS_PRESS, QUIET_PLATE_PRESS, Theme, hue_wash,
-};
+use crate::components::foundation::color::{CHIP_DISMISS_PRESS, QUIET_PLATE_PRESS, Theme};
 use crate::components::foundation::interact::{ControlFills, interact_fill, sense_click};
 use crate::components::foundation::layout::{inset, paint_control_pads};
 use crate::components::foundation::space::Space;
@@ -36,7 +34,7 @@ impl ChipHue {
         match self.palette() {
             // Surface plate (raised vs canvas in both modes); mid border, not full fg.
             None => (t.neutral_bg_secondary(), t.neutral_fg_secondary()),
-            Some(p) => (hue_wash(t, p), t.fg().get_color(p)),
+            Some(p) => t.tint(p),
         }
     }
 }

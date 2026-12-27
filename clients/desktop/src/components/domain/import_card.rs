@@ -178,14 +178,14 @@ impl PadContent for ImportCard<'_> {
             y += Space::Sm.pts();
             let track = Rect::from_min_max(pos2(text_left, y), pos2(rect.right() - p, y + BAR_H));
             let r = BAR_H / 2.0;
-            ui.painter().rect_filled(track, r, t.neutral_bg_tertiary());
+            ui.painter().rect_filled(track, r, t.track());
             let fill = Rect::from_min_size(
                 track.min,
                 vec2(track.width() * self.view.fraction.clamp(0.0, 1.0), BAR_H),
             );
             ui.painter()
                 .with_clip_rect(track)
-                .rect_filled(fill, r, t.accent());
+                .rect_filled(fill, r, t.accent_fill());
             y += BAR_H;
         }
 

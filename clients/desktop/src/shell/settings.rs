@@ -371,7 +371,7 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             Palette::Blue,
             Palette::Magenta,
         ];
-        let colors = HUES.map(|p| t.fg().get_color(p));
+        let colors = HUES.map(|p| (t.fill(p), t.on_fill(p)));
         let mut hue = HUES.iter().position(|&p| p == t.accent_hue);
         form_row(ui, t, "Accent", |ui| {
             if swatches(ui, t, &colors, &mut hue).changed() {

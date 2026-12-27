@@ -73,10 +73,10 @@ impl SyncIndicator {
     fn color(self, t: &Theme) -> egui::Color32 {
         use workspace_rs::theme::palette_v2::Palette;
         match self {
-            Self::Synced | Self::Syncing => t.fg().get_color(Palette::Green),
+            Self::Synced | Self::Syncing => t.fill(Palette::Green),
             Self::Offline => t.neutral_fg_secondary(),
-            Self::OutOfSpace => t.fg().get_color(Palette::Yellow),
-            Self::UpdateRequired | Self::SyncError => t.danger(),
+            Self::OutOfSpace => t.fill(Palette::Yellow),
+            Self::UpdateRequired | Self::SyncError => t.fill(Palette::Red),
         }
     }
 }
@@ -192,10 +192,9 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
 
     if let Some((top, frac)) = layout.track {
         let bar_color = if frac >= BAR_WARN_FRAC {
-            t.fg()
-                .get_color(workspace_rs::theme::palette_v2::Palette::Yellow)
+            t.fill(workspace_rs::theme::palette_v2::Palette::Yellow)
         } else {
-            t.accent()
+            t.accent_fill()
         };
         let br = band(top, BAR_H);
         Spacer::paint_at(ui, V_PAD, band(top + BAR_H, V_PAD.pts()));
@@ -212,7 +211,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             vec2((br.width() - 2.0 * px).max(0.0), BAR_H),
         );
         let r = BAR_H / 2.0; // full capsule
-        ui.painter().rect_filled(track, r, t.neutral_bg_tertiary());
+        ui.painter().rect_filled(track, r, t.track());
         // Clip fill so partial progress keeps capsule ends (no square corners).
         let fill_w = (track.width() * frac).max(0.0);
         let fill = egui::Rect::from_min_size(track.min, vec2(fill_w, track.height()));
@@ -269,7 +268,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 Space::Xs.pts(),
                 egui::text::TextFormat {
                     font_id: TypeRole::Body.font_id(),
-                    color: t.accent(),
+                    color: t.on_raised(t.accent_hue),
                     ..Default::default()
                 },
             );

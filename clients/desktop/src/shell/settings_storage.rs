@@ -48,11 +48,11 @@ struct Inks {
 impl Inks {
     fn new(t: &Theme) -> Self {
         Self {
-            synced: t.accent(),
-            added: t.fg().get_color(Palette::Yellow),
-            freed: t.accent().gamma_multiply(0.3),
-            over: t.danger(),
-            track: t.neutral_bg_tertiary(),
+            synced: t.accent_fill(),
+            added: t.fill(Palette::Yellow),
+            freed: t.accent_fill().gamma_multiply(0.3),
+            over: t.fill(Palette::Red),
+            track: t.track(),
         }
     }
 }
@@ -116,7 +116,7 @@ fn summary(ui: &mut Ui, t: &Theme, inks: &Inks, usage: &UsageMetrics) {
                 } else {
                     format!("{} free", bytes_to_human(cap.exact - usage.local.exact))
                 };
-                let ink = if usage.over_cap() { inks.over } else { t.neutral_fg_secondary() };
+                let ink = if usage.over_cap() { t.danger() } else { t.neutral_fg_secondary() };
                 (format!("of {}", cap.readable), side, ink)
             }
             None => ("used".into(), "Cap not loaded".into(), t.neutral_fg_secondary()),
@@ -327,7 +327,7 @@ fn folders(
                 frac: None,
                 bar: inks.synced,
                 value: bytes_to_human(size.local),
-                delta: delta(t, inks, size),
+                delta: delta(t, size),
                 changed,
                 clickable: true,
             },
@@ -387,7 +387,7 @@ fn kinds(ui: &mut Ui, t: &Theme, inks: &Inks, report: &StorageReport) {
                 frac: Some(row.size.local as f32 / max as f32),
                 bar: inks.synced,
                 value: bytes_to_human(row.size.local),
-                delta: delta(t, inks, row.size),
+                delta: delta(t, row.size),
                 changed,
                 clickable: false,
             },
@@ -467,7 +467,7 @@ fn file_row(
             frac: Some(row.size.local as f32 / max as f32),
             bar: inks.synced,
             value: bytes_to_human(row.size.local),
-            delta: delta(t, inks, row.size),
+            delta: delta(t, row.size),
             changed,
             clickable: true,
         },
@@ -557,7 +557,7 @@ fn usage_row(ui: &mut Ui, t: &Theme, spec: RowSpec) -> Response {
 
     if let Some(frac) = spec.frac {
         let r = ROW_BAR_H / 2.0;
-        painter.rect_filled(bar_rect, r, t.neutral_bg_tertiary());
+        painter.rect_filled(bar_rect, r, t.track());
         let fill_w = (bar_rect.width() * frac.clamp(0.0, 1.0)).max(ROW_BAR_H);
         let fill = Rect::from_min_size(bar_rect.min, vec2(fill_w, ROW_BAR_H));
         painter.rect_filled(fill, r, spec.bar);
@@ -609,10 +609,10 @@ fn more(ui: &mut Ui, t: &Theme, total: usize) {
     }
 }
 
-fn delta(t: &Theme, inks: &Inks, size: Size) -> Option<(String, Color32)> {
+fn delta(t: &Theme, size: Size) -> Option<(String, Color32)> {
     match size.delta() {
         0 => None,
-        d if d > 0 => Some((signed(d), inks.added)),
+        d if d > 0 => Some((signed(d), t.fg().get_color(Palette::Yellow))),
         d => Some((signed(d), t.neutral_fg_secondary())),
     }
 }

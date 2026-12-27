@@ -2,6 +2,8 @@
 
 use egui::{Align, Area, Id, Layout, Order, Rect, Sense, Ui, pos2, vec2};
 
+use workspace_rs::theme::palette_v2::Palette;
+
 use crate::components::{FG_HOVER, STROKE_HAIRLINE, Theme, claim, phosphor, place_at};
 
 use super::block_window_drag;
@@ -74,7 +76,7 @@ fn window_button(
         .animate_bool_with_time(resp.id.with("win_hov"), over, HOVER_ANIM_SECS);
     if hover > 0.0 {
         let wash = if danger {
-            ground.lerp_to_gamma(t.danger(), hover)
+            ground.lerp_to_gamma(t.fill(Palette::Red), hover)
         } else {
             t.wash_toward_neutral_fg(ground, FG_HOVER * hover)
         };
@@ -84,7 +86,7 @@ fn window_button(
     }
     let color = if danger {
         t.neutral_fg_secondary()
-            .lerp_to_gamma(egui::Color32::WHITE, hover)
+            .lerp_to_gamma(t.on_fill(Palette::Red), hover)
     } else {
         t.neutral_fg_secondary()
             .lerp_to_gamma(t.neutral_fg(), hover)

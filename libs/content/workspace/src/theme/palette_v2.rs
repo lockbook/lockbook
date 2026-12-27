@@ -578,130 +578,6 @@ impl Theme {
         theme.dim.black = hex_color!("#101010");
         theme.readable()
     }
-
-    pub fn darcula(current: Mode) -> Self {
-        Self {
-            current,
-            dim: ThemeVariant {
-                black: hex_color!("#1C1B22"),
-                grey: hex_color!("#353745"),
-                white: hex_color!("#FFFFFF"),
-                red: hex_color!("#CB3A2A"),
-                green: hex_color!("#14710A"),
-                yellow: hex_color!("#FFB86C"),
-                blue: hex_color!("#644AC9"),
-                magenta: hex_color!("#A3144D"),
-                cyan: hex_color!("#036A96"),
-            },
-            bright: ThemeVariant {
-                black: hex_color!("#1F1F1F"),
-                white: hex_color!("#FFFBEB"),
-                grey: hex_color!("#CFCFDE"),
-                red: hex_color!("#FF5555"),
-                green: hex_color!("#50FA7B"),
-                yellow: hex_color!("#F1FA8C"),
-                blue: hex_color!("#BD93F9"),
-                magenta: hex_color!("#FF79C6"),
-                cyan: hex_color!("#8BE9FD"),
-            },
-            accent_hue: Palette::Blue,
-            colors: None,
-        }
-        .readable()
-    }
-
-    pub fn intellij(current: Mode) -> Self {
-        Self {
-            current,
-            dim: ThemeVariant {
-                black: hex_color!("#1E1F22"),
-                grey: hex_color!("#2B2D30"),
-                white: hex_color!("#DFE1E5"),
-                red: hex_color!("#DB5860"),
-                green: hex_color!("#59A869"),
-                yellow: hex_color!("#C56823"),
-                blue: hex_color!("#3574F0"),
-                magenta: hex_color!("#871094"),
-                cyan: hex_color!("#00627A"),
-            },
-            bright: ThemeVariant {
-                black: hex_color!("#27282E"),
-                grey: hex_color!("#EBECF0"),
-                white: hex_color!("#FFFFFF"),
-                red: hex_color!("#FF6B68"),
-                green: hex_color!("#A5C261"),
-                yellow: hex_color!("#CC7832"),
-                blue: hex_color!("#6897BB"),
-                magenta: hex_color!("#9876AA"),
-                cyan: hex_color!("#A9B7C6"),
-            },
-            accent_hue: Palette::Blue,
-            colors: None,
-        }
-        .readable()
-    }
-
-    pub fn vscode(current: Mode) -> Self {
-        Self {
-            current,
-            dim: ThemeVariant {
-                black: hex_color!("#1E1E1E"),
-                grey: hex_color!("#333333"),
-                white: hex_color!("#ffffff"),
-                red: hex_color!("#D0372D"),
-                green: hex_color!("#377E22"),
-                yellow: hex_color!("#6F5529"),
-                blue: hex_color!("#0000F5"),
-                magenta: hex_color!("#96261F"),
-                cyan: hex_color!("#3478C6"),
-            },
-            bright: ThemeVariant {
-                black: hex_color!("#000000"),
-                grey: hex_color!("#F3F3F3"),
-                white: hex_color!("#FFFFFF"),
-                red: hex_color!("#D0372D"),
-                green: hex_color!("#6BA456"),
-                yellow: hex_color!("#DCDCAF"),
-                blue: hex_color!("#679BD1"),
-                magenta: hex_color!("#C5947C"),
-                cyan: hex_color!("#3478C6"),
-            },
-            accent_hue: Palette::Cyan,
-            colors: None,
-        }
-        .readable()
-    }
-
-    pub fn catppuccin(current: Mode) -> Self {
-        Self {
-            current,
-            bright: ThemeVariant {
-                black: hex_color!("#4c4f69"),
-                grey: hex_color!("#e6e9ef"),
-                white: hex_color!("#eff1f5"),
-                red: hex_color!("#f38ba8"),
-                green: hex_color!("#a6e3a1"),
-                yellow: hex_color!("#f9e2af"),
-                blue: hex_color!("#89b4fa"),
-                magenta: hex_color!("#eba0ac"),
-                cyan: hex_color!("#94e2d5"),
-            },
-            dim: ThemeVariant {
-                black: hex_color!("#11111b"),
-                grey: hex_color!("#1e1e2e"),
-                white: hex_color!("#cdd6f4"),
-                red: hex_color!("#d20f39"),
-                green: hex_color!("#40a02b"),
-                yellow: hex_color!("#df8e1d"),
-                blue: hex_color!("#1e66f5"),
-                magenta: hex_color!("#e64553"),
-                cyan: hex_color!("#179299"),
-            },
-            accent_hue: Palette::Red,
-            colors: None,
-        }
-        .readable()
-    }
 }
 
 pub trait ThemeExt {
@@ -857,15 +733,7 @@ mod tests {
 
     #[test]
     fn theme_accents_read_on_the_page() {
-        let themes: [fn(Mode) -> Theme; 7] = [
-            Theme::default,
-            Theme::apple,
-            Theme::apple_macos,
-            Theme::darcula,
-            Theme::intellij,
-            Theme::vscode,
-            Theme::catppuccin,
-        ];
+        let themes: [fn(Mode) -> Theme; 3] = [Theme::default, Theme::apple, Theme::apple_macos];
         for make in themes {
             for mode in [Mode::Light, Mode::Dark] {
                 let theme = make(mode);
@@ -888,15 +756,7 @@ mod tests {
     /// second pass leaves the theme as it is.
     #[test]
     fn theme_accents_stay_under_the_chroma_cap() {
-        let themes: [fn(Mode) -> Theme; 7] = [
-            Theme::default,
-            Theme::apple,
-            Theme::apple_macos,
-            Theme::darcula,
-            Theme::intellij,
-            Theme::vscode,
-            Theme::catppuccin,
-        ];
+        let themes: [fn(Mode) -> Theme; 3] = [Theme::default, Theme::apple, Theme::apple_macos];
         for make in themes {
             for mode in [Mode::Light, Mode::Dark] {
                 let theme = make(mode);

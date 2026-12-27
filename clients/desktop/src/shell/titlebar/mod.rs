@@ -403,7 +403,7 @@ fn paint_badge(ui: &egui::Ui, t: &Theme, hit: Rect, icon: &'static str, plate: e
         .translate((hit.center() - g.size() / 2.0).to_vec2());
     let c = ink.right_top();
     painter.circle_filled(c, R + RING, plate);
-    painter.circle_filled(c, R, t.accent());
+    painter.circle_filled(c, R, t.accent_fill());
 }
 
 #[cfg(not(target_os = "macos"))]

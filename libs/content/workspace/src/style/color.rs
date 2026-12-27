@@ -1,6 +1,5 @@
-//! Wash amounts and chromatic plates on top of workspace [`Theme`].
+//! Wash amounts on top of workspace [`Theme`].
 
-use crate::theme::palette_v2::{Mode, Palette};
 use egui::Color32;
 
 pub use crate::theme::palette_v2::{Theme, ThemeExt};
@@ -21,34 +20,6 @@ pub const BG_PRESS: f32 = 0.24;
 pub const CHIP_DISMISS_PRESS: f32 = 0.30;
 /// Field/picker edge: neutral → neutral_fg when open/focused (× anim t).
 pub const STROKE_EMPHASIS: f32 = 0.40;
-
-/// Soft chromatic plate (~mnemonic 100 light / 900 dark) from the mode-near pole.
-pub fn hue_wash(theme: &Theme, p: Palette) -> Color32 {
-    hue_wash_from_poles(theme.current, theme.bright.get_color(p), theme.dim.get_color(p))
-}
-
-// Soft plate: mode-near pole → OKLCH reshape toward soft stops (~mnemonic 100 / 900).
-// Light parent = bright; dark parent = dim.
-const WASH_LIGHT_L_TARGET: f32 = 0.92;
-const WASH_LIGHT_L_BLEND: f32 = 0.55; // L' = L + (target − L) × blend
-const WASH_LIGHT_C: f32 = 0.62; // fraction of parent C (~step 100 / 200)
-const WASH_DARK_L: f32 = 0.55;
-const WASH_DARK_C: f32 = 0.75;
-const WASH_ACHROMATIC_C: f32 = 0.02;
-
-fn hue_wash_from_poles(mode: Mode, bright: Color32, dim: Color32) -> Color32 {
-    let parent = match mode {
-        Mode::Light => bright,
-        Mode::Dark => dim,
-    };
-    let (l, c, h) = srgb_to_oklch(parent);
-    let c_src = if c < WASH_ACHROMATIC_C { 0.0 } else { c };
-    let (l2, c2) = match mode {
-        Mode::Light => (l + (WASH_LIGHT_L_TARGET - l) * WASH_LIGHT_L_BLEND, c_src * WASH_LIGHT_C),
-        Mode::Dark => (l * WASH_DARK_L, c_src * WASH_DARK_C),
-    };
-    oklch_to_srgb(l2, c2, h)
-}
 
 // OKLCH ↔ sRGB (Björn Ottosson), gamut clamped.
 
@@ -114,18 +85,4 @@ pub(crate) fn oklch_to_srgb(l: f32, c: f32, h_deg: f32) -> Color32 {
             .round()
             .clamp(0.0, 255.0) as u8,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::palette_v2::Mode;
-
-    #[test]
-    fn hue_wash_differs_from_poles() {
-        let t = Theme::default(Mode::Light);
-        let washed = hue_wash(&t, Palette::Blue);
-        assert_ne!(washed, t.bright.get_color(Palette::Blue));
-        assert_ne!(washed, t.dim.get_color(Palette::Blue));
-    }
 }

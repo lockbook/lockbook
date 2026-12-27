@@ -98,7 +98,7 @@ pub fn toggle(ui: &mut Ui, t: &Theme, on: &mut bool) -> Response {
     );
 
     let off_track = t.neutral();
-    let on_track = t.accent();
+    let on_track = t.accent_fill();
     let track = off_track.lerp_to_gamma(on_track, anim);
 
     let radius = rect.height() / 2.0;
@@ -108,8 +108,9 @@ pub fn toggle(ui: &mut Ui, t: &Theme, on: &mut bool) -> Response {
     let inset = Space::Xxs.pts();
     let x = rect.left() + inset + (rect.width() - kn - inset * 2.0) * anim;
     let knob = Rect::from_min_size(pos2(x, rect.top() + inset), vec2(kn, kn));
+    let knob_fill = t.neutral_bg().lerp_to_gamma(t.on_accent_fill(), anim);
     ui.painter()
-        .circle_filled(knob.center(), kn / 2.0, t.neutral_bg());
+        .circle_filled(knob.center(), kn / 2.0, knob_fill);
     ui.painter().circle_stroke(
         knob.center(),
         kn / 2.0,
@@ -348,7 +349,7 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
     );
     let ground = t.neutral_bg();
     let fill = if *on {
-        t.accent()
+        t.accent_fill()
     } else if over {
         t.wash_toward_neutral_fg(ground, FG_HOVER)
     } else {
@@ -358,14 +359,14 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
         box_rect,
         Radius::Sm.corner(),
         fill,
-        Stroke::new(STROKE_HAIRLINE, if *on { t.accent() } else { t.neutral() }),
+        Stroke::new(STROKE_HAIRLINE, if *on { t.accent_fill() } else { t.neutral() }),
         egui::StrokeKind::Inside,
     );
     if *on {
         let ig = ui.painter().layout_no_wrap(
             phosphor::CHECK.into(),
             phosphor_ui_font_id(),
-            t.neutral_bg(),
+            t.on_accent_fill(),
         );
         ui.painter().galley(
             egui::pos2(
@@ -373,7 +374,7 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
                 box_rect.center().y - ig.size().y / 2.0,
             ),
             ig,
-            t.neutral_bg(),
+            t.on_accent_fill(),
         );
     }
     ui.painter()

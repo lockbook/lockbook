@@ -17,17 +17,18 @@ pub fn swatches_width(n: usize) -> f32 {
     n as f32 * DOT.pts() + n.saturating_sub(1) as f32 * GAP.pts()
 }
 
-/// One dot per color; `selected` is the index of the chosen one, if any.
+/// One dot per color, given with the color of its mark when chosen; `selected`
+/// is the index of the chosen one, if any.
 /// Marks the response `.changed()` when `selected` updates.
 pub fn swatches(
-    ui: &mut Ui, t: &Theme, colors: &[Color32], selected: &mut Option<usize>,
+    ui: &mut Ui, t: &Theme, colors: &[(Color32, Color32)], selected: &mut Option<usize>,
 ) -> Response {
     swatches_with_hover(ui, t, colors, selected).0
 }
 
 /// Like [`swatches`], also returning the index of the currently hovered dot (if any).
 pub fn swatches_with_hover(
-    ui: &mut Ui, t: &Theme, colors: &[Color32], selected: &mut Option<usize>,
+    ui: &mut Ui, t: &Theme, colors: &[(Color32, Color32)], selected: &mut Option<usize>,
 ) -> (Response, Option<usize>) {
     let (row, mut resp) =
         ui.allocate_exact_size(vec2(swatches_width(colors.len()), control_height()), sense_click());
@@ -53,7 +54,7 @@ pub fn swatches_with_hover(
         }
     }
 
-    for (i, &color) in colors.iter().enumerate() {
+    for (i, &(color, mark)) in colors.iter().enumerate() {
         let wash = match pointer == Some(i) {
             true if resp.is_pointer_button_down_on() => FG_PRESS,
             true => FG_HOVER,
@@ -63,8 +64,7 @@ pub fn swatches_with_hover(
         ui.painter()
             .circle_filled(center, DOT.pts() / 2.0, t.wash_toward_neutral_fg(color, wash));
         if Some(i) == *selected {
-            ui.painter()
-                .circle_filled(center, MARK.pts() / 2.0, t.neutral_bg());
+            ui.painter().circle_filled(center, MARK.pts() / 2.0, mark);
         }
     }
     (resp, pointer)
