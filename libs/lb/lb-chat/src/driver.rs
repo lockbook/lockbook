@@ -264,6 +264,7 @@ impl<'a> Worker<'a> {
             model: model.clone(),
             effort: effort.clone(),
             permission: None,
+            service_tier: None,
             from: None,
         })?;
         self.queue.push_back(Queued { turn, prompt, model, effort });

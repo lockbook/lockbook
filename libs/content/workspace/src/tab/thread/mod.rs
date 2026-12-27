@@ -2,11 +2,12 @@
 //! on the device that began it; on any other, the tab reads it and offers a fork to continue from.
 //! Lockbook's own agent runs wherever a message is sent from.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use egui::{Id, Pos2, Rect};
 use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
+use lb_rs::blocking::Lb;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
 use lb_thread::{
@@ -28,7 +30,7 @@ use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdLabel, MdRender};
 use crate::widgets::image_cache::ImageCache;
-use crate::workspace::{ThreadPrefs, WsPersistentStore};
+use crate::workspace::WsPersistentStore;
 
 pub mod supervisor;
 #[cfg(test)]
@@ -47,6 +49,20 @@ const ANSWER_IMAGE: f32 = 480.0;
 const SHOT_IMAGE: f32 = 260.0;
 const ACCESS: &str = "access";
 
+/// How a thread's turns run on this device.
+#[derive(Clone, Default, PartialEq)]
+struct ThreadPrefs {
+    /// The folder turns work in: this device's checkout of the project.
+    dir: Option<PathBuf>,
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    /// Codex speed override. None inherits the native thread's setting.
+    service_tier: Option<String>,
+    /// The agent's permission mode.
+    permission: Option<String>,
+}
+
 pub struct Thread {
     pub id: Uuid,
     pub salt: Id,
@@ -55,7 +71,7 @@ pub struct Thread {
     pub user_scrolled: bool,
 
     ctx: egui::Context,
-    core: lb_rs::blocking::Lb,
+    core: Lb,
     files: Arc<RwLock<FileCache>>,
     images: ImageCache,
     persistence: WsPersistentStore,
@@ -111,6 +127,7 @@ pub struct Thread {
     detent: Option<f32>,
     bookmarks: Vec<Uuid>,
     prefs: ThreadPrefs,
+    inheriting: Option<Receiver<Option<ThreadPrefs>>>,
     run: Option<Run>,
     threads: Threads,
     recovering: Option<Receiver<Vec<Line>>>,
@@ -292,6 +309,38 @@ impl SigningIn {
     }
 }
 
+fn handed(fork: Uuid) -> Id {
+    Id::unique(("thread_fork_prefs", fork))
+}
+
+fn last_used(thread: &Buffer, me: &str) -> Option<ThreadPrefs> {
+    let session = thread.session().filter(|session| session.by == me)?;
+    let turns = thread.turns();
+    let sent = turns
+        .iter()
+        .rfind(|turn| turn.from.is_none() && turn.start.by == me)?;
+    Some(ThreadPrefs {
+        dir: Some(PathBuf::from(session.cwd)).filter(|dir| dir.is_dir()),
+        harness: Agent::named(session.harness)?.pref(),
+        model: sent.model.map(str::to_string),
+        effort: sent.effort.map(str::to_string),
+        service_tier: sent.service_tier.map(str::to_string),
+        permission: sent.permission.map(str::to_string),
+    })
+}
+
+fn inherited(lb: &Lb, me: &str, id: Uuid) -> Option<ThreadPrefs> {
+    let folder = lb.get_file_by_id(id).ok()?.parent;
+    let mut threads = lb.get_children(&folder).ok()?;
+    threads.retain(|file| {
+        file.id != id && file.name.ends_with(".thread") && file.last_modified_by == me
+    });
+    threads.sort_by_key(|file| Reverse(file.last_modified));
+    threads
+        .iter()
+        .find_map(|file| last_used(&Buffer::new(&lb.read_document(file.id).ok()?), me))
+}
+
 fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     let got = waiting.as_ref()?.try_recv();
     if !matches!(got, Err(TryRecvError::Empty)) {
@@ -310,6 +359,7 @@ fn wire(
     renderer.image_cap = Some(cap);
 }
 
+const INHERIT_WAIT: Duration = Duration::from_secs(1);
 const COMPOSER_TEXT_SIZE: f32 = 15.0;
 
 type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
@@ -387,7 +437,8 @@ impl Thread {
             seek: None,
             detent: None,
             bookmarks: res.persistence.get_thread_bookmarks(id),
-            prefs: res.persistence.get_thread_prefs(id),
+            prefs: ThreadPrefs::default(),
+            inheriting: None,
             run,
             threads,
             recovering: None,
@@ -405,9 +456,36 @@ impl Thread {
             });
             (fork.thread, name)
         });
+        thread.inherit();
         thread.rebuild();
         thread.recover();
         thread
+    }
+
+    fn inherit(&mut self) {
+        if self.embedded {
+            return;
+        }
+        let handed = self.ctx.data_mut(|d| d.remove_temp(handed(self.id)));
+        match handed.or_else(|| last_used(&self.buffer, &self.me)) {
+            Some(prefs) => self.prefs = prefs,
+            None => {
+                let (lb, me, id) = (self.core.clone(), self.me.clone(), self.id);
+                self.inheriting = Some(spawn(&self.ctx, move || inherited(&lb, &me, id)));
+            }
+        }
+    }
+
+    fn poll_inherited(&mut self, wait: Duration) {
+        let Some(inheriting) = &self.inheriting else { return };
+        let inherited = match inheriting.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) if wait.is_zero() => return,
+            inherited => inherited.ok().flatten(),
+        };
+        self.inheriting = None;
+        if let Some(prefs) = inherited {
+            self.prefs = prefs;
+        }
     }
 
     /// Takes a newer version of the document, keeping lines of this device's that it lacks yet.
@@ -562,6 +640,7 @@ impl Thread {
         }
         self.error = None;
         self.updated = None;
+        self.poll_inherited(INHERIT_WAIT);
         if !self.lockbook() {
             if self.prefs.dir.is_none() && self.buffer.session().is_none() {
                 if let Some(dir) = scratch_dir_path() {
@@ -1397,11 +1476,11 @@ impl Thread {
         }
         self.error = None;
         let (lb, id, device) = (self.core.async_lb().clone(), self.id, self.device.clone());
-        let mut persistence = self.persistence.clone();
+        let ctx = self.ctx.clone();
         let fork = move || {
             let forked = block_on(lb_thread::fork_through(&lb, id, &device, through))?;
             if let Some(prefs) = prefs {
-                persistence.set_thread_prefs(forked, &prefs);
+                ctx.data_mut(|d| d.insert_temp(handed(forked), prefs));
             }
             Ok(forked)
         };
@@ -1476,8 +1555,8 @@ impl Thread {
     }
 
     fn set_prefs(&mut self, mut prefs: ThreadPrefs) {
+        self.inheriting = None;
         self.check_speed(&mut prefs);
-        self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
     }
 

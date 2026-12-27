@@ -21,6 +21,7 @@ fn ask(turn: Uuid, prompt: &str) -> Body {
         model: None,
         effort: None,
         permission: None,
+        service_tier: None,
         from: None,
     }
 }
@@ -1395,12 +1396,12 @@ fn open_codex() -> Option<(TestWs, Uuid)> {
 
 #[test]
 fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
-    let Some((mut t, id)) = open_codex() else { return };
+    let Some((mut t, _)) = open_codex() else { return };
     let a = thread(&mut t);
     a.prefs.service_tier = Some("priority".into());
     assert!(a.codex_models.is_empty());
     a.set_prefs(ThreadPrefs { effort: Some("high".into()), ..a.settings() });
-    assert_eq!(a.persistence.get_thread_prefs(id).service_tier.as_deref(), Some("priority"));
+    assert_eq!(a.prefs.service_tier.as_deref(), Some("priority"));
     a.send("settings".into());
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority high");
@@ -1435,7 +1436,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
             .expect("model menu is open")
             .width()
     };
-    let Some((mut t, id)) = open_codex() else { return };
+    let Some((mut t, _)) = open_codex() else { return };
     until(&mut t, "codex's models are listed", |a| !a.codex_models.is_empty());
     let a = thread(&mut t);
     a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
@@ -1445,7 +1446,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
         effort: Some("persistent".into()),
         ..a.settings()
     });
-    let saved = thread(&mut t).persistence.get_thread_prefs(id);
+    let saved = thread(&mut t).prefs.clone();
     assert_eq!(saved.service_tier.as_deref(), Some("priority"));
     assert_eq!(saved.effort.as_deref(), Some("persistent"));
     thread(&mut t).send("settings".into());
@@ -1480,14 +1481,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
         (ultrafast, "ultrafast"),
     ] {
         click(&mut t, at);
-        assert_eq!(
-            thread(&mut t)
-                .persistence
-                .get_thread_prefs(id)
-                .service_tier
-                .as_deref(),
-            Some(speed)
-        );
+        assert_eq!(thread(&mut t).prefs.service_tier.as_deref(), Some(speed));
     }
     thread(&mut t).send("settings".into());
     until(&mut t, "the Ultrafast turn ends", |a| all_ended(a, 2));
@@ -1495,7 +1489,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
 
     let other = label(&mut t, "GPT-Fake-2").expect("second model");
     click(&mut t, other);
-    let saved = thread(&mut t).persistence.get_thread_prefs(id);
+    let saved = thread(&mut t).prefs.clone();
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
     assert!(label(&mut t, LIGHTNING).is_some());
@@ -1784,4 +1778,98 @@ fn a_chosen_model_is_never_shown_as_the_default() {
     assert_eq!(models, offered());
     assert_eq!(view::chosen_row(&mut models, "claude-opus-5-5".into()), "claude-opus-5-5");
     assert_eq!(models[0], ("Opus 5.5".to_string(), Some("claude-opus-5-5".to_string())));
+}
+
+fn used(t: &TestWs, by: &str, dir: &std::path::Path, model: &str) -> String {
+    let device = lb_thread::device_name();
+    let by = if by.is_empty() { t.ws.account.username.clone() } else { by.to_string() };
+    let line =
+        |body| Line { id: Uuid::new_v4(), ts: 1, by: by.clone(), device: device.clone(), body };
+    let (turn, cwd) = (Uuid::new_v4(), dir.to_str().unwrap().to_string());
+    let mut buffer = Buffer::default();
+    buffer.push(line(Body::Start {
+        turn,
+        prompt: "hi".into(),
+        checkout: None,
+        model: Some(model.into()),
+        effort: Some("high".into()),
+        permission: Some("full-access".into()),
+        service_tier: Some("priority".into()),
+        from: None,
+    }));
+    buffer.push(line(Body::Session { harness: "codex".into(), native: "n".into(), cwd }));
+    buffer.push(line(Body::End { turn, outcome: Outcome::Done, detail: None }));
+    String::from_utf8(buffer.serialize()).unwrap()
+}
+
+fn settled(t: &mut TestWs, id: Uuid) -> ThreadPrefs {
+    t.ws.open_file(id, true, true);
+    until(t, "its settings are found", |thread| thread.id == id && thread.inheriting.is_none());
+    thread(t).prefs.clone()
+}
+
+#[test]
+fn a_new_thread_starts_with_the_settings_last_used_in_its_folder() {
+    let mut t = TestWs::new();
+    let dir = std::env::temp_dir();
+    let pause = || std::thread::sleep(Duration::from_millis(3));
+
+    let first = t.doc("first.thread", "");
+    assert!(settled(&mut t, first) == ThreadPrefs::default());
+
+    let old = used(&t, "", &dir, "old");
+    t.doc("old.thread", &old);
+    pause();
+    let mine = used(&t, "", &dir, "mine");
+    t.doc("mine.thread", &mine);
+    pause();
+    let theirs = used(&t, "travis", &dir, "theirs");
+    t.doc("theirs.thread", &theirs);
+    t.doc("unsent.thread", "");
+    let root = t.ws.core.get_root().unwrap().id;
+    let kind = lb_rs::model::file_metadata::FileType::Folder;
+    let away = t.ws.core.create_file("away", &root, kind).unwrap().id;
+    let kind = lb_rs::model::file_metadata::FileType::Document;
+    let other =
+        t.ws.core
+            .create_file("other.thread", &away, kind)
+            .unwrap()
+            .id;
+    pause();
+    let elsewhere = used(&t, "", &dir, "elsewhere");
+    t.ws.core
+        .write_document(other, elsewhere.as_bytes())
+        .unwrap();
+
+    let id = t.doc("new.thread", "");
+    let inherited = ThreadPrefs {
+        dir: Some(dir.clone()),
+        harness: Some("codex".into()),
+        model: Some("mine".into()),
+        effort: Some("high".into()),
+        service_tier: Some("priority".into()),
+        permission: Some("full-access".into()),
+    };
+    assert!(settled(&mut t, id) == inherited);
+
+    let gone = used(&t, "", &dir.join("gone"), "gone");
+    let gone = t.doc("gone.thread", &gone);
+    let own = settled(&mut t, gone);
+    assert_eq!((own.model.as_deref(), own.dir), (Some("gone"), None));
+}
+
+#[test]
+fn what_is_picked_before_the_settings_are_found_stays() {
+    let mut t = TestWs::new();
+    let mine = used(&t, "", &std::env::temp_dir(), "mine");
+    t.doc("mine.thread", &mine);
+    let id = t.doc("new.thread", "");
+    settled(&mut t, id);
+    let a = thread(&mut t);
+    let (tx, rx) = channel();
+    a.inheriting = Some(rx);
+    a.set_prefs(ThreadPrefs { model: Some("picked".into()), ..Default::default() });
+    let _ = tx.send(Some(ThreadPrefs::default()));
+    t.frame();
+    assert_eq!(thread(&mut t).prefs.model.as_deref(), Some("picked"));
 }

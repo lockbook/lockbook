@@ -413,6 +413,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             permission: settings.permission_mode,
+            service_tier: service_tier.clone(),
             from: None,
         };
         if let Some(why) = failed {
@@ -917,6 +918,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             model: self.spawned.model.clone(),
             effort: self.spawned.effort.clone(),
             permission: self.spawned.permission_mode.clone(),
+            service_tier: None,
             from: Some(Origin::Task),
         })
         .await
