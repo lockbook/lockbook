@@ -1,0 +1,12 @@
+[package]
+name = "lb-ui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "lb_ui"
+
+[dependencies]
+egui = "0.37.0"
+serde = { version = "1.0.171", features = ["derive"] }

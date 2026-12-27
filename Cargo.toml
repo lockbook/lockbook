@@ -7,6 +7,7 @@ members = [
     "libs/lb/lb-chat",
     "libs/lb/test_utils",
     "libs/lb/lb-thread",
+    "libs/content/lb-ui",
     "libs/content/workspace",
     "libs/content/workspace-ffi",
     "libs/lb-fs",

@@ -4779,6 +4779,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "serde",
+]
+
+[[package]]
 name = "lbdev"
 version = "26.12.21"
 dependencies = [
