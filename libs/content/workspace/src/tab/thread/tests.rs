@@ -1396,19 +1396,12 @@ fn open_codex() -> Option<(TestWs, Uuid)> {
 
 #[test]
 fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
-    let Some((mut t, id)) = open_codex() else { return };
+    let Some((mut t, _)) = open_codex() else { return };
     let a = thread(&mut t);
     a.prefs.service_tier = Some("priority".into());
     assert!(a.codex_models.is_empty());
     a.set_prefs(ThreadPrefs { effort: Some("high".into()), ..a.settings() });
-    assert_eq!(
-        a.persistence
-            .get_thread_prefs(id)
-            .unwrap()
-            .service_tier
-            .as_deref(),
-        Some("priority")
-    );
+    assert_eq!(a.prefs.service_tier.as_deref(), Some("priority"));
     a.send("settings".into());
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority high");
@@ -1443,7 +1436,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
             .expect("model menu is open")
             .width()
     };
-    let Some((mut t, id)) = open_codex() else { return };
+    let Some((mut t, _)) = open_codex() else { return };
     until(&mut t, "codex's models are listed", |a| !a.codex_models.is_empty());
     let a = thread(&mut t);
     a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
@@ -1453,7 +1446,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
         effort: Some("persistent".into()),
         ..a.settings()
     });
-    let saved = thread(&mut t).persistence.get_thread_prefs(id).unwrap();
+    let saved = thread(&mut t).prefs.clone();
     assert_eq!(saved.service_tier.as_deref(), Some("priority"));
     assert_eq!(saved.effort.as_deref(), Some("persistent"));
     thread(&mut t).send("settings".into());
@@ -1488,15 +1481,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
         (ultrafast, "ultrafast"),
     ] {
         click(&mut t, at);
-        assert_eq!(
-            thread(&mut t)
-                .persistence
-                .get_thread_prefs(id)
-                .unwrap()
-                .service_tier
-                .as_deref(),
-            Some(speed)
-        );
+        assert_eq!(thread(&mut t).prefs.service_tier.as_deref(), Some(speed));
     }
     thread(&mut t).send("settings".into());
     until(&mut t, "the Ultrafast turn ends", |a| all_ended(a, 2));
@@ -1504,7 +1489,7 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
 
     let other = label(&mut t, "GPT-Fake-2").expect("second model");
     click(&mut t, other);
-    let saved = thread(&mut t).persistence.get_thread_prefs(id).unwrap();
+    let saved = thread(&mut t).prefs.clone();
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
     assert!(label(&mut t, LIGHTNING).is_some());
@@ -1887,13 +1872,4 @@ fn what_is_picked_before_the_settings_are_found_stays() {
     let _ = tx.send(Some(ThreadPrefs::default()));
     t.frame();
     assert_eq!(thread(&mut t).prefs.model.as_deref(), Some("picked"));
-    assert_eq!(
-        thread(&mut t)
-            .persistence
-            .get_thread_prefs(id)
-            .unwrap()
-            .model
-            .as_deref(),
-        Some("picked")
-    );
 }

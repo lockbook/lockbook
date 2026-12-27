@@ -30,7 +30,7 @@ use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdLabel, MdRender};
 use crate::widgets::image_cache::ImageCache;
-use crate::workspace::{ThreadPrefs, WsPersistentStore};
+use crate::workspace::WsPersistentStore;
 
 pub mod supervisor;
 #[cfg(test)]
@@ -48,6 +48,20 @@ const PROMPT_IMAGE: f32 = 260.0;
 const ANSWER_IMAGE: f32 = 480.0;
 const SHOT_IMAGE: f32 = 260.0;
 const ACCESS: &str = "access";
+
+/// How a thread's turns run on this device.
+#[derive(Clone, Default, PartialEq)]
+struct ThreadPrefs {
+    /// The folder turns work in: this device's checkout of the project.
+    dir: Option<PathBuf>,
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    /// Codex speed override. None inherits the native thread's setting.
+    service_tier: Option<String>,
+    /// The agent's permission mode.
+    permission: Option<String>,
+}
 
 pub struct Thread {
     pub id: Uuid,
@@ -295,6 +309,10 @@ impl SigningIn {
     }
 }
 
+fn handed(fork: Uuid) -> Id {
+    Id::unique(("thread_fork_prefs", fork))
+}
+
 fn last_used(thread: &Buffer, me: &str) -> Option<ThreadPrefs> {
     let session = thread.session().filter(|session| session.by == me)?;
     let turns = thread.turns();
@@ -445,10 +463,12 @@ impl Thread {
     }
 
     fn inherit(&mut self) {
-        let kept = self.persistence.get_thread_prefs(self.id);
-        match kept.or_else(|| last_used(&self.buffer, &self.me)) {
+        if self.embedded {
+            return;
+        }
+        let handed = self.ctx.data_mut(|d| d.remove_temp(handed(self.id)));
+        match handed.or_else(|| last_used(&self.buffer, &self.me)) {
             Some(prefs) => self.prefs = prefs,
-            None if self.embedded => {}
             None => {
                 let (lb, me, id) = (self.core.clone(), self.me.clone(), self.id);
                 self.inheriting = Some(spawn(&self.ctx, move || inherited(&lb, &me, id)));
@@ -1456,11 +1476,11 @@ impl Thread {
         }
         self.error = None;
         let (lb, id, device) = (self.core.async_lb().clone(), self.id, self.device.clone());
-        let mut persistence = self.persistence.clone();
+        let ctx = self.ctx.clone();
         let fork = move || {
             let forked = block_on(lb_thread::fork_through(&lb, id, &device, through))?;
             if let Some(prefs) = prefs {
-                persistence.set_thread_prefs(forked, &prefs);
+                ctx.data_mut(|d| d.insert_temp(handed(forked), prefs));
             }
             Ok(forked)
         };
@@ -1537,7 +1557,6 @@ impl Thread {
     fn set_prefs(&mut self, mut prefs: ThreadPrefs) {
         self.inheriting = None;
         self.check_speed(&mut prefs);
-        self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
     }
 

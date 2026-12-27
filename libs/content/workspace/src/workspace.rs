@@ -2291,9 +2291,6 @@ pub struct WsPresistentData {
     /// Pending share roots as of the last time Shared with me was shown.
     #[serde(default)]
     seen_pending_shares: Vec<Uuid>,
-    /// How each thread's turns run on this device.
-    #[serde(default)]
-    threads: HashMap<Uuid, ThreadPrefs>,
     #[serde(default)]
     unseen_threads: Vec<Uuid>,
     #[serde(default)]
@@ -2311,21 +2308,6 @@ pub enum ThreadBadge {
     None,
     Running,
     Unseen,
-}
-
-/// How a thread's turns run on this device.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ThreadPrefs {
-    /// The folder turns work in: this device's checkout of the project.
-    pub dir: Option<PathBuf>,
-    pub harness: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    /// Codex speed override. None inherits the native thread's setting.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
-    /// The agent's permission mode.
-    pub permission: Option<String>,
 }
 
 fn default_column_width() -> f32 {
@@ -2374,7 +2356,6 @@ impl Default for WsPresistentData {
             spell_check: true,
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
-            threads: HashMap::default(),
             unseen_threads: Vec::new(),
             thread_bookmarks: HashMap::new(),
             model_efforts: HashMap::new(),
@@ -2647,11 +2628,6 @@ impl WsPersistentStore {
         device
     }
 
-    pub fn get_thread_prefs(&self, thread: Uuid) -> Option<ThreadPrefs> {
-        let data = self.data.read().unwrap();
-        data.threads.get(&thread).cloned()
-    }
-
     pub fn get_model_effort(&self, key: &str) -> Option<String> {
         let data = self.data.read().unwrap();
         data.model_efforts.get(key).cloned()
@@ -2675,16 +2651,6 @@ impl WsPersistentStore {
         if changed {
             self.write_to_file();
         }
-    }
-
-    pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {
-        let mut data = self.data.write().unwrap();
-        if data.threads.get(&thread) == Some(prefs) {
-            return;
-        }
-        data.threads.insert(thread, prefs.clone());
-        drop(data);
-        self.write_to_file();
     }
 
     pub fn get_column_width(&self) -> f32 {
