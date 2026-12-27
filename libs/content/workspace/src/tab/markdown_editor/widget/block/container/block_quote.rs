@@ -49,15 +49,6 @@ impl<'ast> MdRender {
         let annotation_size = Vec2 { x: self.layout.indent, y: height };
         let annotation_space = Rect::from_min_size(top_left, annotation_size);
 
-        // when revealed, the raw `>` prefix occupies this column instead
-        if !self.reveal(node) {
-            ui.painter().vline(
-                annotation_space.center().x,
-                annotation_space.y_range(),
-                Stroke::new(3_f32, self.ctx.get_lb_theme().neutral_bg_tertiary()),
-            );
-        }
-
         top_left.x += annotation_space.width();
         let width = self.width(node);
         let row_height = self.layout.row_height;
@@ -86,6 +77,16 @@ impl<'ast> MdRender {
                 self.show_block_line_prefixes(ui, node, line, top_left, row_height);
                 top_left.y += h;
             }
+        }
+
+        // The bar, over the selection's highlight on its column. When
+        // revealed, the raw `>` prefix occupies this column instead.
+        if !self.reveal(node) {
+            ui.painter().vline(
+                annotation_space.center().x,
+                annotation_space.y_range(),
+                Stroke::new(3_f32, self.ctx.get_lb_theme().neutral_bg_tertiary()),
+            );
         }
     }
 

@@ -7,8 +7,9 @@
 use egui::{Color32, Event, MouseWheelSource, Pos2, Rangef, Rect, TouchPhase, Ui, Vec2};
 use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
 
-use crate::style::{EDGE_FADE, overlay_scroll};
+use crate::style::{EDGE_FADE, overlay_scroll, paint_fade};
 use crate::tab::markdown_editor::{MdEdit, MdRender};
+use crate::theme::palette_v2::ThemeExt as _;
 use crate::widgets::affine_scroll::{COAST_DECAY_PER_SEC, COAST_STOP};
 
 /// How near a scrolled block's edge a drag pans it: a fingertip, Apple's
@@ -79,6 +80,7 @@ impl MdRender {
         self.row_scrollers.clear();
         self.code_line_clips.clear();
         self.edge_fades.clear();
+        self.selected_rects.clear();
         self.copy_buttons.clear();
     }
 
@@ -198,6 +200,44 @@ impl MdRender {
         overlay_scroll::scroller_bar_x(ui, id, rect, content, &mut offset, row_scroll.quiet);
         if offset != row_scroll.offset {
             (row_scroll.offset, row_scroll.velocity) = (offset, 0.0);
+        }
+    }
+
+    /// Paints the fades over the text: into the selection where it shows,
+    /// which goes on to the edge, and into each fade's own color elsewhere.
+    pub fn paint_edge_fades(&mut self, ui: &Ui) {
+        let selection = self.ctx.get_lb_theme().selection();
+        let selected = std::mem::take(&mut self.selected_rects);
+        for (rect, left, right) in std::mem::take(&mut self.edge_fades) {
+            let paint = |part: Rect, left, right| {
+                let painter = ui.painter().with_clip_rect(part.intersect(ui.clip_rect()));
+                paint_fade(&painter, rect, left, right, false);
+            };
+            let into_selection = |color| {
+                if color == Color32::TRANSPARENT { color } else { selection }
+            };
+            let mut rest = vec![rect];
+            for selected in &selected {
+                for part in std::mem::take(&mut rest) {
+                    let taken = part.intersect(*selected);
+                    if !taken.is_positive() {
+                        rest.push(part);
+                        continue;
+                    }
+                    paint(taken, into_selection(left), into_selection(right));
+                    let beside = part.with_min_y(taken.top()).with_max_y(taken.bottom());
+                    let around = [
+                        part.with_max_y(taken.top()),
+                        part.with_min_y(taken.bottom()),
+                        beside.with_max_x(taken.left()),
+                        beside.with_min_x(taken.right()),
+                    ];
+                    rest.extend(around.into_iter().filter(|part| part.is_positive()));
+                }
+            }
+            for part in rest {
+                paint(part, left, right);
+            }
         }
     }
 

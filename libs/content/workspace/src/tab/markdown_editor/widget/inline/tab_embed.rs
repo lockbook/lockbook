@@ -608,7 +608,7 @@ impl<'ast> MdRender {
         let band = self.tab_embed_band_height(&place);
         // the title: the file's row on the secondary ground, a rule under it
         let t = ui.ctx().get_lb_theme();
-        // the page's ground, so the selection slot behind hides as it does behind an image
+        // the page's ground, so the selection's highlight under it hides as it does under an image
         let ground = egui::Frame::canvas(ui.style()).fill;
         ui.painter().rect_filled(rect, CARD_RADIUS.corner(), ground);
         let title = rect.with_max_y(rect.top() + band);

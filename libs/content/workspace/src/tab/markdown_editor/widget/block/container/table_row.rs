@@ -2,6 +2,7 @@ use comrak::nodes::AstNode;
 use egui::{Pos2, Rangef, Rect, Stroke, Ui, Vec2};
 
 use crate::tab::markdown_editor::MdRender;
+use crate::tab::markdown_editor::selection::Selected;
 use crate::tab::markdown_editor::table::TableCellBox;
 use crate::tab::markdown_editor::widget::block::drag::DragUnit;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::Format;
@@ -35,8 +36,34 @@ impl<'ast> MdRender {
         if is_header_row {
             ui.painter()
                 .rect_filled(row_rect, 1., self.ctx.get_lb_theme().neutral_bg_secondary());
-            let slot = ui.painter().add(egui::Shape::Noop);
-            self.table_header_slots.push((slot, row_rect));
+        }
+
+        // what a scrolled table hides has no box
+        let clip = ui.clip_rect().x_range();
+        let showing = |rect: Rect| {
+            let x = rect.x_range().intersection(clip);
+            (x.span() > 0.0).then(|| Rect::from_x_y_ranges(x, rect.y_range()))
+        };
+        let row = self.table_row_key(node);
+        let mut cells = Vec::new();
+        let mut cell_top_left = top_left;
+        for (column, table_cell) in node.children().enumerate() {
+            let column_width = columns.get(column).copied().unwrap_or_default();
+            let cell = Rect::from_min_size(cell_top_left, Vec2::new(column_width, height));
+            if let Some(rect) = showing(cell) {
+                cells.push((table_cell, cell_top_left, TableCellBox { rect, row, column }));
+            }
+            cell_top_left.x += column_width;
+        }
+
+        // draw the selection of whole cells, which are all beside each other;
+        // a selection inside a cell is its text's to draw
+        if let Some(selection) = self.drawn_selection() {
+            let whole = cells.iter().map(|(_, _, cell_box)| *cell_box);
+            let whole = whole.filter(|cell_box| self.table_cell_taken_whole(*cell_box, selection));
+            if let Some(rect) = whole.map(|cell_box| cell_box.rect).reduce(Rect::union) {
+                self.paint_selected(ui, &Selected { rect, from_left: false, to_right: false });
+            }
         }
 
         // draw interior decorations
@@ -52,23 +79,10 @@ impl<'ast> MdRender {
                 .vline(x, Rangef::new(top_left.y, top_left.y + height), stroke);
         }
 
-        // draw cell contents; what a scrolled table hides has no box
-        let clip = ui.clip_rect().x_range();
-        let showing = |rect: Rect| {
-            let x = rect.x_range().intersection(clip);
-            (x.span() > 0.0).then(|| Rect::from_x_y_ranges(x, rect.y_range()))
-        };
-        let row = self.table_row_key(node);
-        let mut child_top_left = top_left;
-        for (column, table_cell) in node.children().enumerate() {
-            let column_width = columns.get(column).copied().unwrap_or_default();
-            let cell = Rect::from_min_size(child_top_left, Vec2::new(column_width, height));
-            if let Some(rect) = showing(cell) {
-                self.show_table_cell(ui, table_cell, child_top_left);
-                self.table_cell_boxes
-                    .push(TableCellBox { rect, row, column });
-            }
-            child_top_left.x += column_width;
+        // draw cell contents
+        for (table_cell, cell_top_left, cell_box) in cells {
+            self.show_table_cell(ui, table_cell, cell_top_left);
+            self.table_cell_boxes.push(cell_box);
         }
 
         // body rows reorder among themselves; the header stays the header

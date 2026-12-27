@@ -352,23 +352,22 @@ impl<'ast> MdRender {
             0.
         };
 
-        // code scrolls inside the border, which stays put over the fades
-        let inside = rect.shrink(1.);
-        let clip = inside.x_range().intersection(ui.clip_rect().x_range());
+        let clip = rect.x_range().intersection(ui.clip_rect().x_range());
         let clip = Rect::from_x_y_ranges(clip, ui.clip_rect().y_range());
         let mut clipped = ui.new_child(UiBuilder::new().max_rect(rect));
         clipped.set_clip_rect(clip);
         for row in &rows {
             let top_left = Pos2::new(text_left, row.top);
             if row.scrolls && scrolls {
-                self.show_wrap_layout(&mut clipped, top_left - Vec2::new(scroll, 0.), &row.layout);
+                let top_left = top_left - Vec2::new(scroll, 0.);
+                self.show_wrap_layout_after(&mut clipped, top_left, &row.layout, rect.left());
                 if !self.painting_drag_float {
                     let y = row.top..=row.top + row.layout.height;
                     self.code_line_clips
                         .push((Rect::from_x_y_ranges(clip.x_range(), y), row.layout.source_range));
                 }
             } else {
-                self.show_wrap_layout(ui, top_left, &row.layout);
+                self.show_wrap_layout_after(ui, top_left, &row.layout, rect.left());
             }
             // Container gutter columns sit at the code block's outer left (the
             // deepest container's content origin), not inside the padded box.
@@ -384,18 +383,16 @@ impl<'ast> MdRender {
         // the fill composited: what the fades and the button cover code with
         let ground = fill;
         if scrolls {
-            // edge to edge, but a revealed fence stays put, unfaded
+            // the rows that scroll fade edge to edge
             let half_spacing = self.layout.row_spacing / 2.;
-            fn fence(row: Option<&CodeRow>) -> Option<&CodeRow> {
-                row.filter(|row| !row.scrolls)
-            }
-            let top = fence(rows.first())
-                .map_or(inside.top(), |fence| fence.top + fence.layout.height + half_spacing);
-            let bottom =
-                fence(rows.last()).map_or(inside.bottom(), |fence| fence.top - half_spacing);
-            let content = content + inside.width() - shown;
-            let bands = [(top, bottom, ground)];
-            self.row_scroll_chrome(ui, key, inside, clip, content, &bands);
+            let scrolling = || rows.iter().filter(|row| row.scrolls);
+            let top = scrolling().next().map_or(rect.top(), |row| row.top);
+            let bottom = scrolling()
+                .next_back()
+                .map_or(rect.bottom(), |row| row.top + row.layout.height);
+            let content = content + rect.width() - shown;
+            let bands = [(top - half_spacing, bottom + half_spacing, ground)];
+            self.row_scroll_chrome(ui, key, rect, clip, content, &bands);
         }
 
         if copies {
