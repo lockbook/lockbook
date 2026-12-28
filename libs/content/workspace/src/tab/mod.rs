@@ -786,6 +786,7 @@ impl Tab {
                         let (interaction_rect, composer_updated, composer_text_updated) =
                             thread.show(ui);
                         resp.left_fragment = thread.user_scrolled;
+                        resp.caret_covered = thread.settings_open();
                         // App-driven composer edits (send-clear, prefill) must
                         // re-sync the native text view. `text_updated` is the
                         // document replacement; selection-only is the caret.

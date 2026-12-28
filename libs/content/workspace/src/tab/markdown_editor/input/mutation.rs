@@ -1712,7 +1712,7 @@ impl<'ast> MdEdit {
 
         // Past the last fragment's bottom: jump to doc end.
         let is_last = frag_idx + 1 == self.renderer.fragments.len();
-        if is_last && pos.y > frag.rect.max.y {
+        if !self.standalone && is_last && pos.y > frag.rect.max.y {
             return self.renderer.buffer.current.segs.last_cursor_position();
         }
 

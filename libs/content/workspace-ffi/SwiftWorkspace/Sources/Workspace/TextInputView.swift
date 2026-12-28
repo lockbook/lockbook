@@ -979,7 +979,7 @@
         private var floating: FloatingCursor?
 
         func beginFloatingCursor(at point: CGPoint) {
-            guard floating == nil else { return }
+            guard floating == nil, point.x.isFinite, point.y.isFinite else { return }
             let target = selectedTextRange as? TextRange
             let finger = cursorView(tintColor)
             let landing = cursorView(.systemGray)
@@ -992,6 +992,9 @@
             floating = cursor
             selectionDisplay?.cursorView.isHidden = true
             placeFloatingTarget()
+            if target?.isEmpty == true, landing.frame.intersects(bounds) {
+                cursor.window.origin = CGPoint(x: point.x - landing.center.x, y: point.y - landing.center.y)
+            }
             updateFloatingCursor(at: point)
         }
 
