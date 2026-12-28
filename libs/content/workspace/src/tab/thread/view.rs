@@ -30,8 +30,7 @@ use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
 
 const GAP: f32 = 16.0;
-/// The widest the column of messages gets.
-const COLUMN: f32 = 680.0;
+const TOUCH_COLUMN: f32 = 680.0;
 /// Below this the margin goes, and names sit above their messages.
 const NARROW: f32 = 560.0;
 const EDGE: f32 = 16.0;
@@ -196,7 +195,11 @@ impl Thread {
         let now = Local::now().timestamp_millis();
         let full = ui.available_rect_before_wrap();
         let narrow = full.width() < NARROW;
-        let width = (full.width() - 2.0 * EDGE).clamp(120.0, COLUMN);
+        let column = match touch(ui) {
+            true => TOUCH_COLUMN,
+            false => self.persistence.get_column_width(),
+        };
+        let width = (full.width() - 2.0 * EDGE).clamp(120.0, column);
         let left = full.left() + ((full.width() - width) / 2.0).max(EDGE);
         let lay = Lay { left, width, narrow };
 
