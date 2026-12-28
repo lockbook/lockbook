@@ -563,6 +563,49 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
 }
 
 #[test]
+fn the_spacebar_cursor_tracks_across_the_bottom_of_the_composer() {
+    use lb_rs::model::text::offset_types::Grapheme;
+
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    thread(&mut t).write("abcdefghijklmno");
+    let rect = t.frame().text_interaction_rect.unwrap();
+    let field = t.ws.focused_mdedit_mut().unwrap();
+    let [top, _] = field.cursor_line(Grapheme(5)).unwrap();
+    assert_eq!(field.pos_to_char_offset(pos2(top.x, rect.bottom())), Grapheme(5));
+}
+
+#[test]
+fn thread_pickers_cover_the_native_caret_and_take_taps_over_the_draft() {
+    use crate::tab::markdown_editor::TouchTarget;
+
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    let a = thread(&mut t);
+    a.write("draft");
+    let salt = a.salt;
+    t.frame();
+    t.frame();
+    let composer = t.frame().text_interaction_rect.unwrap().center();
+    for name in ["thread_model", "thread_authorization"] {
+        let button = t.ctx.read_response(salt.with(name)).unwrap().rect.center();
+        click(&mut t, button);
+        assert!(t.frame().caret_covered, "{name}");
+        let field = t.ws.focused_mdedit_mut().unwrap();
+        assert!(matches!(field.touch_target_at(composer), Some(TouchTarget::Popup)));
+        t.frame_with(vec![key(egui::Key::Escape)]);
+        assert!(!t.frame().caret_covered);
+        assert!(
+            t.ws.focused_mdedit_mut()
+                .unwrap()
+                .touch_target_at(composer)
+                .is_none()
+        );
+        assert_eq!(thread(&mut t).draft(), "draft");
+    }
+}
+
+#[test]
 fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     let now = chrono::Local::now().timestamp_millis();
     let (mut lines, underway) = sample(now);

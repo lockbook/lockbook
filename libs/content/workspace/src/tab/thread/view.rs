@@ -25,6 +25,7 @@ use crate::style::{
     tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
+use crate::tab::markdown_editor::TouchTarget;
 use crate::theme::palette_v2::Palette;
 use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
@@ -173,6 +174,12 @@ fn options(options: &[(&str, Option<&str>)]) -> Options {
 }
 
 impl Thread {
+    pub(in crate::tab) fn settings_open(&self) -> bool {
+        context_menu::open_host(&self.ctx).is_some_and(|id| {
+            id == self.salt.with("thread_model") || id == self.salt.with("thread_authorization")
+        })
+    }
+
     pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
         self.poll_run();
         self.poll_offer();
@@ -203,9 +210,7 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        let settings_open = ["thread_model", "thread_authorization"]
-            .into_iter()
-            .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
+        let settings_open = self.settings_open();
         if let Some(edit) = &mut self.editing {
             edit.rect = Rect::NOTHING;
             let id = self.salt.with(edit.turn).with("edit_prompt");
@@ -433,15 +438,22 @@ impl Thread {
                 }
             }
         }
-        let mut field = &self.composer;
+        let settings_open = self.settings_open();
+        let mut field = &mut self.composer;
         let mut field_id = composer_id;
-        if let Some(edit) = &self.editing {
+        if let Some(edit) = &mut self.editing {
             let id = self.salt.with(edit.turn).with("edit_prompt");
             if edit.rect.is_finite() && ui.memory(|m| m.has_focus(id)) {
                 self.text_rect = edit.rect;
-                field = &edit.field;
+                field = &mut edit.field;
                 field_id = id;
             }
+        }
+        if settings_open {
+            field
+                .renderer
+                .touch_targets
+                .insert(0, (self.text_rect, TouchTarget::Popup));
         }
         let seqs = (field_id, field.renderer.buffer.current.seq, field.renderer.text_seq);
         let reported = std::mem::replace(&mut self.reported, seqs);
