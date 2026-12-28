@@ -197,7 +197,7 @@ impl<'ast> MdRender {
     ) {
         let (layout, box_width) = self.diagram_layout(node, node_code_block);
         let inset = ((self.width(node) - box_width) / 2.0).max(0.0);
-        self.show_wrap_layout(ui, top_left + vec2(inset, 0.0), &layout);
+        self.show_wrap_layout_after(ui, top_left + vec2(inset, 0.0), &layout, top_left.x);
         let first_line = self.bounds.source_lines[self.node_first_line_idx(node)];
         self.show_block_line_prefixes(ui, node, first_line, top_left, self.layout.row_height);
     }

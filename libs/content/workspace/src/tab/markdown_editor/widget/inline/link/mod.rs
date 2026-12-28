@@ -326,12 +326,12 @@ impl<'ast> MdRender {
         (cut(lo), true)
     }
 
-    /// A cut chip's text fading into its fill over its last ems, then the
-    /// fill over the pill's rounded end, painted over the text; and the x the
-    /// fade begins at.
+    /// A cut chip's text fading into its fill, or the selection's, over its
+    /// last ems, then the fill over the pill's rounded end, painted over the
+    /// text.
     fn cut_chip_fade(
         &self, node: &'ast AstNode<'ast>, chip: &Chip, node_range: (Grapheme, Grapheme),
-    ) -> Option<(Vec<egui::Shape>, f32)> {
+    ) -> Option<[egui::Shape; 2]> {
         let block = node
             .ancestors()
             .find(|a| a.data.borrow().value.is_leaf_block())?;
@@ -350,16 +350,17 @@ impl<'ast> MdRender {
             .map(|f| f.rect)
             .reduce(egui::Rect::union)?;
         let right = chip.map(|f| f.rect.right()).fold(text.right(), f32::max);
-        // the pill as `show_wrap_layout` paints it
-        let pill = egui::Rect::from_x_y_ranges(
-            text.left()..=right,
-            text.y_range()
-                .expand(self.layout.inline_padding - BG_ROW_GAP / 2.0),
-        );
+        // the pill, or the selection drawn in its place, as `show_wrap_layout`
+        // paints it
+        let (fill, pad) = if self.draws_selected(node_range) {
+            (self.ctx.get_lb_theme().selection(), 0.0)
+        } else {
+            (fmt.background, self.layout.inline_padding - BG_ROW_GAP / 2.0)
+        };
+        let pill = egui::Rect::from_x_y_ranges(text.left()..=right, text.y_range().expand(pad));
         let cap = pill.height() / 2.0;
         let end = (pill.right() - cap).min(text.right());
         let from = end - CHIP_FADE_EMS * self.row_height(block);
-        let fill = fmt.background;
         let mut mesh = egui::Mesh::default();
         let clear = egui::Color32::TRANSPARENT;
         mesh.colored_vertex(egui::pos2(from, pill.top()), clear);
@@ -370,30 +371,24 @@ impl<'ast> MdRender {
         mesh.add_triangle(1, 2, 3);
         let rest = egui::Rect::from_x_y_ranges(end..=pill.right(), pill.y_range());
         let rounded = egui::CornerRadius { ne: cap as u8, se: cap as u8, ..Default::default() };
-        Some((vec![egui::Shape::mesh(mesh), egui::Shape::rect_filled(rest, rounded, fill)], from))
+        Some([egui::Shape::mesh(mesh), egui::Shape::rect_filled(rest, rounded, fill)])
     }
 
-    /// Per-capsule overlays painted after content, before the selection/cursor
-    /// pass: the icon over the title's em-space slot, then a selection tint on
-    /// top of a selected capsule (the opaque pill hides the under-text rect —
-    /// like images/cards).
+    /// Per-capsule overlays painted after content, before the cursor pass: the
+    /// icon over the title's em-space slot, then a cut title's fade.
     /// `frag_start` bounds the pass to `fragments[frag_start..]`: the main
     /// render passes `0`; the drag float passes its own fragment offset so
-    /// only the floated capsule's icon is painted (its selection tint is
-    /// skipped — the card is already distinct).
+    /// only the floated capsule's icon is painted.
     pub fn show_capsule_overlays(
         &mut self, ui: &mut egui::Ui, root: &'ast AstNode<'ast>, viewport: egui::Rect,
         frag_start: usize,
     ) {
-        // Clip icon + tint to the editor viewport: this runs before
+        // Clip icon to the editor viewport: this runs before
         // `post_render` installs its overlay clip, so a chip scrolled past the
         // top edge would otherwise bleed the icon over the tab bar/toolbar.
         let entry_clip = ui.clip_rect();
         ui.set_clip_rect(viewport.intersect(entry_clip));
 
-        let sel = self
-            .in_progress_selection
-            .unwrap_or(self.buffer.current.selection);
         for node in root.descendants() {
             if !matches!(node.data.borrow().value, NodeValue::Link(_) | NodeValue::WikiLink(_)) {
                 continue;
@@ -465,41 +460,12 @@ impl<'ast> MdRender {
             }
             ui.set_clip_rect(row_clip);
 
-            // a cut chip's fade, and where it begins
-            let fade =
-                if frag_start == 0 { self.cut_chip_fade(node, &chip, node_range) } else { None };
-            let fade_from = fade.as_ref().map(|(_, x)| *x);
-            if let Some((shapes, _)) = fade {
-                self.over_text.extend(shapes);
-            }
-
-            if frag_start == 0 && !sel.is_empty() && sel.contains_range(&node_range, true, true) {
-                let theme = self.ctx.get_lb_theme();
-                let accent = theme.accent_bg();
-                let tint =
-                    egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90);
-                // Merge fragments into one rect per row so the selection reads as
-                // a single area (like a card), not a strip of small rects.
-                let mut rows: Vec<egui::Rect> = Vec::new();
-                for r in &chip_rects {
-                    match rows.iter_mut().find(|q| (q.top() - r.top()).abs() < 0.5) {
-                        Some(q) => *q = q.union(*r),
-                        None => rows.push(*r),
-                    }
-                }
-                let shown: Vec<_> = rows.iter().filter_map(|r| self.table_showing(*r)).collect();
-                for r in shown {
-                    let Some(x) = fade_from.filter(|x| r.x_range().contains(*x)) else {
-                        ui.painter().rect_filled(r, 2.0, tint);
-                        continue;
-                    };
-                    // over the fade, the tint goes on after it
-                    let left = egui::CornerRadius { nw: 2, sw: 2, ..Default::default() };
-                    let right = egui::CornerRadius { ne: 2, se: 2, ..Default::default() };
-                    ui.painter().rect_filled(r.with_max_x(x), left, tint);
-                    self.over_text
-                        .push(egui::Shape::rect_filled(r.with_min_x(x), right, tint));
-                }
+            if frag_start == 0 {
+                self.over_text.extend(
+                    self.cut_chip_fade(node, &chip, node_range)
+                        .into_iter()
+                        .flatten(),
+                );
             }
         }
 

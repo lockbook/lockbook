@@ -45,6 +45,7 @@ pub mod input;
 pub mod md_label;
 pub mod row_scroll;
 mod scroll_content;
+mod selection;
 pub mod show;
 mod spelling;
 pub mod table;
@@ -183,6 +184,8 @@ pub struct MdRender {
     /// Edge fades of scrolled tables, code blocks, and diagrams `(rect,
     /// left color, right color)`, painted over the text.
     pub edge_fades: Vec<(Rect, egui::Color32, egui::Color32)>,
+    /// Where the selection shows this frame, for text to fade into there.
+    pub selected_rects: Vec<Rect>,
     /// Painted over the text this frame, as a cut chip's fade.
     pub over_text: Vec<egui::Shape>,
     /// Code blocks' copy buttons, painted over the text.
@@ -204,9 +207,6 @@ pub struct MdRender {
     pub unbreakable: Vec<egui::Rect>,
     /// The top of the heading last painted for print, until the block after it.
     pub print_heading_top: Option<f32>,
-    /// A painter slot above each header row's background, with the row's
-    /// rect: the selection's highlight there would paint under it.
-    pub table_header_slots: Vec<(egui::layers::ShapeIdx, Rect)>,
     /// How far each table, code block, or diagram too wide for the note is
     /// scrolled.
     pub row_scrolls: HashMap<row_scroll::RowScroller, row_scroll::RowScroll>,
@@ -874,7 +874,6 @@ impl MdRender {
             table_cell_boxes: Vec::new(),
             unbreakable: Vec::new(),
             print_heading_top: None,
-            table_header_slots: Vec::new(),
             row_scrolls: Default::default(),
             row_scrollers: Default::default(),
             wheel: Default::default(),
@@ -891,6 +890,7 @@ impl MdRender {
             misspelled: Default::default(),
             error_marks: Default::default(),
             edge_fades: Default::default(),
+            selected_rects: Default::default(),
             scroll_bounds: None,
             over_text: Default::default(),
             copy_buttons: Default::default(),
@@ -1005,7 +1005,6 @@ impl MdRender {
             table_cell_boxes: Vec::new(),
             unbreakable: Vec::new(),
             print_heading_top: None,
-            table_header_slots: Vec::new(),
             row_scrolls: Default::default(),
             row_scrollers: Default::default(),
             wheel: Default::default(),
@@ -1022,6 +1021,7 @@ impl MdRender {
             misspelled: Default::default(),
             error_marks: Default::default(),
             edge_fades: Default::default(),
+            selected_rects: Default::default(),
             scroll_bounds: None,
             over_text: Default::default(),
             copy_buttons: Default::default(),
@@ -1275,7 +1275,6 @@ impl Editor {
             table_cell_boxes: Vec::new(),
             unbreakable: Vec::new(),
             print_heading_top: None,
-            table_header_slots: Vec::new(),
             row_scrolls: Default::default(),
             row_scrollers: Default::default(),
             wheel: Default::default(),
@@ -1292,6 +1291,7 @@ impl Editor {
             misspelled: Default::default(),
             error_marks: Default::default(),
             edge_fades: Default::default(),
+            selected_rects: Default::default(),
             scroll_bounds: None,
             over_text: Default::default(),
             copy_buttons: Default::default(),
@@ -2432,7 +2432,6 @@ impl Editor {
                         self.edit.renderer.table_cell_boxes.clear();
                         self.edit.renderer.unbreakable.clear();
                         self.edit.renderer.print_heading_top = None;
-                        self.edit.renderer.table_header_slots.clear();
                         self.edit.renderer.in_progress_block_drag =
                             self.edit.in_progress_block_drag;
                         self.edit.renderer.bounds.wrap_lines.clear();

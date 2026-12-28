@@ -739,6 +739,9 @@ impl<'ast> MdRender {
     /// indentation. A revealed level renders its own column as ordinary
     /// source syntax in place of the `Spacer` and its decoration.
     ///
+    /// Each column draws its part of the selection here, so a container
+    /// draws its marker after the lines it marks.
+    ///
     /// Resolves the line's columns from its [`deepest_gutter_level`], not
     /// `node`'s ancestors: a spacing line sits in a shallower node than
     /// the content it spaces, so walking up from `node` would miss the
@@ -764,10 +767,19 @@ impl<'ast> MdRender {
 
         for (k, level) in levels.iter().enumerate() {
             let range = self.line_own_prefix(level, line);
+            let left = base_x + indent * k as f32;
+            let rect = Rect::from_min_max(
+                Pos2::new(left, content_top_left.y),
+                Pos2::new(left + indent, content_top_left.y + line_row_height),
+            );
             if range.is_empty() {
+                // nothing to put a caret in, but a selection of what the line
+                // has on either side goes through it
+                if line.start() < range.start() {
+                    self.show_selected_in(ui, range, line, rect);
+                }
                 continue;
             }
-            let left = base_x + indent * k as f32;
 
             // Revealed: the cursor is in this level's syntax, so render its
             // prefix bytes as monospace source, sized and baseline-aligned to
@@ -798,7 +810,7 @@ impl<'ast> MdRender {
                 let marker_left = left + indent - marker_width;
                 let top = Pos2::new(marker_left, content_top_left.y + baseline_shift);
                 let first = self.fragments.len();
-                self.show_wrap_layout(ui, top, &result);
+                self.show_wrap_layout_content(ui, top, &result);
                 // Cursor reads `rect`: give the small marker the row's full
                 // height so an offset inside it shares the row's center y
                 // (vertical nav round-trips).
@@ -806,13 +818,15 @@ impl<'ast> MdRender {
                     frag.rect.min.y = content_top_left.y;
                     frag.rect.max.y = content_top_left.y + line_row_height;
                 }
+                let area = rect.with_min_x(left.min(marker_left));
+                let selected = self.selected_in(range, line, area, &self.fragments[first..]);
+                if let Some(selected) = selected {
+                    self.paint_selected(ui, &selected);
+                }
                 continue;
             }
 
-            let rect = Rect::from_min_max(
-                Pos2::new(left, content_top_left.y),
-                Pos2::new(left + indent, content_top_left.y + line_row_height),
-            );
+            self.show_selected_in(ui, range, line, rect);
             self.fragments.push(Fragment {
                 rect,
                 content_inset: FragmentInset::default(),

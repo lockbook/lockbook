@@ -5,7 +5,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::TextBufferArea;
 use crate::tab::markdown_editor::TouchTarget;
+use crate::tab::markdown_editor::selection::Selected;
 use crate::tab::markdown_editor::{Affinity, MdRender};
+use crate::theme::palette_v2::ThemeExt as _;
 use crate::widgets::glyphon_cache::{GlyphonCache, GlyphonCacheKey, GlyphonFontFamily};
 
 pub trait BufferExt {
@@ -2061,36 +2063,70 @@ pub fn build_rows(
 // ─── paint (WrapUnitLayout → painted glyphs + MdRender::fragments) ───
 
 impl MdRender {
-    /// Paint a wrap unit. For each row, paint each fragment in
-    /// turn; the screen-space fragment is mirrored onto
-    /// `self.fragments` for cursor / hit-test lookups.
+    /// Paint a wrap unit: its backgrounds, the selection on it, and its
+    /// content.
+    pub fn show_wrap_layout(&mut self, ui: &mut Ui, top_left: Pos2, layout: &WrapUnitLayout) {
+        self.show_wrap_layout_after(ui, top_left, layout, top_left.x);
+    }
+
+    /// [`Self::show_wrap_layout`] for a unit set apart from what its line
+    /// shows before it, which ends at `left`: a selection of both spans the
+    /// gap.
+    pub fn show_wrap_layout_after(
+        &mut self, ui: &mut Ui, top_left: Pos2, layout: &WrapUnitLayout, left: f32,
+    ) {
+        self.paint_backgrounds(ui, top_left, layout);
+        for mut selected in self.selected_rows(layout) {
+            selected.rect = selected.rect.translate(top_left.to_vec2());
+            if selected.from_left {
+                selected.rect.min.x = left;
+            }
+            self.paint_selected(ui, &selected);
+        }
+        self.show_wrap_layout_content(ui, top_left, layout);
+    }
+
+    /// What each row of a wrap unit draws of the selection.
+    fn selected_rows(&self, layout: &WrapUnitLayout) -> Vec<Selected> {
+        let unit = layout.source_range;
+        let last = layout.rows.len().saturating_sub(1);
+        let selected = layout.rows.iter().enumerate().filter_map(|(i, row)| {
+            // a row a line wraps onto has nothing beside it
+            let (mut range, mut beside) = (row.source_range, row.source_range);
+            if i == 0 {
+                range.0 = unit.start();
+                beside.0 = self.line_at_offset(unit.start()).start();
+            }
+            if i == last {
+                range.1 = unit.end();
+                beside.1 = self.line_at_offset(unit.end()).end();
+            }
+            let is_text = |f: &&Fragment| matches!(f.content, FragmentContent::Glyphs { .. });
+            let text = row.fragments.iter().filter(is_text).map(|f| f.rect);
+            let all = row.fragments.iter().map(|f| f.rect);
+            let blank = Rect::from_min_size(
+                Pos2::new(0.0, row.y_top),
+                Vec2::new(0.0, row.ascent + row.descent),
+            );
+            let all = all.reduce(Rect::union).unwrap_or(blank);
+            // as tall as the text: a picture taller than it draws its own
+            let y = text.reduce(Rect::union).unwrap_or(all).y_range();
+            let area = Rect::from_x_y_ranges(all.x_range(), y);
+            self.selected_in(range, beside, area, &row.fragments)
+        });
+        selected.collect()
+    }
+
+    /// Paint a wrap unit's backgrounds.
     ///
     /// Backgrounds use smart corners: adjacent same-bg fragments
     /// square off the touching corners so the joined visual looks
     /// like one continuous pill instead of a chain of pills.
-    pub fn show_wrap_layout(&mut self, ui: &mut Ui, top_left: Pos2, layout: &WrapUnitLayout) {
-        use crate::theme::palette_v2::ThemeExt as _;
-        let ppi = self.ctx.pixels_per_point();
+    fn paint_backgrounds(&self, ui: &Ui, top_left: Pos2, layout: &WrapUnitLayout) {
         let row_height = layout.row_height;
         let inline_pad = self.layout.inline_padding;
         let paint_top_left = top_left;
-        let neutral_color = {
-            let c = self.ctx.get_lb_theme().neutral_fg();
-            let [r, g, b, a] = c.to_array();
-            glyphon::Color::rgba(r, g, b, a)
-        };
-        let mut misspelled = self.misspelled_words(&layout.prose);
-        self.misspelled.extend_from_slice(&misspelled);
-        self.error_marks.extend_from_slice(&layout.errors);
-        let unit = layout.source_range;
-        let errors = self
-            .error_marks
-            .iter()
-            .filter(|e| e.intersects(&unit, false));
-        misspelled.extend(errors);
-
-        for row_idx in 0..layout.rows.len() {
-            let row = &layout.rows[row_idx];
+        for row in &layout.rows {
             let bg_of = |f: &Fragment| -> Option<egui::Color32> {
                 f.style_stack
                     .last()
@@ -2098,7 +2134,7 @@ impl MdRender {
                     .filter(|c| *c != egui::Color32::TRANSPARENT)
             };
 
-            // Pass 1: coalesce same-bg chains into one pill (single
+            // Coalesce same-bg chains into one pill (single
             // fill, single stroke — no seams at fragment boundaries).
             // Paint-only; `self.fragments` keeps per-fragment shape
             // for cursor / hit-test.
@@ -2144,14 +2180,48 @@ impl MdRender {
                 );
                 // a chip is one row, so a whole capsule
                 let radius = if chip.is_some() { bg_rect.height() / 2.0 } else { 2.0 };
-                if ui.clip_rect().intersects(bg_rect) {
+                // one selected whole would show only as edges past the highlight
+                let covered = |s: &StyleInfo| self.draws_selected(s.source_range);
+                let covered = row.fragments[chain_start]
+                    .style_stack
+                    .last()
+                    .is_some_and(covered);
+                if !covered && ui.clip_rect().intersects(bg_rect) {
                     let rounding = egui::CornerRadius::same(radius as u8);
                     ui.painter().rect_filled(bg_rect, rounding, bg);
                 }
                 i = chain_end;
             }
+        }
+    }
 
-            // Pass 2: per-fragment glyphs, decorations, and mirror-
+    /// Paint a wrap unit's content. For each row, paint each fragment in
+    /// turn; the screen-space fragment is mirrored onto
+    /// `self.fragments` for cursor / hit-test lookups.
+    pub fn show_wrap_layout_content(
+        &mut self, ui: &mut Ui, top_left: Pos2, layout: &WrapUnitLayout,
+    ) {
+        let ppi = self.ctx.pixels_per_point();
+        let row_height = layout.row_height;
+        let inline_pad = self.layout.inline_padding;
+        let paint_top_left = top_left;
+        let neutral_color = {
+            let c = self.ctx.get_lb_theme().neutral_fg();
+            let [r, g, b, a] = c.to_array();
+            glyphon::Color::rgba(r, g, b, a)
+        };
+        let mut misspelled = self.misspelled_words(&layout.prose);
+        self.misspelled.extend_from_slice(&misspelled);
+        self.error_marks.extend_from_slice(&layout.errors);
+        let unit = layout.source_range;
+        let errors = self
+            .error_marks
+            .iter()
+            .filter(|e| e.intersects(&unit, false));
+        misspelled.extend(errors);
+
+        for row in &layout.rows {
+            // Per-fragment glyphs, decorations, and mirror-
             // onto-self.fragments.
             for frag in row.fragments.iter() {
                 let screen_rect = frag.rect.translate(paint_top_left.to_vec2());
@@ -2199,6 +2269,12 @@ impl MdRender {
                 }
 
                 if let FragmentContent::Embed { url, kind } = &frag.content {
+                    let selected = self.draws_selected(frag.source_range);
+                    if selected {
+                        // the tint below makes this the selection's color
+                        let ground = self.ctx.get_lb_theme().neutral_bg();
+                        ui.painter().rect_filled(screen_rect, 2.0, ground);
+                    }
                     let scope = ui.scope_id();
                     // Non-advancing child ui: embeds paint for off-screen
                     // neighbor rows too, and any allocation there would drag
@@ -2236,26 +2312,14 @@ impl MdRender {
                         ),
                     }
 
-                    // The embed's opaque fill hides the selection slot behind it,
-                    // so tint it when the selection covers it (a partial overlap
-                    // reveals it to raw text instead). iOS draws this natively.
-                    if ui.ctx().os() != egui::os::OperatingSystem::IOS {
-                        use crate::theme::palette_v2::ThemeExt as _;
-                        let sel = self
-                            .in_progress_selection
-                            .unwrap_or(self.buffer.current.selection);
-                        let sr = frag.source_range;
-                        if !sel.is_empty() && sel.contains_range(&sr, true, true) {
-                            let theme = self.ctx.get_lb_theme();
-                            let accent = theme.accent_bg();
-                            let tint = egui::Color32::from_rgba_unmultiplied(
-                                accent.r(),
-                                accent.g(),
-                                accent.b(),
-                                90,
-                            );
-                            ui.painter().rect_filled(screen_rect, 2.0, tint);
-                        }
+                    // The embed's opaque fill hides the selection under it, so
+                    // tint it when the selection covers it (a partial overlap
+                    // reveals it to raw text instead).
+                    if selected {
+                        let tint = self.ctx.get_lb_theme().selection_tint();
+                        ui.painter().rect_filled(screen_rect, 2.0, tint);
+                        self.selected_rects
+                            .push(screen_rect.intersect(ui.clip_rect()));
                     }
                 }
 
