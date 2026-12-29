@@ -138,7 +138,7 @@ impl Workspace {
 
                 // Links in notes open through their resolver; this catches the
                 // rest. An id link to a file here opens in the app, and `lb:`
-                // never reaches the OS.
+                // and `file:` never reach the OS.
                 let mut open_ids: Vec<(Uuid, Option<String>, bool)> = Vec::new();
                 let files = Arc::clone(&self.files);
                 let files = files.read().unwrap();
@@ -151,7 +151,10 @@ impl Workspace {
                                 open_ids.push((id, heading, url.new_tab));
                                 false
                             }
-                            _ => !url.url.to_ascii_lowercase().starts_with("lb:"),
+                            _ => {
+                                let url = url.url.to_ascii_lowercase();
+                                !url.starts_with("lb:") && !url.starts_with("file:")
+                            }
                         }
                     });
                 });

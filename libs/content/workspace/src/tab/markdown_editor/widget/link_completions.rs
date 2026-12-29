@@ -12,6 +12,7 @@ use crate::file_cache::{
     FileCache, FilesExt as _, link_id, relative_path, split_fragment, strip_ext, web_link,
     wiki_fragment, wiki_title,
 };
+use crate::resolvers::local_file::computer_only;
 use crate::style::chrome::phosphor;
 use crate::style::tree_metrics::INDENT_BASE;
 use crate::style::{FileRow, Space, ThemeExt as _, TypeRole, file_row_icon, parent_crumbs};
@@ -144,12 +145,10 @@ impl LinkCompletions {
         {
             return;
         }
-        // a web URL isn't a file path, and an id link already names one
-        // until a `#` asks for its headings
-        if dest
-            && (web_link(query) || link_id(query).is_some())
-            && split_fragment(query).1.is_none()
-        {
+        // a web URL or a computer's file isn't one of Lockbook's, and an id
+        // link already names one until a `#` asks for its headings
+        let named = link_id(query).is_some() && split_fragment(query).1.is_none();
+        if dest && (named || web_link(query) || computer_only(query)) {
             return;
         }
 

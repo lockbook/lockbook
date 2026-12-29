@@ -5,8 +5,9 @@ use egui::{Color32, CornerRadius, Pos2, Rect, Ui, Vec2};
 use epaint::RectShape;
 use lb_rs::Uuid;
 
-use crate::file_cache::{FilesExt as _, Reach, web_link};
-use crate::resolvers::EmbedResolver;
+use crate::file_cache::{FilesExt as _, Reach, ResolvedLink, web_link};
+use crate::resolvers::local_file::local_link_state;
+use crate::resolvers::{EmbedResolver, LinkState};
 use crate::style::TypeRole;
 use crate::style::chrome::phosphor;
 use crate::theme::palette_v2::ThemeExt as _;
@@ -104,16 +105,27 @@ impl EmbedResolver for ImageEmbedResolver {
     fn show(&self, ui: &mut Ui, url: &str, rect: Rect, rounding: CornerRadius) {
         let theme = ui.ctx().get_lb_theme();
         let Some((key, waits)) = self.locate(url) else {
+            // one on this computer isn't shown, but a click goes to it
+            let files = self.images.files();
+            let resolved = files.read().unwrap().resolve_link(url, self.file_id);
+            let state = match resolved {
+                Some(ResolvedLink::Local(path)) => Some(local_link_state(&path, ui.ctx())),
+                _ => None,
+            };
+            let (icon, dot) = match state {
+                Some(LinkState::Normal) => (phosphor::IMAGE, None),
+                _ => (phosphor::IMAGE_BROKEN, Some(theme.fg().red)),
+            };
             // what's missing; hover says why
             let url = wiki_embed_title(url).unwrap_or(url);
             let name = url.split(['#', '?']).next().unwrap_or(url);
             let name = name
                 .trim_end_matches('/')
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(name);
             let name = urlencoding::decode(name).map_or(name.into(), |n| n.into_owned());
-            show_placeholder(ui, rect, phosphor::IMAGE_BROKEN, &name, Some(theme.fg().red));
+            show_placeholder(ui, rect, icon, &name, dot);
             return;
         };
         if waits {
