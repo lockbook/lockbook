@@ -578,7 +578,8 @@ fn paint_galley_ink_mid(
 
 /// Frameless square toolbar / view control.
 ///
-/// Hit target = [`control_height`]. No resting plate: active is ink only.
+/// Hit target = [`control_height`]. No resting plate. Active: accent ink on the
+/// selection's color, which shows even when the accent is the text's own color.
 ///
 /// `ground` is the **opaque parent fill** under this control (e.g. `t.neutral_bg_secondary()`
 /// or `t.neutral_bg()`). Hover is a step from that color, never a hardcoded
@@ -623,7 +624,7 @@ pub fn icon_button_mark(
 ) -> Response {
     let hit = hit.max(1.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(hit, hit), sense_click());
-    let plate = icon_plate(ui, t, &resp, ground);
+    let plate = if active { t.selection() } else { icon_plate(ui, t, &resp, ground) };
     if plate != ground {
         // Sm matches compact icon hits (tab close X); Control reads as a
         // pill on titleband-sized (~22pt) washes.
@@ -635,7 +636,7 @@ pub fn icon_button_mark(
     resp
 }
 
-/// What an [`icon_button_mark`] shows behind its mark this frame:
+/// What an inactive [`icon_button_mark`] shows behind its mark this frame:
 /// `ground`, or a step off it while hovered.
 pub fn icon_plate(ui: &Ui, t: &Theme, resp: &Response, ground: Color32) -> Color32 {
     let hover = icon_hover_t(ui, resp, resp.rect);

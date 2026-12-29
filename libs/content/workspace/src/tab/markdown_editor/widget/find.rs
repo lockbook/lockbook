@@ -25,8 +25,8 @@
 //!   handled.
 
 use egui::{
-    Align, Color32, EventFilter, Frame, Id, Key, Layout, Margin, Modifiers, Sense, Stroke,
-    StrokeKind, Ui, pos2, vec2,
+    Align, EventFilter, Frame, Id, Key, Layout, Margin, Modifiers, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 use lb_rs::model::text::buffer::Buffer;
 use lb_rs::model::text::offset_types::{Byte, Grapheme, RangeExt as _};
@@ -36,7 +36,7 @@ use crate::style::layout::{inset, paint_control_pads};
 use crate::style::space::control as control_space;
 use crate::style::{
     CHROME_BAND_GLYPH, Radius, STROKE_HAIRLINE, Space, ThemeExt, TypeRole, claim, control_height,
-    origin, phosphor, place_at, sense_click, tip_text,
+    icon_button_glyph, icon_button_mark, origin, phosphor, place_at, sense_click, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::widgets::GlyphonLabel;
@@ -269,7 +269,7 @@ impl Find {
             place_at(ui, search_row, rtl, |ui| {
                 ui.spacing_mut().item_spacing = icon_spacing;
 
-                if find_icon(ui, &t, phosphor::X, true, "Close") {
+                if find_icon(ui, &t, phosphor::X, false, "Close") {
                     closed = true;
                 }
                 if find_regex_icon(ui, &t, self.regex) {
@@ -337,16 +337,16 @@ impl Find {
                         .claim_tab_when_nonempty(false)
                         .show(ui);
                 });
-                if find_icon(ui, &t, phosphor::REPEAT, true, "Replace") {
+                if find_icon(ui, &t, phosphor::REPEAT, false, "Replace") {
                     replace_one = true;
                 }
-                if find_icon(ui, &t, phosphor::SWAP, true, "Replace All") {
+                if find_icon(ui, &t, phosphor::SWAP, false, "Replace All") {
                     replace_all = true;
                 }
-                if find_icon(ui, &t, phosphor::CARET_UP, true, "Previous") {
+                if find_icon(ui, &t, phosphor::CARET_UP, false, "Previous") {
                     navigate = Some(false);
                 }
-                if find_icon(ui, &t, phosphor::CARET_DOWN, true, "Next") {
+                if find_icon(ui, &t, phosphor::CARET_DOWN, false, "Next") {
                     navigate = Some(true);
                 }
             });
@@ -533,31 +533,8 @@ impl Find {
 fn find_icon(
     ui: &mut Ui, t: &crate::style::Theme, icon: &'static str, on: bool, tip: &str,
 ) -> bool {
-    use crate::style::FG_HOVER;
-    use crate::style::chrome::{HOVER_ANIM_SECS, Radius};
-
-    let hit = control_height();
-    let (rect, resp) = ui.allocate_exact_size(vec2(hit, hit), sense_click());
-    let over = ui.ctx().rect_contains_pointer(ui.layer_id(), rect) || resp.hovered();
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("icon_hov"), over, HOVER_ANIM_SECS);
-    if hover > 0.0 {
-        ui.painter().rect_filled(
-            rect,
-            Radius::Sm.corner(),
-            t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER * hover),
-        );
-    }
-    let color = if on {
-        t.neutral_fg()
-    } else {
-        t.neutral_fg_secondary()
-            .lerp_to_gamma(t.neutral_fg(), hover)
-    };
-    GlyphonLabel::icon(icon, color, CHROME_BAND_GLYPH)
-        .build(ui.ctx())
-        .paint_centered(ui.painter(), rect.center());
+    let resp =
+        icon_button_glyph(ui, t, icon, on, t.neutral_bg(), control_height(), CHROME_BAND_GLYPH);
     tip_text(ui.ctx(), &resp, tip);
     resp.clicked()
 }
@@ -566,37 +543,14 @@ fn find_icon(
 /// Proportional asterisk sits high (like a regex operator); mono centers it
 /// in the em so a galley-centered `.*` reads low in the hit.
 fn find_regex_icon(ui: &mut Ui, t: &crate::style::Theme, on: bool) -> bool {
-    use crate::style::FG_HOVER;
-    use crate::style::chrome::{HOVER_ANIM_SECS, Radius};
-
-    let hit = control_height();
-    let mark = |color| {
-        GlyphonLabel::new(".*", color)
-            .font_size(CHROME_BAND_GLYPH)
-            .interface()
-    };
-    let w = hit.max(mark(Color32::PLACEHOLDER).measure(ui).x + Space::Xs.pts());
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, hit), sense_click());
-    let over = ui.ctx().rect_contains_pointer(ui.layer_id(), rect) || resp.hovered();
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("icon_hov"), over, HOVER_ANIM_SECS);
-    if hover > 0.0 {
-        ui.painter().rect_filled(
-            rect,
-            Radius::Sm.corner(),
-            t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER * hover),
-        );
-    }
-    let color = if on {
-        t.neutral_fg()
-    } else {
-        t.neutral_fg_secondary()
-            .lerp_to_gamma(t.neutral_fg(), hover)
-    };
-    mark(color)
-        .build(ui.ctx())
-        .paint_centered(ui.painter(), rect.center());
+    let resp =
+        icon_button_mark(ui, t, on, t.neutral_bg(), control_height(), |painter, rect, color| {
+            GlyphonLabel::new(".*", color)
+                .font_size(CHROME_BAND_GLYPH)
+                .interface()
+                .build(painter.ctx())
+                .paint_centered(painter, rect.center());
+        });
     tip_text(ui.ctx(), &resp, "Regex");
     resp.clicked()
 }
