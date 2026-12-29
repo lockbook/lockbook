@@ -25,4 +25,5 @@ pub mod pin;
 pub mod presence;
 pub mod share;
 pub mod sub_account;
+pub(crate) mod thread;
 pub mod usage;

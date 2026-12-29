@@ -36,16 +36,13 @@ impl LbStore {
 
 impl Store for LbStore {
     fn load(&self) -> Result<Buffer, String> {
-        let bytes = self.lb.read_document(self.id).map_err(|e| e.to_string())?;
+        let (_, bytes) = self.lb.read_thread(self.id).map_err(|e| e.to_string())?;
         Ok(Buffer::new(&bytes))
     }
 
     fn append(&self, line: &Line) -> Result<(), String> {
-        let base = self.lb.read_document(self.id).map_err(|e| e.to_string())?;
-        let mut buffer = Buffer::new(&base);
-        buffer.push(line.clone());
         self.lb
-            .write_from_base(self.id, &base, buffer.serialize(), None)
+            .append_to_thread(self.id, std::slice::from_ref(line))
             .map_err(|e| e.to_string())?;
         self.wrote.notify_one();
         Ok(())

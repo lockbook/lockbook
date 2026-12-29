@@ -151,6 +151,14 @@ impl Lb {
         self.block_on(self.lb.is_v3(id))
     }
 
+    pub fn read_thread(&self, id: Uuid) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
+        self.block_on(self.lb.read_thread(id))
+    }
+
+    pub fn append_to_thread(&self, id: Uuid, lines: &[crate::model::thread::Line]) -> LbResult<()> {
+        self.block_on(self.lb.append_to_thread(id, lines))
+    }
+
     pub fn on_presence(&self, wake: Wake) {
         self.lb.on_presence(wake);
     }

@@ -1,4 +1,6 @@
 use crate::Lb;
+use crate::io::docs::LocalDocuments;
+use crate::io::server::Server;
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file::File;
 use crate::model::path_ops::Filter;
@@ -6,7 +8,7 @@ use crate::model::tree_like::TreeLike;
 use crate::service::events::Actor;
 use uuid::Uuid;
 
-impl<S, D> Lb<S, D> {
+impl<S: Server, D: LocalDocuments> Lb<S, D> {
     #[instrument(level = "debug", skip(self), err(Debug))]
     pub async fn create_link_at_path(&self, path: &str, target_id: Uuid) -> LbResult<File> {
         let mut tx = self.begin_tx().await;
@@ -58,7 +60,8 @@ impl<S, D> Lb<S, D> {
 
         let id = tree.path_to_id(path, root, &self.keychain)?;
 
-        let ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+        let mut ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+        self.date_v3_docs(&tree, &db.pub_key_lookup, std::slice::from_mut(&mut ui_file))?;
 
         Ok(ui_file)
     }

@@ -26,6 +26,7 @@ async fn create_two_files_with_same_path() {
         "document",
         FileType::Document,
         None,
+        false,
         &core.keychain,
     )
     .unwrap();
@@ -36,6 +37,7 @@ async fn create_two_files_with_same_path() {
         "document",
         FileType::Document,
         None,
+        false,
         &core.keychain,
     )
     .unwrap();

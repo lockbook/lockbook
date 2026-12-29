@@ -319,7 +319,7 @@ impl FileCache {
     /// workers stop with the cache.
     #[cfg(not(target_family = "wasm"))]
     pub fn keep(files: &Arc<RwLock<FileCache>>, lb: &Lb, ctx: &egui::Context) {
-        use lb_rs::service::events::{Event, SyncIncrement};
+        use lb_rs::service::events::{Actor, Event, SyncIncrement};
         use tokio::sync::broadcast::error::RecvError;
 
         let (stop, stopped) = tokio::sync::watch::channel(());
@@ -341,7 +341,10 @@ impl FileCache {
                         }
                         ctx.request_repaint();
                     }
-                    Ok(Event::Sync(SyncIncrement::SyncFinished(_))) => ctx.request_repaint(),
+                    Ok(
+                        Event::Sync(SyncIncrement::SyncFinished(_))
+                        | Event::DocumentWritten(_, Actor::Sync),
+                    ) => ctx.request_repaint(),
                     Ok(_) => {}
                     Err(RecvError::Closed) => return,
                 }
