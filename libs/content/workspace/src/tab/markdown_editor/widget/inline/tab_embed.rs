@@ -57,6 +57,8 @@ pub fn tab_embed_title(node: &AstNode<'_>) -> Option<String> {
 pub struct TabEmbeds {
     /// What the tabs are built from; none where nothing can embed.
     pub res: Option<TabResources>,
+    /// Links show their hover cards, but an embed stays the link it names.
+    pub cards_only: bool,
     /// The files from the outermost note to this one: an embed among them
     /// cycles, and the length is the depth.
     pub path: Vec<Uuid>,
@@ -195,6 +197,11 @@ impl TabEmbeds {
         self.slots.borrow_mut().retain(|_, slot| slot.touched);
     }
 
+    /// Closes every tab, for an editor that isn't drawn at all.
+    pub fn close(&self) {
+        self.slots.borrow_mut().clear();
+    }
+
     /// The place `title` embeds, if it can: a document past no cycle and
     /// within the depth, while something can build its tab. A note shows a
     /// heading of its own once: the copy shows none of itself.
@@ -205,7 +212,8 @@ impl TabEmbeds {
         let own_heading = shown == 1
             && self.path.last() == Some(&id)
             && matches!(place.fragment, Some(Fragment::Heading(_)));
-        (self.path.len() < EMBED_DEPTH && (shown == 0 || own_heading)).then_some(place)
+        let room = !self.cards_only && self.path.len() < EMBED_DEPTH;
+        (room && (shown == 0 || own_heading)).then_some(place)
     }
 
     /// The document `title` names, for a card, which nests nothing.

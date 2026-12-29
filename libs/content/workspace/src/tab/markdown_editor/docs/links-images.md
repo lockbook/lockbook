@@ -13,7 +13,7 @@ A full path (`/Users/me/shot.png`, `C:/me/shot.png`) with nothing at it in Lockb
 
 Such a link is red where the file isn't, so its color can differ from one computer to the next, and on a phone it is always red. The disk is never read on the UI thread: the file is looked for in the background once, when a link to it is first drawn, and again when one is opened. The link shows what was last found, and is taken to be good until something has been. An image at such a path is a box with its name, with the red dot where the file is missing. A path on another machine (`//server/a.txt`, `file://server/a.txt`) is red: looking for it would contact the server. Relative links never reach the computer.
 
-Hovering such a link shows its path and that it's on this computer. A link to a Lockbook file with no preview card says the same of its path in Lockbook.
+Hovering such a link shows its path and that it's on this computer. A link to a Lockbook file has its preview card, in a note and in a thread; a folder has none, so its link shows its path and that it's in Lockbook.
 
 Where a plain click opens links (threads, read-only notes), right-clicking one offers Open Link and Copy Link.
 

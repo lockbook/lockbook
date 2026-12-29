@@ -791,13 +791,19 @@ impl<'ast> MdRender {
             let preview = (!is_image).then_some(shows_url);
             self.show_link_tip(ui.ctx(), response, &url, is_wikilink, preview);
 
-            // a link that opens on a plain click also takes the right-click its
-            // host's menu would open on
-            if self.readonly && !self.touch_mode {
-                let t = ui.ctx().get_lb_theme();
-                let chosen = crate::style::context_menu::show(response, &t, |e| {
-                    fill_link_menu(e, is_image, false, false, |a| a);
-                });
+            if self.readonly {
+                let mut card = self.card_action.borrow_mut();
+                let mut chosen = card.take_if(|(of, _)| *of == url).map(|(_, chose)| chose);
+                drop(card);
+                // a link that opens on a plain click also takes the
+                // right-click its host's menu would open on
+                if !self.touch_mode {
+                    let t = ui.ctx().get_lb_theme();
+                    let menu = crate::style::context_menu::show(response, &t, |e| {
+                        fill_link_menu(e, is_image, false, false, |a| a);
+                    });
+                    chosen = chosen.or(menu);
+                }
                 match chosen {
                     Some(LinkMenuAction::Open) => {
                         self.render_events.push(open);
@@ -807,7 +813,8 @@ impl<'ast> MdRender {
                         ui.ctx().copy_text(self.link_to_copy(&url, is_wikilink))
                     }
                     Some(LinkMenuAction::CopyImage) => self.copy_picture(Picture::Image(url)),
-                    Some(LinkMenuAction::Refresh | LinkMenuAction::Edit) | None => {}
+                    Some(LinkMenuAction::Refresh) => self.refresh_link_meta(&url),
+                    Some(LinkMenuAction::Edit) | None => {}
                 }
             }
 

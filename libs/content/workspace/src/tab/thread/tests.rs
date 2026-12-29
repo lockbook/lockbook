@@ -1024,6 +1024,48 @@ fn links_in_a_thread_have_a_menu() {
     assert!(t.opened_urls.is_empty());
 }
 
+/// The card a note shows for the same link.
+#[test]
+fn links_to_files_in_a_thread_show_their_card() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let link = "[the plan](/plan.md)";
+    let mut lines = Buffer::default();
+    lines.push(line(now - 2000, "travis", ask(turn, link)));
+    lines.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item: said(link) }));
+    let end = Body::End { turn, outcome: Outcome::Done, detail: None };
+    lines.push(line(now, "travis", end));
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.doc("plan.md", "Beans first.");
+    thread(&mut t).composer.set_text(link);
+    t.frame();
+    t.frame();
+
+    let thread = thread(&mut t);
+    let row = &thread.rows[0];
+    let shown = [&row.prompt.renderer, &row.answer.renderer, &thread.composer.renderer];
+    let drawn = shown.map(|renderer| {
+        let mut rects = renderer.interaction_rects.values().flatten();
+        rects.next().expect("the message draws its link").center()
+    });
+    let card = |t: &TestWs| {
+        let mut layers = t.ctx.memory(|m| m.areas().visible_layer_ids()).into_iter();
+        layers.any(|layer| layer.order == egui::Order::Foreground)
+    };
+    for pos in drawn {
+        t.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        let shown = (0..20).any(|_| {
+            t.frame_after(0.2, vec![]);
+            card(&t)
+        });
+        assert!(shown, "no card over the link at {pos}");
+        t.frame_with(vec![egui::Event::PointerMoved(pos2(1.0, 1.0))]);
+        t.frame_after(2.0, vec![]);
+        t.frame();
+        assert!(!card(&t));
+    }
+}
+
 #[test]
 fn an_answer_can_be_selected() {
     let now = chrono::Local::now().timestamp_millis();
