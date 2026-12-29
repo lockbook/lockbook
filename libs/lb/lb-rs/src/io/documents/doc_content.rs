@@ -32,6 +32,7 @@ impl DocLog {
         self.replay(key, &self.base, vec![])
     }
 
+    #[instrument(level = "debug", skip_all, fields(entries = self.base.len() + self.local.len()))]
     pub fn read(&self, key: &AESKey) -> LbResult<DecryptedDocument> {
         let snapshot = self.local.first().is_some_and(DocEntry::is_snapshot);
         self.replay(key, &self.local, if snapshot { vec![] } else { self.read_base(key)? })
@@ -70,6 +71,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok((doc.latest(), doc.read(key)?))
     }
 
+    #[instrument(level = "debug", skip_all, fields(%id, bytes = content.len(), snapshot))]
     pub(crate) fn write_v3(
         &self, id: Uuid, key: &AESKey, expected: Option<Option<DocumentHmac>>, content: &[u8],
         snapshot: bool, origin: Option<Uuid>,
@@ -103,6 +105,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(hmac)
     }
 
+    #[instrument(level = "debug", skip_all, fields(seq, bytes = new.len()))]
     fn diff_entry(
         &self, id: Uuid, key: &AESKey, seq: u64, base: Option<DocumentHmac>, old: &[u8], new: &[u8],
     ) -> LbResult<DocEntry> {
@@ -118,6 +121,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         pubkey::sign(&account.private_key, &account.public_key(), Version { base, hmac }, get_time)
     }
 
+    #[instrument(level = "debug", skip_all, fields(%id, entries = entries.len()))]
     pub(crate) fn apply_to_base(
         &self, id: Uuid, key: &AESKey, mut entries: Vec<DocEntry>, merge: Option<DocumentType>,
     ) -> LbResult<()> {

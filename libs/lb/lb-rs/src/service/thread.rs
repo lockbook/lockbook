@@ -34,6 +34,7 @@ pub(crate) struct ThreadCache {
 struct Signatures(Mutex<HashMap<Uuid, Arc<[ECSigned<Version>]>>>);
 
 impl Signatures {
+    #[instrument(level = "debug", skip_all, fields(entries = entries.len()))]
     fn verify(&self, id: Uuid, entries: &[DocEntry]) -> LbResult<()> {
         let checked = self.0.lock().unwrap().get(&id).cloned().unwrap_or_default();
         let known = checked
@@ -88,6 +89,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
     }
 
+    #[instrument(level = "debug", skip_all, fields(%id, lines = lines.len()))]
     pub async fn append_to_thread(&self, id: Uuid, lines: &[Line]) -> LbResult<()> {
         if !self.is_v3(id).await? {
             let base = self.read_document(id).await?;
@@ -118,6 +120,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
     }
 
+    #[instrument(level = "debug", skip_all, fields(%id))]
     async fn verified_thread_with_hmac(
         &self, id: Uuid,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
@@ -147,6 +150,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     }
 }
 
+#[instrument(level = "debug", skip_all, fields(entries = entries.len(), bytes = bytes.len()))]
 fn verified_appends(
     id: Uuid, key: &AESKey, me: &pubkey::PublicKey, bytes: &[u8], entries: &[DocEntry],
 ) -> LbResult<DecryptedDocument> {
