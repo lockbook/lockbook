@@ -8,7 +8,6 @@ use uuid::Uuid;
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::documents::doc_journal::DocJournal;
-use crate::io::documents::timer::Timer;
 use crate::io::documents::version::Version;
 use crate::io::server::Server;
 use crate::model::crypto::{AESKey, DecryptedDocument, ECSigned};
@@ -35,6 +34,7 @@ pub(crate) struct ThreadCache {
 struct Signatures(Mutex<HashMap<Uuid, Arc<[ECSigned<Version>]>>>);
 
 impl Signatures {
+    #[instrument(level = "debug", skip_all, fields(entries = entries.len()))]
     fn verify(&self, id: Uuid, entries: &[DocEntry]) -> LbResult<()> {
         let checked = self.0.lock().unwrap().get(&id).cloned().unwrap_or_default();
         let known = checked
@@ -89,6 +89,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
     }
 
+    #[instrument(level = "debug", skip_all, fields(%id, lines = lines.len()))]
     pub async fn append_to_thread(&self, id: Uuid, lines: &[Line]) -> LbResult<()> {
         if !self.is_v3(id).await? {
             let base = self.read_document(id).await?;
@@ -119,6 +120,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
     }
 
+    #[instrument(level = "debug", skip_all, fields(%id))]
     async fn verified_thread_with_hmac(
         &self, id: Uuid,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
@@ -133,12 +135,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             tree.decrypt_key(&id, &self.keychain)?
         };
         self.start_live_if_enabled();
-        let mut timer = Timer::start();
         let doc = self.open_doc(id, false)?;
-        let open_us = timer.lap();
         let hmac = doc.latest();
         let bytes = doc.read(&key)?;
-        let replay_us = timer.lap();
         let mut entries = doc.base;
         if entries.first().is_some_and(|e| e.seq > 1) {
             let through = head(&entries);
@@ -146,20 +145,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             entries.retain(|e| e.seq <= through);
         }
         entries.extend(doc.local);
-        let history_us = timer.lap();
         self.thread_cache.signatures.verify(id, &entries)?;
-        let signatures_us = timer.lap();
-        let verified = verified_appends(id, &key, &me, &bytes, &entries)?;
-        let appends_us = timer.lap();
-        let (entries, bytes) = (entries.len(), bytes.len());
-        debug!(
-            %id, entries, bytes, open_us, replay_us, history_us, signatures_us, appends_us,
-            "v3 thread read"
-        );
-        Ok((hmac, verified))
+        Ok((hmac, verified_appends(id, &key, &me, &bytes, &entries)?))
     }
 }
 
+#[instrument(level = "debug", skip_all, fields(entries = entries.len(), bytes = bytes.len()))]
 fn verified_appends(
     id: Uuid, key: &AESKey, me: &pubkey::PublicKey, bytes: &[u8], entries: &[DocEntry],
 ) -> LbResult<DecryptedDocument> {

@@ -5,5 +5,4 @@ pub mod doc_log;
 pub mod gap;
 pub mod snapshot;
 pub mod store;
-pub(crate) mod timer;
 pub mod version;
