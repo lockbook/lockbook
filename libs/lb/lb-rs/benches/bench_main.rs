@@ -19,6 +19,7 @@ criterion_main! {
     benchmarks::sync_benchmark::benches,
     benchmarks::test_repo_integrity_benchmark::benches,
     benchmarks::write_file_benchmark::benches,
+    benchmarks::v3_log_benchmark::benches,
 }
 
 pub fn blocking_core() -> Lb {

@@ -108,8 +108,8 @@ impl<D: DocumentService> DocumentService for GatedDocuments<D> {
         self.docs.push_entries(id, entries)
     }
 
-    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
-        self.docs.entries(id)
+    fn entries(&self, id: Uuid, after: u64, full: bool) -> DocResult<Vec<DocEntry>> {
+        self.docs.entries(id, after, full)
     }
 }
 

@@ -11,6 +11,7 @@ use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::documents::doc_log::DocLog;
 use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
+use crate::io::network::ApiError;
 use crate::io::server::Server;
 use crate::model::api::*;
 use crate::model::crypto::{AESKey, DecryptedDocument};
@@ -28,10 +29,9 @@ use super::events::Actor;
 const CONCURRENT_REQUESTS: usize = 8;
 
 async fn for_chunks<F: Future<Output = LbResult<()>>>(
-    entries: &[DocEntry], each: impl Fn(DocumentHmac) -> F,
+    chunks: impl IntoIterator<Item = DocumentHmac>, each: impl Fn(DocumentHmac) -> F,
 ) -> LbResult<()> {
-    let chunks = entries.iter().flat_map(DocEntry::chunks);
-    let chunks: HashSet<DocumentHmac> = chunks.map(|chunk| chunk.hmac).collect();
+    let chunks: HashSet<DocumentHmac> = chunks.into_iter().collect();
     let jobs = stream::iter(chunks).map(each);
     jobs.buffer_unordered(CONCURRENT_REQUESTS)
         .try_collect()
@@ -107,33 +107,64 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         if entries.is_empty() {
             return Ok(());
         }
-        for_chunks(&entries, |hmac| async move {
-            let request = PutChunkRequest { id, hmac, chunk: read_chunk(dir, &hmac)? };
-            Ok(self.client.put_doc_chunk(account, request).await?)
-        })
-        .await?;
         let request = PushDocRequest { id, entries: entries.clone() };
-        self.client.push_doc_entry(account, request).await?;
+        match self.client.push_doc_entry(account, request.clone()).await {
+            Err(ApiError::Endpoint(DocLogError::ChunksMissing(missing))) => {
+                for_chunks(missing, |hmac| async move {
+                    let request = PutChunkRequest { id, hmac, chunk: read_chunk(dir, &hmac)? };
+                    Ok(self.client.put_doc_chunk(account, request).await?)
+                })
+                .await?;
+                self.client.push_doc_entry(account, request).await?;
+            }
+            pushed => pushed?,
+        }
         self.apply_to_base(id, &key, entries, None)
     }
 
     pub async fn pull_doc_v3(&self, id: Uuid) -> LbResult<()> {
         let account = self.get_account()?;
         let (id, key, document_type) = self.v3_doc(id).await?;
-        let request = GetDocLogRequest { id, after: self.base_head(id)? };
-        let entries = self.client.get_doc_log(account, request).await?;
-        if entries.is_empty() {
+        let mut full = matches!(document_type, DocumentType::Thread);
+        loop {
+            let after = {
+                let doc = self.open_doc(id, false)?;
+                full |= !doc.local.is_empty();
+                head(&doc.base)
+            };
+            let request = GetDocLogRequest { id, after, full };
+            let entries = self.client.get_doc_log(account, request).await?;
+            if entries.is_empty() {
+                return self.open_doc(id, true).map(drop);
+            }
+            self.fetch_chunks(id, from_last_snapshot(&entries)).await?;
+            match self.apply_to_base(id, &key, entries, Some(&document_type)) {
+                Err(err) if err.kind == LbErrKind::ReReadRequired && !full => full = true,
+                applied => {
+                    applied?;
+                    self.events.doc_written(id, Actor::Sync);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn pull_if_absent(&self, id: Uuid) -> LbResult<()> {
+        if fs::exists(self.doc_dir(id).join("log"))? {
             return Ok(());
         }
-        self.fetch_chunks(id, from_last_snapshot(&entries)).await?;
-        self.apply_to_base(id, &key, entries, Some(document_type))?;
-        self.events.doc_written(id, Actor::Sync);
-        Ok(())
+        let on_server = {
+            let tx = self.ro_tx().await;
+            let file = tx.db().base_metadata.get(&id);
+            file.is_some_and(|file| file.timestamped_value.value.is_v3_document())
+        };
+        if on_server { self.pull_doc_v3(id).await } else { Ok(()) }
     }
 
     pub(crate) async fn fetch_chunks(&self, id: Uuid, entries: &[DocEntry]) -> LbResult<()> {
         let (account, dir) = (self.get_account()?, &self.doc_dir(id));
-        for_chunks(entries, |hmac| async move {
+        let chunks = entries.iter().flat_map(DocEntry::chunks);
+        for_chunks(chunks.map(|chunk| chunk.hmac), |hmac| async move {
             if !fs::exists(chunk_path(dir, &hmac))? {
                 let request = GetChunkRequest { id, hmac };
                 write_chunk(dir, &hmac, &self.client.get_doc_chunk(account, request).await?)?;
