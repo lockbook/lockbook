@@ -644,7 +644,12 @@ impl Import {
             if ok && own.get("backgroundTaskId").is_some_and(Value::is_string) {
                 continue;
             }
-            if agent.is_none() {
+            let ours = self
+                .calls
+                .get(call)
+                .and_then(|called| called.name.strip_prefix("mcp__")?.strip_prefix(TOOLS))
+                .is_some_and(|tool| tool.starts_with("__"));
+            if agent.is_none() && !ours {
                 let shown = shown(call, block.get("content").unwrap_or(&Value::Null));
                 self.shots.extend(shown);
             }
@@ -977,6 +982,21 @@ mod tests {
         let called = items(&mut import(), assistant(None, call));
         let [(None, Item::Call { args, .. })] = called.as_slice() else { panic!() };
         assert_eq!(args, &input);
+    }
+
+    #[test]
+    fn a_picture_read_from_the_vault_is_not_kept_again() {
+        let mut import = import();
+        let picture = json!([{"type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]);
+        for (name, kept) in [("mcp__lockbook__read", 0), ("mcp__lockbook_admin__read", 1)] {
+            let call = json!([{"type": "tool_use", "id": "t1", "name": name, "input": {}}]);
+            items(&mut import, assistant(None, call));
+            let done = json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": picture}]}});
+            import.frame(&done.to_string());
+            assert_eq!(import.shots().len(), kept, "{name}");
+        }
     }
 
     #[test]

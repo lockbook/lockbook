@@ -1350,7 +1350,7 @@ impl Import {
             "dynamicToolCall" => {
                 let parts = item.get("contentItems").and_then(Value::as_array);
                 let parts = parts.map(Vec::as_slice).unwrap_or_default();
-                if agent.is_none() {
+                if agent.is_none() && text("namespace") != Some(TOOLS) {
                     self.shots.extend(parts.iter().filter_map(|part| {
                         let url = part.get("imageUrl")?.as_str()?;
                         let (media, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
@@ -1917,6 +1917,18 @@ mod tests {
             [Item::call("v1", "view_image", "missing.png"), result("v1", true, Detail::None)]
         );
         assert!(import.shots.is_empty(), "a picture that isn't there isn't kept");
+    }
+
+    #[test]
+    fn a_picture_read_from_the_vault_is_not_kept_again() {
+        for (namespace, kept) in [(TOOLS, 0), ("other", 1)] {
+            let mut import = import();
+            let done = json!({"type": "dynamicToolCall", "id": "d1", "namespace": namespace,
+                "tool": "read", "success": true, "contentItems": [
+                    {"type": "inputImage", "imageUrl": "data:image/png;base64,AAAA"}]});
+            import.completed(None, &done);
+            assert_eq!(import.shots.len(), kept, "{namespace}");
+        }
     }
 
     #[test]

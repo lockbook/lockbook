@@ -1283,12 +1283,17 @@ impl Import {
             .map(Vec::as_slice)
             .unwrap_or_default();
 
+        let ours = self.mcp_attached
+            && raw_name
+                .strip_prefix(&format!("mcp_{TOOLS}_"))
+                .is_some_and(is_tool);
         for item in content {
             let block = match item.get("type").and_then(Value::as_str) {
                 Some("content") => item.get("content"),
                 _ => Some(item),
             };
             if let Some(block) = block
+                && !ours
                 && block.get("type").and_then(Value::as_str) == Some("image")
                 && let (Some(mime), Some(data)) = (
                     block.get("mimeType").and_then(Value::as_str),
@@ -1719,6 +1724,29 @@ mod tests {
                 other => panic!("unexpected item: {other:?}"),
             },
             other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_picture_read_from_the_vault_is_not_kept_again() {
+        for (server, kept) in [("lockbook", 0), ("other", 1)] {
+            let mut import = import();
+            for (kind, status) in [("tool_call", "in_progress"), ("tool_call_update", "completed")]
+            {
+                import.update(&json!({
+                    "sessionUpdate": kind,
+                    "toolCallId": "c1",
+                    "name": "call_mcp_tool",
+                    "status": status,
+                    "rawInput": {
+                        "ServerName": server, "ToolName": "read", "Arguments": {"path": "/a.png"}
+                    },
+                    "content": [{"type": "content", "content": {
+                        "type": "image", "mimeType": "image/png", "data": "AAAA"
+                    }}]
+                }));
+            }
+            assert_eq!(import.shots.len(), kept, "{server}");
         }
     }
 

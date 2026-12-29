@@ -1,5 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
 pub mod http;
+pub mod picture;
 mod scope;
 mod text;
 mod tools;
@@ -293,6 +294,32 @@ impl Mcp {
             Outcome::Done { text, ok } => (text, ok),
             Outcome::Abort { text } => (text, false),
         };
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }))
+        if ok && name == "read" {
+            match self.pictured(&str_arg(args, "path")) {
+                Ok(Some(content)) => return Ok(json!({ "content": content, "isError": false })),
+                Ok(None) => {}
+                Err(text) => return Ok(said(&text, false)),
+            }
+        }
+        Ok(said(&text, ok))
     }
+
+    fn pictured(&self, raw: &str) -> Result<Option<Value>, String> {
+        let path = self.tools.target(raw)?;
+        if !tools::pictured(&path) {
+            return Ok(None);
+        }
+        let decoded = picture::decode(&path, &self.tools.bytes(&path)?)?;
+        let text = picture::describe(&path, &decoded);
+        let (mime, data) =
+            picture::encode(decoded).ok_or(format!("{path} could not be shown as a picture"))?;
+        Ok(Some(json!([
+            { "type": "text", "text": text },
+            { "type": "image", "mimeType": mime, "data": data },
+        ])))
+    }
+}
+
+fn said(text: &str, ok: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": !ok })
 }

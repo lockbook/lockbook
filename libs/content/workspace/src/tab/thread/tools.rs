@@ -2,20 +2,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat};
+use image::DynamicImage;
 use lb_chat::{Call, Media, PDF, ToolOutcome, ToolSchema, Tools};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use lb_rs::model::thread::{Body, Buffer};
 use lb_thread::{Access, Serve, Serving, Wanted};
-use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
-use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
+use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants, picture};
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
-const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
 
 #[derive(Clone)]
 pub struct ThreadTools {
@@ -105,8 +102,7 @@ impl ThreadTools {
             let kb = self.pdf(path)?.len().div_ceil(1024);
             return Ok(format!("{path} is a PDF, {kb} KB."));
         }
-        let picture = self.pixels(path)?;
-        Ok(format!("{path} is a picture, {} by {}.", picture.width(), picture.height()))
+        Ok(picture::describe(path, &self.pixels(path)?))
     }
 
     fn pdf(&self, path: &str) -> Result<Vec<u8>, String> {
@@ -120,21 +116,7 @@ impl ThreadTools {
 
     fn pixels(&self, path: &str) -> Result<DynamicImage, String> {
         let bytes = self.mcp().bytes(path)?;
-        let unreadable = || format!("{path} could not be read as a picture");
-        if !path.to_lowercase().ends_with(".svg") {
-            return image::load_from_memory(&bytes).map_err(|_| unreadable());
-        }
-        let tree = usvg::Tree::from_data(&bytes, &Default::default()).map_err(|_| unreadable())?;
-        let size = tree.size();
-        let scale = (PICTURE_PIXELS / (size.width() * size.height()))
-            .sqrt()
-            .min(4.0);
-        let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
-        let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(unreadable)?;
-        pixmap.fill(tiny_skia::Color::WHITE);
-        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-        let png = pixmap.encode_png().map_err(|_| unreadable())?;
-        image::load_from_memory(&png).map_err(|_| unreadable())
+        picture::decode(path, &bytes)
     }
 }
 
@@ -197,23 +179,8 @@ impl Tools for ThreadTools {
             let data = STANDARD.encode(self.pdf(path).ok()?);
             return Some(Media { mime: PDF.into(), data });
         }
-        let mut picture = self.pixels(path).ok()?;
-        let pixels = (picture.width() * picture.height()) as f32;
-        if pixels > PICTURE_PIXELS {
-            let scale = (PICTURE_PIXELS / pixels).sqrt();
-            let (w, h) = (picture.width() as f32 * scale, picture.height() as f32 * scale);
-            picture = picture.resize(w as u32, h as u32, FilterType::Triangle);
-        }
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        let mime = if picture.color().has_alpha() {
-            picture.write_to(&mut bytes, ImageFormat::Png).ok()?;
-            "image/png"
-        } else {
-            let opaque = DynamicImage::ImageRgb8(picture.to_rgb8());
-            opaque.write_to(&mut bytes, ImageFormat::Jpeg).ok()?;
-            "image/jpeg"
-        };
-        Some(Media { mime: mime.into(), data: STANDARD.encode(bytes.into_inner()) })
+        let (mime, data) = picture::encode(self.pixels(path).ok()?)?;
+        Some(Media { mime: mime.into(), data })
     }
 }
 
@@ -416,6 +383,29 @@ mod tests {
         assert!(small.width() * small.height() <= 1024 * 1024 && small.width() > 1000);
 
         assert!(tools.media("/home/drawing.svg").is_some());
+
+        let photo_id = lb.get_by_path("/home/photo.png").unwrap().id;
+        let served = |path: &str| {
+            let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "read", "arguments": {"path": path},
+            }});
+            tools.serve_http(&request, true).unwrap()["result"].clone()
+        };
+        for path in ["/home/photo.png".to_string(), format!("lb://{photo_id}")] {
+            let result = served(&path);
+            assert_eq!(result["isError"], false, "{path}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, "/home/photo.png is a picture, 2000 by 1500.");
+            let part = &result["content"][1];
+            assert_eq!((&part["type"], &part["mimeType"]), (&json!("image"), &json!("image/jpeg")));
+            assert_eq!(part["data"], shown.data);
+        }
+        assert_eq!(served("/home/drawing.svg")["content"][1]["type"], "image");
+        for path in ["/home/fake.png", "/away/photo.png"] {
+            let result = served(path);
+            assert_eq!(result["isError"], true, "{path}");
+            assert_eq!(result["content"].as_array().unwrap().len(), 1, "{path}");
+        }
         let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/fake.png"})));
         assert!(!ok && text.contains("could not be read as a picture"), "{text}");
         assert!(tools.media("/away/photo.png").is_none());

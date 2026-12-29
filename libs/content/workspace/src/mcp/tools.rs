@@ -593,7 +593,7 @@ impl Tools {
     }
 }
 
-fn pictured(path: &str) -> bool {
+pub(super) fn pictured(path: &str) -> bool {
     let name = path.to_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]
         .iter()
@@ -675,7 +675,7 @@ pub fn schemas() -> Vec<ToolSchema> {
         ),
         schema(
             "read",
-            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A thread reads as a note with a heading per message. A picture or a PDF answers with its size.",
+            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A thread reads as a note with a heading per message. A picture comes back as an image you can look at. A PDF answers with its size.",
             json!({
                 "path": { "type": "string", "description": file },
                 "section": { "type": "string", "description": "optional heading to read under; a distinct part of it is enough" },
