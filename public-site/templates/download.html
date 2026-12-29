@@ -30,7 +30,7 @@
         <div class="dl-table">
           <h3>CLI</h3>
           <div class="cmd"><span>Homebrew</span><code>brew tap lockbook/lockbook &amp;&amp; brew install lockbook</code></div>
-          <div class="cmd"><span>Cargo</span><code>cargo install lockbook</code></div>
+          <div class="cmd"><span><a href="https://crates.io/crates/lockbook">Cargo</a></span><code>cargo install lockbook</code></div>
           <div class="cmd"><span>Binary</span><a href="https://github.com/lockbook/lockbook/releases/latest/download/lockbook-cli-macos.tar.gz">lockbook-cli-macos.tar.gz</a></div>
         </div>
         <p class="dl-note">Then set up <a href="/docs/cli.html#completions">tab completion</a>; it is how the CLI is meant to be driven.</p>
@@ -54,18 +54,18 @@
       <div class="dl-panel" id="dl-linux" role="tabpanel" aria-labelledby="dl-tab-linux">
         <div class="dl-table">
           <h3>Desktop</h3>
-          <div class="cmd"><span>Flatpak</span><code>flatpak install flathub net.lockbook.Lockbook</code></div>
-          <div class="cmd"><span>Snap</span><code>snap install lockbook-desktop</code></div>
-          <div class="cmd"><span>AUR</span><code>yay -S lockbook-desktop</code></div>
-          <div class="cmd"><span>Nix</span><code>nix-shell -p lockbook-desktop</code></div>
+          <div class="cmd"><span><a href="https://flathub.org/apps/net.lockbook.Lockbook">Flatpak</a></span><code>flatpak install flathub net.lockbook.Lockbook</code></div>
+          <div class="cmd"><span><a href="https://snapcraft.io/lockbook-desktop">Snap</a></span><code>snap install lockbook-desktop</code></div>
+          <div class="cmd"><span><a href="https://aur.archlinux.org/packages/lockbook-desktop">AUR</a></span><code>yay -S lockbook-desktop</code></div>
+          <div class="cmd"><span><a href="https://search.nixos.org/packages?channel=25.05&amp;show=lockbook-desktop&amp;from=0&amp;size=50&amp;sort=relevance&amp;type=packages&amp;query=lockbook-desktop">Nix</a></span><code>nix-shell -p lockbook-desktop</code></div>
           <div class="cmd"><span>Binary</span><a href="https://github.com/lockbook/lockbook/releases/latest/download/lockbook-linux">lockbook-linux</a></div>
         </div>
         <div class="dl-table">
           <h3>CLI</h3>
-          <div class="cmd"><span>Cargo</span><code>cargo install lockbook</code></div>
-          <div class="cmd"><span>AUR</span><code>yay -S lockbook</code></div>
-          <div class="cmd"><span>Snap</span><code>snap install lockbook</code></div>
-          <div class="cmd"><span>Nix</span><code>nix-shell -p lockbook</code></div>
+          <div class="cmd"><span><a href="https://crates.io/crates/lockbook">Cargo</a></span><code>cargo install lockbook</code></div>
+          <div class="cmd"><span><a href="https://aur.archlinux.org/packages/lockbook">AUR</a></span><code>yay -S lockbook</code></div>
+          <div class="cmd"><span><a href="https://snapcraft.io/lockbook">Snap</a></span><code>snap install lockbook</code></div>
+          <div class="cmd"><span><a href="https://search.nixos.org/packages?channel=25.05&amp;show=lockbook&amp;from=0&amp;size=50&amp;sort=relevance&amp;type=packages&amp;query=lockbook">Nix</a></span><code>nix-shell -p lockbook</code></div>
           <div class="cmd"><span>Binary</span><a href="https://github.com/lockbook/lockbook/releases/latest/download/lockbook-cli-linux">lockbook-cli-linux</a></div>
         </div>
         <p class="dl-note">Then set up <a href="/docs/cli.html#completions">tab completion</a>; it is how the CLI is meant to be driven.</p>
@@ -80,7 +80,7 @@
         </div>
         <div class="dl-table">
           <h3>CLI</h3>
-          <div class="cmd"><span>Cargo</span><code>cargo install lockbook</code></div>
+          <div class="cmd"><span><a href="https://crates.io/crates/lockbook">Cargo</a></span><code>cargo install lockbook</code></div>
           <div class="cmd"><span>Binary</span><a href="https://github.com/lockbook/lockbook/releases/latest/download/lockbook-windows-cli.zip">lockbook-windows-cli.zip</a></div>
           <div class="cmd"><span>Binary</span><a href="https://github.com/lockbook/lockbook/releases/latest/download/lockbook-windows-cli-arm.zip">lockbook-windows-cli-arm.zip</a></div>
         </div>
@@ -107,6 +107,8 @@
     padding:var(--s-sm) 0;border-top:1px solid var(--divider);
   }
   .cmd > span{font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg-3)}
+  .cmd > span a{color:var(--fg-2);text-decoration:underline;text-decoration-color:var(--stroke);text-underline-offset:3px}
+  .cmd > span a:hover{color:var(--accent);text-decoration-color:currentColor}
   .cmd code,.cmd > a{font-family:var(--mono);font-size:13px;white-space:pre-wrap;word-break:break-word}
   .cmd code{color:var(--fg)}
   .dl-note{margin-top:var(--s-md);color:var(--fg-3);font-size:15px;max-width:var(--measure)}
