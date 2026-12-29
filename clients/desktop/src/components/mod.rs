@@ -15,8 +15,8 @@ pub mod domain;
 pub mod foundation;
 
 pub use foundation::{
-    FixedPadContent, HOVER, ModePreference, PRESS, ROW_H, Radius, STROKE_HAIRLINE, Space, Spacer,
-    Theme, ThemeExt, ThemeFamily, TypeRole, claim, control_height, display_file_name,
+    ACCENTS, FixedPadContent, HOVER, ModePreference, PRESS, ROW_H, Radius, STROKE_HAIRLINE, Space,
+    Spacer, Theme, ThemeExt, ThemeFamily, TypeRole, claim, control_height, display_file_name,
     file_row_icon, handle_toggle_shortcut, install, origin, overlay_shadow, paint_plate_shadow,
     phosphor, phosphor_font_id, phosphor_ui_font_id, pin_shadow, place_at, plate_content_shadow,
     remaining_height, sense_click, set_mode_preference, set_theme_accent, set_theme_family,

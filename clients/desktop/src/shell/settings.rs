@@ -18,10 +18,10 @@
 //! ```
 
 use crate::components::{
-    Button, FixedPadContent, NavItem, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
-    TypeRole, control_height, form_group, form_picker, form_row, form_segmented, form_toggle,
-    form_toggle_detail, form_value, icon_button, phosphor, section_label, sheet_dim, theme_family,
-    ui_width, with_h_pad, with_overlay_scroll,
+    ACCENTS, Button, FixedPadContent, NavItem, Radius, STROKE_HAIRLINE, Space, Spacer, Theme,
+    ThemeFamily, TypeRole, control_height, form_group, form_picker, form_row, form_segmented,
+    form_toggle, form_toggle_detail, form_value, icon_button, phosphor, section_label, sheet_dim,
+    theme_family, ui_width, with_h_pad, with_overlay_scroll,
 };
 use egui::{
     Align, Area, CornerRadius, Id, Label, Layout, Order, Pos2, Rect, ScrollArea, Sense, Stroke,
@@ -29,7 +29,6 @@ use egui::{
 };
 
 use workspace_rs::style::swatches::swatches;
-use workspace_rs::theme::palette_v2::Palette;
 
 use super::ShellApp;
 use super::action::Action as A;
@@ -363,20 +362,12 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 queue.push(A::PreviewThemeFamily((want != saved).then_some(want)));
             }
         }
-        const HUES: [Palette; 6] = [
-            Palette::Red,
-            Palette::Yellow,
-            Palette::Green,
-            Palette::Cyan,
-            Palette::Blue,
-            Palette::Magenta,
-        ];
-        let colors = HUES.map(|p| t.fg().get_color(p));
-        let mut hue = HUES.iter().position(|&p| p == t.accent_hue);
+        let colors = ACCENTS.map(|p| t.ink(p));
+        let mut hue = ACCENTS.iter().position(|&p| p == t.accent_hue);
         form_row(ui, t, "Accent", |ui| {
             if swatches(ui, t, &colors, &mut hue).changed() {
                 if let Some(i) = hue {
-                    queue.push(A::SetThemeAccent(HUES[i]));
+                    queue.push(A::SetThemeAccent(ACCENTS[i]));
                 }
             }
         });

@@ -21,13 +21,24 @@ pub enum ModePreference {
     Dark,
 }
 
+/// The accents to pick from, text's own color first.
+pub const ACCENTS: [Palette; 7] = [
+    Palette::Black,
+    Palette::Red,
+    Palette::Yellow,
+    Palette::Green,
+    Palette::Cyan,
+    Palette::Blue,
+    Palette::Magenta,
+];
+
 /// Built-in palette poles. Light/dark mode is separate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum ThemeFamily {
     #[default]
     Mnemonic,
     Apple,
-    Darcula,
+    Dracula,
     IntelliJ,
     VsCode,
     Catppuccin,
@@ -37,7 +48,7 @@ impl ThemeFamily {
     pub const ALL: [ThemeFamily; 6] = [
         Self::Mnemonic,
         Self::Apple,
-        Self::Darcula,
+        Self::Dracula,
         Self::IntelliJ,
         Self::VsCode,
         Self::Catppuccin,
@@ -45,6 +56,10 @@ impl ThemeFamily {
 
     /// The family saved under `name`; the default for a name no family has.
     pub fn from_name(name: &str) -> Self {
+        // what Dracula was saved as until it was renamed
+        if name == "darcula" {
+            return Self::Dracula;
+        }
         Self::ALL
             .into_iter()
             .find(|f| f.name() == name)
@@ -56,7 +71,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => "mnemonic",
             Self::Apple => "apple",
-            Self::Darcula => "darcula",
+            Self::Dracula => "dracula",
             Self::IntelliJ => "intellij",
             Self::VsCode => "vscode",
             Self::Catppuccin => "catppuccin",
@@ -68,7 +83,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => "Mnemonic",
             Self::Apple => "Apple",
-            Self::Darcula => "Darcula",
+            Self::Dracula => "Dracula",
             Self::IntelliJ => "IntelliJ",
             Self::VsCode => "VS Code",
             Self::Catppuccin => "Catppuccin",
@@ -79,7 +94,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => Theme::mnemonic(mode),
             Self::Apple => Theme::apple(mode),
-            Self::Darcula => Theme::dracula(mode),
+            Self::Dracula => Theme::dracula(mode),
             Self::IntelliJ => Theme::intellij(mode),
             Self::VsCode => Theme::vscode(mode),
             Self::Catppuccin => Theme::catppuccin(mode),
