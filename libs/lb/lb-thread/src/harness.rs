@@ -173,7 +173,6 @@ pub(crate) struct Spawn<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub permission_mode: Option<&'a str>,
-    pub artifacts: bool,
 }
 
 pub(crate) enum Rewound {

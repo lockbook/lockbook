@@ -20,7 +20,6 @@ pub enum Command {
         /// Codex speed for a new turn. Steering leaves the running turn unchanged.
         service_tier: Option<String>,
         permission_mode: Option<String>,
-        artifacts: bool,
     },
     Stop,
     SendNow,

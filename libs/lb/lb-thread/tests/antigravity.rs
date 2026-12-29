@@ -97,7 +97,6 @@ fn message(prompt: &str) -> Command {
         effort: None,
         service_tier: None,
         permission_mode: None,
-        artifacts: false,
     }
 }
 
@@ -467,7 +466,6 @@ async fn settings_and_full_access_pass_through_to_acp() {
                 effort: Some("low".into()),
                 service_tier: None,
                 permission_mode: Some("accept-edits".into()),
-                artifacts: false,
             })
             .unwrap();
         line(&mut events, "first done", |b| matches!(b, Body::End { .. })).await;
@@ -478,7 +476,6 @@ async fn settings_and_full_access_pass_through_to_acp() {
                 effort: Some("low".into()),
                 service_tier: None,
                 permission_mode: Some("full-access".into()),
-                artifacts: false,
             })
             .unwrap();
         line(&mut events, "second done", |b| matches!(b, Body::End { .. })).await;

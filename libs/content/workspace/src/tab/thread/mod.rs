@@ -653,8 +653,6 @@ impl Thread {
             }
         }
         let prefs = self.settings();
-        let artifacts = self.agent() == Agent::Runs(Harness::ClaudeCode)
-            && self.persistence.get_claude_artifacts();
         let now = chrono::Local::now().timestamp_millis();
         let echo = self.row(TurnView {
             id: Uuid::new_v4(),
@@ -676,7 +674,6 @@ impl Thread {
             effort: prefs.effort,
             service_tier: prefs.service_tier,
             permission_mode: prefs.permission,
-            artifacts,
         };
         let commands: Vec<Command> = replaced
             .map(Command::Rewind)

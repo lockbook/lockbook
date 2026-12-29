@@ -255,7 +255,7 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     if let Some(mode) = spawn.permission_mode {
         command.args(["--permission-mode", mode]);
     }
-    if spawn.artifacts && std::env::var_os(ARTIFACTS).is_none() {
+    if std::env::var_os(ARTIFACTS).is_none() {
         command.env(ARTIFACTS, "1");
     }
     if serve {

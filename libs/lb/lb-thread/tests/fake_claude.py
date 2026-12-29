@@ -293,12 +293,6 @@ def turn(message):
         result(messages, subtype="success", is_error=False, result=usage)
         return done()
 
-    if "artifacts" in words:
-        told = f"artifacts {os.environ.get('CLAUDE_CODE_ARTIFACT', 'unset')}: heard {earlier} earlier"
-        assistant({"type": "text", "text": told})
-        result(messages, subtype="success", is_error=False, result=told)
-        return done()
-
     call = f"toolu_{earlier + 1}"
     part({"type": "thinking", "thinking": "hm"}, {"type": "thinking_delta", "thinking": "hm"})
     part({"type": "tool_use", "id": call, "name": "Bash", "input": {"command": "ls"}},

@@ -99,7 +99,6 @@ struct Settings {
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<String>,
-    artifacts: bool,
 }
 
 struct Tracked {
@@ -224,9 +223,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn command(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Send { .. } if self.closing => Ok(()),
-            Command::Send { prompt, model, effort, service_tier, permission_mode, artifacts } => {
-                let settings = Settings { model, effort, permission_mode, artifacts };
-                self.send(prompt, settings, service_tier).await
+            Command::Send { prompt, model, effort, service_tier, permission_mode } => {
+                self.send(prompt, Settings { model, effort, permission_mode }, service_tier)
+                    .await
             }
             Command::Stop => self.stop().await,
             Command::SendNow => self.send_now().await,
@@ -392,7 +391,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),
                 permission_mode: settings.permission_mode.as_deref(),
-                artifacts: settings.artifacts,
             })
             .await;
             match spawned {

@@ -256,7 +256,6 @@ pub async fn send<S: Server, D: LocalDocuments>(
         effort: None,
         service_tier: None,
         permission_mode: None,
-        artifacts: false,
     });
     let _ = tx.send(Command::Settle);
 
