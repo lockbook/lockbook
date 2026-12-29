@@ -328,6 +328,7 @@ mod tests {
     fn the_model_on_this_device_calls_a_tool_it_was_given() {
         let Some(listed) = models().into_iter().find(|m| m.id == ON_DEVICE) else { return };
         let provider = Provider {
+            kind: None,
             name: "apple".into(),
             base_url: String::new(),
             api_key: None,

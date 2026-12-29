@@ -31,7 +31,7 @@ const SERVER_BETAS: &str = "web-fetch-2025-09-10,code-execution-2025-08-25";
 const THINKING_BETAS: &str = "interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01";
 pub const OUT_OF_ROOM: &str = "the reply ran out of room before it finished";
 const PAUSED: &str = "the search ran long and paused here; send a message to have it go on";
-const REFUSED: &str = "the model declined to answer";
+pub(super) const REFUSED: &str = "the model declined to answer";
 
 #[derive(Deserialize)]
 struct Event {
@@ -70,15 +70,15 @@ struct Delta {
 /// and calls. The API wants each back unmodified and in place with the tool
 /// results, so the first call carries them as its echo.
 #[derive(Serialize, Deserialize)]
-struct Thought {
-    after_text: bool,
-    calls_before: usize,
-    block: Value,
+pub(super) struct Thought {
+    pub(super) after_text: bool,
+    pub(super) calls_before: usize,
+    pub(super) block: Value,
 }
 
 impl Thought {
     /// The thoughts `calls` came with, in the order they arrived.
-    fn of(provider: &Provider, calls: &[Call]) -> Vec<Thought> {
+    pub(super) fn of(provider: &Provider, calls: &[Call]) -> Vec<Thought> {
         calls
             .iter()
             .filter_map(|call| call.echo.as_ref())
@@ -88,7 +88,7 @@ impl Thought {
             .collect()
     }
 
-    fn echo(thoughts: &[Thought], provider: &Provider) -> Echo {
+    pub(super) fn echo(thoughts: &[Thought], provider: &Provider) -> Echo {
         Echo { provider: provider.name.clone(), content: json!({ "thinking": thoughts }) }
     }
 }
@@ -123,7 +123,7 @@ fn served(name: &str, input: &Value, content: &Value) -> Served {
 
 /// The blocks of a call Anthropic ran itself, when `call` is one and they
 /// were kept for this provider: they go back in place of the call.
-fn kept<'a>(provider: &Provider, call: &'a Call) -> Option<&'a Vec<Value>> {
+pub(super) fn kept<'a>(provider: &Provider, call: &'a Call) -> Option<&'a Vec<Value>> {
     let echo = call.echo.as_ref().filter(|e| e.provider == provider.name)?;
     echo.content["served"].as_array()
 }

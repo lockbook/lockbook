@@ -2,7 +2,7 @@
 name = "lb-chat"
 version = "26.12.4"
 edition = "2021"
-description = "Lockbook's own agent: runs a thread's turns against Anthropic, with the vault as its tools."
+description = "Lockbook's own agent: runs a thread's turns against Anthropic or OpenAI, with the vault as its tools."
 repository = "https://github.com/lockbook/lockbook"
 license = "BSD-3-Clause"
 

@@ -12,7 +12,7 @@ use egui::{
     Align, Align2, Color32, FontId, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Order, Pos2,
     Response, RichText, ScrollArea, Sense, Shape, Stroke, TouchPhase, Ui, UiBuilder, pos2, vec2,
 };
-use lb_chat::ModelInfo;
+use lb_chat::{Kind, ModelInfo};
 use lb_rs::model::thread::TaskKind;
 use lb_thread::render::{Step, Tool, duration, model_name};
 
@@ -86,7 +86,6 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Haiku", Some("haiku")),
     ("Default", None),
 ];
-const ADD_KEY: &str = "anthropic-key";
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -144,6 +143,7 @@ enum Pick {
     Folder,
     Permission(Option<String>),
     Model(Option<String>),
+    AddKey(Kind),
     Effort(Option<String>),
     Speed(Option<String>),
     Update,
@@ -261,8 +261,8 @@ impl Thread {
                     |key: Key| ui.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
                 let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
                 let mut took = None;
-                if pressed(Key::Escape) && self.keying {
-                    self.keying = false;
+                if pressed(Key::Escape) && self.keying.is_some() {
+                    self.keying = None;
                     took = Some(Key::Escape);
                 } else if pressed(Key::Escape) && self.signing_hint().is_some() {
                     self.stop_signing();
@@ -525,8 +525,8 @@ impl Thread {
                                      web."
                             }
                             (true, true) => {
-                                "Lockbook's agent answers with Claude, through an Anthropic \
-                                     API key of yours. Paste one below: it's kept in your notes \
+                                "Lockbook's agent answers with Claude or GPT, through an \
+                                     Anthropic or OpenAI API key of yours. Paste one below: it's kept in your notes \
                                      under /.agent/providers, and reaches your other devices with \
                                      them."
                             }
@@ -1375,20 +1375,22 @@ impl Thread {
         self.text_rect = text_rect;
         let agent = self.agent();
         let lockbook = agent == Agent::Lockbook;
-        let keying = lockbook && (self.keyless || self.keying);
+        let keying = lockbook && (self.keyless || self.keying.is_some());
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
             let row = self.composer.row_height();
             let signing = self
                 .signing_hint()
                 .map(|hint| format!("{hint} (Esc to go back)"));
-            let hint = match (keying, self.keyless) {
-                (true, true) => "Paste your Anthropic API key",
-                (true, false) => "Paste your Anthropic API key (Esc to go back)",
-                (false, _) => signing.as_deref().unwrap_or("Message this thread"),
+            let hint = match (keying, self.keying) {
+                (true, Some(kind)) => {
+                    format!("Paste your {} API key (Esc to go back)", kind.title())
+                }
+                (true, None) => "Paste your Anthropic or OpenAI API key".to_string(),
+                (false, _) => signing.unwrap_or_else(|| "Message this thread".to_string()),
             };
             let hint = ui.painter().layout_no_wrap(
-                hint.into(),
+                hint,
                 FontId::proportional(COMPOSER_TEXT_SIZE),
                 t.neutral(),
             );
@@ -1498,11 +1500,13 @@ impl Thread {
         let choosing =
             self.forking.is_none() && harnesses.iter().any(|(_, value)| *value != agent.pref());
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
-        let key =
-            (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
+        let unkeyed: Vec<Kind> = Kind::ALL
+            .into_iter()
+            .filter(|kind| lockbook && !self.keyed.contains(kind))
+            .collect();
         let listed = |model: &Model| (model.name.clone(), Some(model.id.clone()));
         let mut models: Options = match agent {
-            Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
+            Agent::Lockbook => self.models.iter().map(offered).collect(),
             Agent::Runs(Harness::ClaudeCode) if !self.claude_models.is_empty() => self
                 .claude_models
                 .iter()
@@ -1852,7 +1856,9 @@ impl Thread {
                     );
                     let page_id = model_resp.id.with("agent_page");
                     let show_agents = if context_menu::is_open(&model_resp) {
-                        ui.ctx().data(|d| d.get_temp::<bool>(page_id)).unwrap_or(false)
+                        ui.ctx()
+                            .data(|d| d.get_temp::<bool>(page_id))
+                            .unwrap_or(false)
                     } else {
                         ui.ctx().data_mut(|d| d.remove::<bool>(page_id));
                         false
@@ -1922,9 +1928,7 @@ impl Thread {
                                 return;
                             }
 
-                            if models.len() > 1
-                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
-                            {
+                            if models.len() > 1 || !unkeyed.is_empty() {
                                 let inline_count = if models.len() <= 5 { models.len() } else { 4 };
                                 menu.header("Model");
                                 for (label, value) in models.iter().take(inline_count) {
@@ -1944,6 +1948,10 @@ impl Thread {
                                         selected_overflow,
                                         Pick::BrowseModels,
                                     );
+                                }
+                                for kind in &unkeyed {
+                                    let label = format!("Add an {} key…", kind.title());
+                                    menu.item_plain(label, Pick::AddKey(*kind));
                                 }
                             }
                             if let Some(label) = &update_label {
@@ -2004,8 +2012,8 @@ impl Thread {
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
                                     | Pick::Update
-                            ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
-|| matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
+                                    | Pick::Model(..)
+                            ) || matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
                         },
                         |trigger, sub| {
                             let Pick::BrowseModels = trigger else { return };
@@ -2088,24 +2096,9 @@ impl Thread {
             Some(Pick::Permission(permission)) => {
                 self.set_prefs(ThreadPrefs { permission, ..prefs })
             }
-            Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
+            Some(Pick::AddKey(kind)) => self.keying = Some(kind),
             Some(Pick::Model(model)) => {
-                let listed = match agent {
-                    Agent::Runs(harness @ (Harness::Codex | Harness::Antigravity)) => {
-                        self.harness_model(harness, model.as_deref())
-                    }
-                    _ => None,
-                };
-                let key = format!(
-                    "{}:{}",
-                    agent.pref().as_deref().unwrap_or("claude_code"),
-                    model.as_deref().unwrap_or("default"),
-                );
-                let remembered = self
-                    .persistence
-                    .get_model_effort(&key)
-                    .filter(|e| listed.is_none_or(|m| m.efforts.contains(e)));
-                self.set_prefs(ThreadPrefs { model, effort: remembered, ..prefs });
+                self.choose_model(model);
                 ui.ctx().request_repaint();
             }
             Some(Pick::Effort(effort)) => {
@@ -2135,8 +2128,9 @@ impl Thread {
                 match keying {
                     true => {
                         self.keyless = false;
-                        self.keying = true;
-                        self.offer(Some(text));
+                        let kind = self.keying.unwrap_or_else(|| Kind::of_key(&text));
+                        self.keying = Some(kind);
+                        self.offer(Some((kind, text)));
                     }
                     false => self.send(text),
                 }

@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use egui::{Id, Pos2, Rect};
-use lb_chat::{ModelInfo, Provider};
+use lb_chat::{Kind, ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
@@ -103,8 +103,8 @@ pub struct Thread {
     rechecking: Option<Receiver<Result<Account, String>>>,
     focused: bool,
     keyless: bool,
-    keyed: bool,
-    keying: bool,
+    keyed: Vec<Kind>,
+    keying: Option<Kind>,
     asked: bool,
     offering: Option<Receiver<Offered>>,
 
@@ -362,7 +362,12 @@ fn wire(
 const INHERIT_WAIT: Duration = Duration::from_secs(1);
 const COMPOSER_TEXT_SIZE: f32 = 15.0;
 
-type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
+struct Offered {
+    models: Option<Vec<ModelInfo>>,
+    keyed: Vec<Kind>,
+    added: Option<String>,
+    error: Option<String>,
+}
 
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
@@ -415,8 +420,8 @@ impl Thread {
             rechecking: None,
             focused: true,
             keyless: false,
-            keyed: false,
-            keying: false,
+            keyed: Vec::new(),
+            keying: None,
             asked: false,
             offering: None,
             buffer: Buffer::new(bytes),
@@ -853,17 +858,43 @@ impl Thread {
         self.asked = false;
     }
 
-    fn offer(&mut self, key: Option<String>) {
+    fn choose_model(&mut self, model: Option<String>) {
+        let (agent, prefs) = (self.agent(), self.settings());
+        let listed = match agent {
+            Agent::Runs(harness @ (Harness::Codex | Harness::Antigravity)) => {
+                self.harness_model(harness, model.as_deref())
+            }
+            _ => None,
+        };
+        let key = format!(
+            "{}:{}",
+            agent.pref().as_deref().unwrap_or("claude_code"),
+            model.as_deref().unwrap_or("default"),
+        );
+        let remembered = self
+            .persistence
+            .get_model_effort(&key)
+            .filter(|e| listed.is_none_or(|m| m.efforts.contains(e)));
+        self.set_prefs(ThreadPrefs { model, effort: remembered, ..prefs });
+    }
+
+    fn offer(&mut self, key: Option<(Kind, String)>) {
         let lb = self.core.clone();
         let offer = move || {
-            let kept = key.map(|key| Provider::keep_key(&lb, &key));
-            let keyed = Provider::keyed(&lb).is_some();
-            let error = match (kept, keyed) {
-                (Some(Err(err)), _) => Some(err),
-                (Some(Ok(())), false) => Some("Anthropic didn't accept that key.".to_string()),
-                _ => None,
+            let kept = key.map(|(kind, key)| (kind, Provider::keep_key(&lb, kind, &key)));
+            let (added, error) = match kept {
+                None => (None, None),
+                Some((_, Err(err))) => (None, Some(err)),
+                Some((kind, Ok(()))) => match Provider::keyed(&lb, kind) {
+                    Some(models) => (models.into_iter().next().map(|m| m.id), None),
+                    None => (None, Some(format!("{} didn't accept that key.", kind.title()))),
+                },
             };
-            (Provider::offered(&lb), keyed, error)
+            let keyed = Kind::ALL
+                .into_iter()
+                .filter(|kind| Provider::keyed(&lb, *kind).is_some())
+                .collect();
+            Offered { models: Provider::offered(&lb), keyed, added, error }
         };
         self.offering = Some(spawn(&self.ctx, offer));
     }
@@ -873,12 +904,17 @@ impl Thread {
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
         }
-        if let Some((offered, keyed, error)) = arrived(&mut self.offering) {
-            self.keyless = offered.is_none();
+        if let Some(Offered { models, keyed, added, error }) = arrived(&mut self.offering) {
+            self.keyless = models.is_none();
+            self.keying = self
+                .keying
+                .filter(|kind| !self.keyless && !keyed.contains(kind));
             self.keyed = keyed;
-            self.keying &= !keyed && !self.keyless;
-            self.models = offered.unwrap_or_default();
+            self.models = models.unwrap_or_default();
             self.error = error.or(self.error.take());
+            if added.is_some() && self.lockbook() {
+                self.choose_model(added);
+            }
         }
         let codex = self.agent() == Agent::Runs(Harness::Codex);
         if codex && !std::mem::replace(&mut self.listed, true) {
