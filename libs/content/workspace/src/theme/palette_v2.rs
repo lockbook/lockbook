@@ -343,17 +343,17 @@ impl Theme {
         .readable()
     }
 
-    /// The iPhone, iPad, and Mac apps' theme, to match the system's own.
+    /// Apple's default system colors on its dark grey page. Magenta is purple.
     pub fn apple(current: Mode) -> Self {
         Self {
             current,
             dim: ThemeVariant {
-                black: hex_color!("#000000"),
+                black: hex_color!("#1C1C1E"),
                 white: hex_color!("#FFFFFF"),
                 red: hex_color!("#FF383C"),
                 green: hex_color!("#34C759"),
                 yellow: hex_color!("#FFCC00"),
-                blue: hex_color!("#006BC9"),
+                blue: hex_color!("#0088FF"),
                 magenta: hex_color!("#CB30E0"),
                 cyan: hex_color!("#00C0E8"),
             },
@@ -370,12 +370,6 @@ impl Theme {
             },
         }
         .readable()
-    }
-
-    pub fn apple_macos(current: Mode) -> Self {
-        let mut theme = Self::apple(current);
-        theme.dim.black = hex_color!("#101010");
-        theme.readable()
     }
 
     /// Light is Dracula's own light theme, Alucard.
@@ -587,10 +581,9 @@ mod tests {
 
     /// Every theme in both modes, and on black.
     fn themes() -> impl Iterator<Item = Theme> {
-        let make: [fn(Mode) -> Theme; 7] = [
+        let make: [fn(Mode) -> Theme; 6] = [
             Theme::mnemonic,
             Theme::apple,
-            Theme::apple_macos,
             Theme::dracula,
             Theme::intellij,
             Theme::vscode,

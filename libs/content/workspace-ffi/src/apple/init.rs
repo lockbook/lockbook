@@ -1,3 +1,4 @@
+use super::api::app_theme;
 use crate::WgpuWorkspace;
 use egui::FontDefinitions;
 use egui_wgpu_renderer::RendererState;
@@ -5,7 +6,7 @@ use lb_c::Lb;
 use std::ffi::c_void;
 use wgpu::SurfaceTargetUnsafe;
 use workspace_rs::register_fonts;
-use workspace_rs::theme::palette_v2::{Mode, Theme, ThemeExt as _};
+use workspace_rs::theme::palette_v2::{Mode, ThemeExt as _};
 use workspace_rs::theme::visuals;
 use workspace_rs::workspace::Workspace;
 
@@ -33,11 +34,7 @@ pub unsafe extern "C" fn init_ws(
 
     visuals::init(&renderer.context);
     let mode = if dark_mode { Mode::Dark } else { Mode::Light };
-    #[cfg(target_os = "macos")]
-    let theme = Theme::apple_macos(mode);
-    #[cfg(not(target_os = "macos"))]
-    let theme = Theme::apple(mode);
-    renderer.context.set_lb_theme(theme);
+    renderer.context.set_lb_theme(app_theme(mode));
 
     let workspace = Workspace::new(core, &renderer.context, persist, None);
     let mut fonts = FontDefinitions::default();

@@ -5,7 +5,7 @@ use lb_c::model::errors::Unexpected;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use workspace_rs::tab::{ClipContent, ExtendedInput as _};
-use workspace_rs::theme::palette_v2::{Mode, ThemeExt};
+use workspace_rs::theme::palette_v2::{Mode, Theme, ThemeExt};
 
 use super::response::*;
 
@@ -209,6 +209,12 @@ pub unsafe extern "C" fn get_open_in_new_tab(obj: *mut c_void) -> bool {
 pub unsafe extern "C" fn set_sidebar_open(obj: *mut c_void, open: bool) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
     obj.workspace.sidebar_open = open;
+}
+
+/// The Apple theme, on black where the app around the editor is black.
+pub fn app_theme(mode: Mode) -> Theme {
+    let theme = Theme::apple(mode);
+    if cfg!(target_os = "ios") { theme.with_black_page() } else { theme }
 }
 
 /// # Safety
