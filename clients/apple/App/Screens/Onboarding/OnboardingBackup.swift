@@ -24,7 +24,7 @@ struct BackupOptions: View {
             .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
 
             Button(action: model.finish) {
-                OnboardingButtonLabel("Continue")
+                OnboardingButtonLabel(model.backups.isEmpty ? "Continue" : "Start Writing")
             }
             .onboardingButton()
             .keyboardShortcut(.defaultAction)
@@ -142,7 +142,7 @@ struct BackupMethodForm: View {
         VStack(spacing: 0) {
             CopyRow(title: "Username", value: model.username)
             Divider().padding(.leading, 14)
-            CopyRow(title: "Password", value: model.compactKey)
+            CopyRow(title: "Password", value: model.compactKey, masked: true)
         }
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
     }
@@ -189,7 +189,7 @@ struct BackupMethodForm: View {
                     )
                     offered = true
                 } catch {
-                    self.error = "Couldn’t save the password. Copy the details below instead."
+                    self.error = "Couldn’t save the password. Try again, or copy the details below."
                 }
             }
         }
@@ -199,8 +199,13 @@ struct BackupMethodForm: View {
 private struct CopyRow: View {
     let title: String
     let value: String
+    var masked = false
 
     @State private var copied = false
+
+    private var shown: String {
+        masked ? "\(value.prefix(4)) •••• •••• \(value.suffix(4))" : value
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -209,10 +214,11 @@ private struct CopyRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Text(value)
+                Text(shown)
                     .font(.callout.monospaced())
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .accessibilityLabel(masked ? "Hidden" : value)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -270,6 +276,12 @@ private struct PhraseGrid: View {
 }
 
 private extension BackupMethod {
+    #if os(macOS)
+        static let otherDevice = "phone"
+    #else
+        static let otherDevice = "computer"
+    #endif
+
     var icon: String {
         switch self {
         case .device: "laptopcomputer.and.iphone"
@@ -280,15 +292,15 @@ private extension BackupMethod {
 
     var title: String {
         switch self {
-        case .device: "Use another device"
+        case .device: "Sign in on another device"
         case .passwordManager: "Save to a password manager"
-        case .phrase: "Write down 24 words"
+        case .phrase: "24-word phrase"
         }
     }
 
     var detail: String {
         switch self {
-        case .device: "Scan a code to sign in there."
+        case .device: "Back up your key and sync your notes automatically to your \(Self.otherDevice)."
         case .passwordManager: "Store your compact key."
         case .phrase: "Keep your key on paper."
         }
