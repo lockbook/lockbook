@@ -701,7 +701,7 @@ fn anthropic(said: &str) -> String {
             }
             let asked = String::from_utf8_lossy(&asked);
             let answered = asked.contains("\"tool_result\"");
-            let status = if asked.contains("sk-wrong") { "401 Unauthorized" } else { "200 OK" };
+            let status = if asked.contains("sk-ant-wrong") { "401 Unauthorized" } else { "200 OK" };
             let (kind, body) = match (asked.starts_with("GET"), answered) {
                 (true, _) => ("application/json", LISTING),
                 (false, false) => ("text/event-stream", call.as_str()),
@@ -731,27 +731,27 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     thread(&mut t).antigravity = "nowhere".into();
 
     until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
-    assert!(!thread(&mut t).keyed);
+    assert!(thread(&mut t).keyed.is_empty());
     if !thread(&mut t).keyless {
-        thread(&mut t).keying = true;
+        thread(&mut t).keying = Some(lb_chat::Kind::Anthropic);
     }
-    t.frame_with(vec![egui::Event::Text("sk-wrong".into())]);
+    t.frame_with(vec![egui::Event::Text("sk-ant-wrong".into())]);
     t.frame_with(vec![key(egui::Key::Enter)]);
     until(&mut t, "the key is refused", |thread| thread.error.is_some());
-    assert!(thread(&mut t).keyless || thread(&mut t).keying);
-    let typed = t.frame_with(vec![egui::Event::Text("sk-test".into())]);
+    assert!(thread(&mut t).keyless || thread(&mut t).keying.is_some());
+    let typed = t.frame_with(vec![egui::Event::Text("sk-ant-test".into())]);
     assert!(typed.text_interaction_rect.is_some() && typed.markdown_editor_text_updated);
     t.frame_with(vec![key(egui::Key::Enter)]);
     assert_eq!(thread(&mut t).draft(), "");
-    until(&mut t, "the key is taken", |thread| thread.keyed);
+    until(&mut t, "the key is taken", |thread| !thread.keyed.is_empty());
     let keyed = thread(&mut t);
     assert_eq!(keyed.error, None);
-    assert!(!keyed.keying);
+    assert!(keyed.keying.is_none());
     assert!(keyed.rows.is_empty() && keyed.sending.is_empty());
     let offered: Vec<&str> = keyed.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(offered[..2], ["claude-test-2", "claude-other-1"]);
     let kept = String::from_utf8(t.ws.core.read_document(provider).unwrap()).unwrap();
-    assert!(kept.contains("sk-test") && kept.contains(&base_url));
+    assert!(kept.contains("sk-ant-test") && kept.contains(&base_url));
 
     t.frame_with(vec![egui::Event::Text("what do the notes say?".into())]);
     t.frame_with(vec![key(egui::Key::Enter)]);
@@ -766,6 +766,67 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     assert!(session.is_some_and(|session| session.harness == lb_chat::HARNESS));
     assert_eq!(thread.host(), Host::Here);
     assert!(thread.focused_field().is_some());
+}
+
+#[test]
+fn an_openai_key_is_added_beside_an_anthropic_one() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let openai = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut asked = [0u8; 65536];
+            let read = sock.read(&mut asked).unwrap_or(0);
+            let body = match asked[..read].starts_with(b"GET") {
+                true => {
+                    r#"{"data":[{"id":"gpt-6.3-astra","created":2},{"id":"gpt-6-luna","created":1}]}"#
+                }
+                false => concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello from gpt\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+                ),
+            };
+            let _ = sock.write_all(
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").as_bytes(),
+            );
+        }
+    });
+    let mut t = TestWs::new();
+    let files = [
+        ("anthropic", anthropic("unused"), "claude-test-2", "sk-ant-test"),
+        ("openai", openai, "gpt-6.3-astra", ""),
+    ];
+    for (kind, base_url, model, key) in files {
+        let path = format!("/.agent/providers/{kind}.json");
+        let file = serde_json::json!({ "kind": kind, "base_url": base_url, "model": model, "api_key": key });
+        let at = t.ws.core.create_at_path(&path).unwrap().id;
+        let file = file.to_string();
+        t.ws.core.write_document(at, file.as_bytes()).unwrap();
+    }
+    let id = t.doc("research.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    thread(&mut t).claude = "nowhere".into();
+    thread(&mut t).codex = "nowhere".into();
+    thread(&mut t).antigravity = "nowhere".into();
+    until(&mut t, "claude is offered", |thread| thread.keyed == [Kind::Anthropic]);
+
+    thread(&mut t).keying = Some(Kind::OpenAi);
+    t.frame_with(vec![egui::Event::Text("sk-proj-test".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    until(&mut t, "the key is taken", |thread| thread.keyed == Kind::ALL);
+    let keyed = thread(&mut t);
+    assert_eq!((keyed.keying, keyed.error.as_ref()), (None, None));
+    assert_eq!(keyed.settings().model.as_deref(), Some("gpt-6.3-astra"));
+    let offered: Vec<&str> = keyed.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(offered[..4], ["claude-test-2", "claude-other-1", "gpt-6.3-astra", "gpt-6-luna"]);
+
+    t.frame_with(vec![egui::Event::Text("hi".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Done)]);
+    assert_eq!(thread.rows[0].view.answer, "hello from gpt");
 }
 
 #[test]

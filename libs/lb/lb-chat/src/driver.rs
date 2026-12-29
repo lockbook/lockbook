@@ -22,7 +22,7 @@ use crate::provider::Provider;
 use crate::store::{LbStore, Store};
 use crate::tools::{ToolOutcome, Tools, normalize, shown};
 use crate::wire::apple::Asked;
-use crate::wire::{self, Call, Completion, Piece, Request};
+use crate::wire::{self, Call, Completion, Piece, Request, openai};
 
 pub const HARNESS: &str = "lockbook";
 /// Bytes of a tool result written to the thread.
@@ -658,6 +658,9 @@ fn title(name: &str, args: &Value) -> String {
 /// The share of a prompt that would have fit, from Anthropic's refusal of
 /// it as too long: "prompt is too long: N tokens > M maximum".
 fn overflow(err: &str) -> Option<f64> {
+    if err.contains(openai::TOO_LONG) {
+        return Some(0.5);
+    }
     let said = &err[err.find("prompt is too long")?..];
     let mut numbers = said
         .split(|c: char| !c.is_ascii_digit())
@@ -686,6 +689,7 @@ mod tests {
     fn a_prompt_too_long_says_how_much_fits() {
         let refused = "400 Bad Request: prompt is too long: 1018035 tokens > 1000000 maximum";
         assert!((overflow(refused).unwrap() - 1_000_000.0 / 1_018_035.0).abs() < 1e-9);
+        assert_eq!(overflow("400 Bad Request: Too long (context_length_exceeded)"), Some(0.5));
         assert_eq!(overflow("429 Too Many Requests"), None);
     }
 
@@ -935,6 +939,7 @@ mod tests {
             return;
         };
         let provider = Provider {
+            kind: None,
             name: "apple".into(),
             base_url: String::new(),
             api_key: None,

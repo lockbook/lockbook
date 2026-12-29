@@ -1,8 +1,9 @@
 //! Request and completion types, and the wires that carry them: Anthropic
-//! messages, and Apple's models on the device and in Private Cloud Compute.
+//! messages, OpenAI responses, and Apple's models on the device and in Private Cloud Compute.
 
 pub mod anthropic;
 pub mod apple;
+pub mod openai;
 
 use std::time::Duration;
 
@@ -11,15 +12,16 @@ use serde_json::Value;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::provider::Provider;
+use crate::provider::{Kind, Provider};
 
 pub async fn complete(
     client: &reqwest::Client, provider: &Provider, req: &Request, deltas: &UnboundedSender<Piece>,
     asking: &UnboundedSender<apple::Asked>,
 ) -> Result<Completion, String> {
-    match apple::is(&provider.model) {
-        true => apple::complete(provider, req, deltas, asking).await,
-        false => anthropic::complete(client, provider, req, deltas).await,
+    match provider.kind {
+        None => apple::complete(provider, req, deltas, asking).await,
+        Some(Kind::Anthropic) => anthropic::complete(client, provider, req, deltas).await,
+        Some(Kind::OpenAi) => openai::complete(client, provider, req, deltas).await,
     }
 }
 
@@ -210,9 +212,17 @@ pub(crate) fn unsent(err: reqwest::Error) -> String {
 /// provider's JSON.
 pub(crate) fn explain(status: reqwest::StatusCode, body: &str) -> String {
     let said = serde_json::from_str::<Value>(body).ok();
-    let message = said.as_ref().and_then(|v| v["error"]["message"].as_str());
-    let detail: String = message.unwrap_or(body.trim()).chars().take(500).collect();
+    let message = said.as_ref().and_then(|v| worded(&v["error"]));
+    let detail = message.unwrap_or_else(|| body.trim().chars().take(500).collect());
     if detail.is_empty() { status.to_string() } else { format!("{status}: {detail}") }
+}
+
+pub(crate) fn worded(error: &Value) -> Option<String> {
+    let message: String = error["message"].as_str()?.chars().take(500).collect();
+    Some(match error["code"].as_str() {
+        Some(code) => format!("{message} ({code})"),
+        None => message,
+    })
 }
 
 /// Splits a byte stream into SSE `data:` payloads. Bytes are decoded per
