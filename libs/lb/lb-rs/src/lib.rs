@@ -47,6 +47,7 @@ pub struct Lb<S = Network, D = AsyncDocs> {
     pub docs: D,
     pub client: S,
     pub events: EventSubs,
+    pub cache: Cache,
     pub status: StatusUpdater,
     pub syncer: Syncer,
     /// Does this device create attachments folders? Gates creating them and nothing else: a device
@@ -132,11 +133,13 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     ) -> LbResult<Self> {
         let keychain = Keychain::from(db.schema.account.as_ref());
         let entropy = Entropy::new(&config);
+        let events = EventSubs::default();
+        events.advance(db.last_modified());
+        let cache = Cache::new(config.list_attachments);
         let db = Arc::new(RwLock::new(db));
 
         let status = StatusUpdater::default();
         let syncer = Default::default();
-        let events = EventSubs::default();
         let user_last_seen = Arc::new(RwLock::new(Instant::now()));
         let user_wake = Arc::new(Notify::new());
 
@@ -151,6 +154,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             attachments_folders: ATTACHMENTS_FOLDERS,
             live: Default::default(),
             events,
+            cache,
             status,
             user_last_seen,
             user_wake,
@@ -166,6 +170,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         #[cfg(not(target_family = "wasm"))]
         if !result.config.read_only {
             result.setup_syncer();
+            result.setup_cache();
             result.setup_status().await?;
         }
 
@@ -197,6 +202,7 @@ use io::server::Server;
 use model::core_config::Config;
 use model::entropy::Entropy;
 pub use model::errors::{LbErrKind, LbResult};
+use service::cache::Cache;
 use service::events::EventSubs;
 use service::keychain::Keychain;
 use std::path::Path;

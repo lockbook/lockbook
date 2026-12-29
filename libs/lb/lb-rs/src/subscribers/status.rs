@@ -208,13 +208,14 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let mut status = self.status.current_status.write().await;
             self.reset_in_flight_sync(&mut status);
         }
-        self.process_event(Event::IpcChangesApplied).await
+        self.process_event(Event::IpcChangesApplied(self.events.seq()))
+            .await
     }
 
     async fn process_event(&self, e: Event) -> LbResult<()> {
         let current = self.status.current_status.read().await.clone();
         match e {
-            Event::IpcChangesApplied => {
+            Event::IpcChangesApplied(_) => {
                 let mut current = current;
                 current.dirty_locally = self.local_changes().await;
                 current.pending_shares = !self.get_pending_shares().await?.is_empty();
@@ -226,7 +227,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 self.set_status(current).await?;
                 self.spawn_recompute_usage().await;
             }
-            Event::MetadataChanged(_) | Event::DocumentWritten(_, _) => {
+            Event::MetadataChanged(..) | Event::DocumentWritten(..) => {
                 self.compute_dirty_locally(current).await?;
                 self.spawn_recompute_usage().await;
             }

@@ -132,6 +132,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             tree.create_attachments(self.entropy.id(), self.entropy.key(), &id, &self.keychain)?;
         }
 
+        tx.recheck_all();
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -201,6 +202,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         tree.delete_share(id, maybe_encrypted_for, &self.keychain)?;
 
+        tx.recheck_all();
         tx.end();
         self.events.meta_changed(Actor::User(None));
 

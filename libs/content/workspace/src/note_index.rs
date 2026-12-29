@@ -203,14 +203,14 @@ impl NoteIndex {
             while let Some(event) = next_event(&mut events, &mut stopped) {
                 let Some(files) = files.upgrade() else { return };
                 match event {
-                    Ok(Event::DocumentWritten(id, _)) => {
+                    Ok(Event::DocumentWritten(id, ..)) => {
                         let markdown = lb.get_file_by_id(id).is_ok_and(|f| is_note(&f));
                         if let Some(note) = read(&lb, id).filter(|_| markdown) {
                             files.write().unwrap().notes.insert(id, note);
                         }
                     }
-                    Ok(Event::MetadataChanged(_)) => read_notes(&files, &lb, true),
-                    Ok(Event::IpcChangesApplied)
+                    Ok(Event::MetadataChanged(..)) => read_notes(&files, &lb, true),
+                    Ok(Event::IpcChangesApplied(_))
                     | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         read_notes(&files, &lb, false);
                     }

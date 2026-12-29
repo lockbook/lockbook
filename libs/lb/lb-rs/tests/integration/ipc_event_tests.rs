@@ -18,7 +18,7 @@ async fn catch_up_emits_an_ipc_event_for_document_changes() {
 
     let mut catch_ups = 0;
     while let Ok(event) = events.try_recv() {
-        catch_ups += matches!(event, Event::IpcChangesApplied) as usize;
+        catch_ups += matches!(event, Event::IpcChangesApplied(_)) as usize;
     }
     assert_eq!(catch_ups, 1);
     assert_eq!(reader.read_document(id).await.unwrap(), b"new");
@@ -27,7 +27,7 @@ async fn catch_up_emits_an_ipc_event_for_document_changes() {
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(
             event,
-            Event::IpcChangesApplied | Event::MetadataChanged(_) | Event::PendingSharesChanged
+            Event::IpcChangesApplied(_) | Event::MetadataChanged(..) | Event::PendingSharesChanged
         ));
     }
 }
@@ -67,7 +67,7 @@ async fn reading_in_another_instance_does_not_trigger_reload_notifications() {
     reader.begin_tx().await.end();
 
     while let Ok(event) = events.try_recv() {
-        assert!(!matches!(event, Event::IpcChangesApplied));
+        assert!(!matches!(event, Event::IpcChangesApplied(_)));
     }
 }
 
@@ -81,8 +81,8 @@ async fn local_writes_keep_their_existing_notifications() {
 
     core.create_at_path("doc.md").await.unwrap();
 
-    assert!(matches!(events.try_recv().unwrap(), Event::MetadataChanged(Actor::User(None))));
+    assert!(matches!(events.try_recv().unwrap(), Event::MetadataChanged(Actor::User(None), _)));
     while let Ok(event) = events.try_recv() {
-        assert!(!matches!(event, Event::IpcChangesApplied));
+        assert!(!matches!(event, Event::IpcChangesApplied(_)));
     }
 }

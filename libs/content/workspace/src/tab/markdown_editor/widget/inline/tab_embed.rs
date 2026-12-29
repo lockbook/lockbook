@@ -142,7 +142,7 @@ impl TabEmbeds {
         let mut writes = self.writes.borrow_mut();
         let writes = writes.get_or_insert_with(|| res.core.subscribe());
         while let Ok(event) = writes.try_recv() {
-            let Event::DocumentWritten(id, _) = event else { continue };
+            let Event::DocumentWritten(id, ..) = event else { continue };
             for slot in slots.values_mut() {
                 if slot.place.dest.backing_file() == Some(id) {
                     slot.reload = Some(load(res, slot.place.dest.clone()));

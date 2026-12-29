@@ -282,6 +282,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let mut local_staged = (&mut db.local_metadata).to_lazy().stage(None);
         local_staged.tree.removed = prunable_ids.iter().copied().collect();
         local_staged.promote()?;
+        tx.end();
 
         if !prunable_ids.is_empty() {
             self.events.meta_changed(Actor::Sync);
@@ -1235,6 +1236,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
             db.pub_key_lookup.insert(owner, username).unwrap();
         }
+        tx.end();
 
         if have_updates {
             self.events.meta_changed(Actor::Sync);
@@ -1498,8 +1500,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let sync_criteria = |e: Event| {
                 matches!(
                     e,
-                    Event::MetadataChanged(Actor::User(_))
-                        | Event::DocumentWritten(_, Actor::User(_))
+                    Event::MetadataChanged(Actor::User(_), _)
+                        | Event::DocumentWritten(_, Actor::User(_), _)
                 )
             };
 
