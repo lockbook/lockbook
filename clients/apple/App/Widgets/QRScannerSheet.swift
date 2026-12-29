@@ -18,7 +18,7 @@
                     .font(.title2)
                     .fontWeight(.semibold)
 
-                Text("On your other device, open your account keys in Settings and hold the code up to the camera.")
+                Text("Open Settings → Account on an existing device and hold its QR code up to the camera.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)

@@ -116,9 +116,9 @@ struct OnboardingHeading: View {
     @Environment(\.onboardingCentered) private var centered
 
     let title: String
-    let detail: LocalizedStringKey
+    let detail: LocalizedStringKey?
 
-    init(_ title: String, _ detail: LocalizedStringKey) {
+    init(_ title: String, _ detail: LocalizedStringKey? = nil) {
         self.title = title
         self.detail = detail
     }
@@ -130,9 +130,11 @@ struct OnboardingHeading: View {
                 .fontWeight(.semibold)
                 .accessibilityAddTraits(.isHeader)
 
-            Text(detail)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let detail {
+                Text(detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .multilineTextAlignment(centered ? .center : .leading)
         .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)

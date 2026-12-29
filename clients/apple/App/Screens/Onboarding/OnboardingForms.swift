@@ -11,10 +11,7 @@ struct CreateAccountForm: View {
         @Bindable var model = model
 
         VStack(alignment: .leading, spacing: 20) {
-            OnboardingHeading(
-                "Create your account",
-                "Your username can’t be changed later."
-            )
+            OnboardingHeading("Create your account")
 
             VStack(alignment: .leading, spacing: 8) {
                 TextField("Username", text: $model.username)
@@ -56,7 +53,7 @@ struct SignInForm: View {
         VStack(alignment: .leading, spacing: 20) {
             OnboardingHeading(
                 "Sign in with your key",
-                "Find it in Settings on a device where you’re already signed in."
+                "Settings → Account on an existing device"
             )
 
             VStack(alignment: .leading, spacing: 8) {
