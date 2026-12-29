@@ -9,7 +9,7 @@ impl<'ast> MdRender {
     pub fn text_format_html_inline(&self, parent: &AstNode<'_>) -> Format {
         Format {
             color: self.ctx.get_lb_theme().neutral_fg_secondary(),
-            background: self.ctx.get_lb_theme().neutral_bg_secondary(),
+            background: self.code_fill(),
             ..self.text_format_code_block(parent)
         }
     }

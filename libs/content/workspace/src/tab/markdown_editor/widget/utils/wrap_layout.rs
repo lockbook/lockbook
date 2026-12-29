@@ -2271,8 +2271,7 @@ impl MdRender {
                 if let FragmentContent::Embed { url, kind } = &frag.content {
                     let selected = self.draws_selected(frag.source_range);
                     if selected {
-                        // the tint below makes this the selection's color
-                        let ground = self.ctx.get_lb_theme().neutral_bg();
+                        let ground = self.ctx.get_lb_theme().selection();
                         ui.painter().rect_filled(screen_rect, 2.0, ground);
                     }
                     let scope = ui.scope_id();
@@ -2312,12 +2311,14 @@ impl MdRender {
                         ),
                     }
 
-                    // The embed's opaque fill hides the selection under it, so
-                    // tint it when the selection covers it (a partial overlap
-                    // reveals it to raw text instead).
+                    // An opaque embed hides the selection under it, so tint it
+                    // when the selection covers it (a partial overlap reveals
+                    // it to raw text instead).
                     if selected {
-                        let tint = self.ctx.get_lb_theme().selection_tint();
-                        ui.painter().rect_filled(screen_rect, 2.0, tint);
+                        if matches!(kind, EmbedKind::Image | EmbedKind::Tab) {
+                            let tint = self.ctx.get_lb_theme().selection_tint();
+                            ui.painter().rect_filled(screen_rect, 2.0, tint);
+                        }
                         self.selected_rects
                             .push(screen_rect.intersect(ui.clip_rect()));
                     }

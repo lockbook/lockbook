@@ -205,7 +205,7 @@ fn toolbar_table_tool(
     let hit = control_height();
     if !tool.enabled {
         let (rect, r) = ui.allocate_exact_size(Vec2::splat(hit), egui::Sense::hover());
-        mark.paint(ui.painter(), rect, t.neutral());
+        mark.paint(ui.painter(), rect, t.neutral_fg_secondary());
         tip_text(ui.ctx(), &r, tip);
         return false;
     }
@@ -289,12 +289,8 @@ fn show_table_picker(
                         let min = rect.min + Vec2::new(column as f32 * step, row as f32 * step);
                         let cell = Rect::from_min_size(min, Vec2::splat(cell_side));
                         let lit = picked.is_some_and(|(c, r)| column < c && row < r);
-                        let fill = if lit {
-                            t.accent().gamma_multiply(0.25)
-                        } else {
-                            t.neutral_bg_secondary()
-                        };
-                        let edge = if lit { t.accent() } else { t.neutral_bg_tertiary() };
+                        let fill = if lit { t.selection() } else { t.neutral_bg_secondary() };
+                        let edge = if lit { t.accent() } else { t.neutral() };
                         painter.rect_filled(cell, 2.0, fill);
                         painter.rect_stroke(
                             cell,

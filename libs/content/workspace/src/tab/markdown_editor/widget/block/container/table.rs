@@ -101,7 +101,7 @@ impl<'ast> MdRender {
                 // the rules between rows run edge to edge, under the fades;
                 // a drag float paints no fades
                 if !self.painting_drag_float {
-                    let stroke = egui::Stroke::new(1., theme.neutral_bg_tertiary());
+                    let stroke = egui::Stroke::new(1., theme.neutral());
                     let span = inside.x_range().intersection(clip.x_range());
                     let mut y = top_left.y;
                     for row in node.children() {

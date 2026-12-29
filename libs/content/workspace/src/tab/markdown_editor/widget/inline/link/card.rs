@@ -266,7 +266,8 @@ impl<'ast> MdEdit {
 
 /// Two faint bars standing in for the title/description while metadata loads.
 fn paint_skeleton(ui: &egui::Ui, rect: Rect) {
-    let color = ui.style().visuals.text_color().gamma_multiply(0.12);
+    let t = ui.ctx().get_lb_theme();
+    let color = t.step(t.neutral_bg_secondary(), 1.0);
     let cr = CornerRadius::same(3);
     let pad = CARD_PAD.pts();
     let bar = |y: f32, w: f32, h: f32| {

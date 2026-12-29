@@ -4,6 +4,7 @@ use egui::emath::easing::{back_out, cubic_in, cubic_out};
 use egui::{Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, lerp};
 use lb_rs::model::text::offset_types::{Grapheme, Graphemes, RangeExt as _};
 
+use crate::style::HOVER;
 use crate::style::chrome::{ANIM_MAX_SECS, Radius, STROKE_HAIRLINE, TOGGLE_ANIM_SECS};
 
 use crate::tab::markdown_editor::TouchTarget;
@@ -12,7 +13,7 @@ use crate::tab::markdown_editor::widget::utils::{
     consume_indent_columns_ceil, leading_indent_cols_ceil,
 };
 use crate::tab::markdown_editor::{Event, MdRender};
-use crate::theme::palette_v2::{Theme, ThemeExt};
+use crate::theme::palette_v2::ThemeExt;
 
 /// Checking: the box pops and the check springs in over this long.
 const POP_SECS: f32 = ANIM_MAX_SECS;
@@ -301,7 +302,7 @@ impl<'ast> MdRender {
             box_rect
         };
         if look.fill < 1.0 {
-            let outline = if hovered { theme.accent() } else { theme.neutral() };
+            let outline = if hovered { theme.accent() } else { theme.neutral_fg_secondary() };
             ui.painter().rect_stroke(
                 box_rect,
                 radius,
@@ -310,11 +311,8 @@ impl<'ast> MdRender {
             );
         }
         if look.fill > 0.0 {
-            let fill = if hovered {
-                theme.wash_toward_neutral_fg(theme.accent(), Theme::HOVER_WASH)
-            } else {
-                theme.accent()
-            };
+            let fill =
+                if hovered { theme.solid_step(theme.accent(), HOVER) } else { theme.accent() };
             ui.painter().rect_filled(
                 Rect::from_center_size(box_rect.center(), box_rect.size() * look.fill),
                 radius * look.fill,

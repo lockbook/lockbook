@@ -38,7 +38,7 @@ impl MdRender {
                 child_rect,
                 2.,
                 self.ctx.get_lb_theme().neutral_bg_secondary(),
-                egui::Stroke { width: 1., color: self.ctx.get_lb_theme().neutral_bg_tertiary() },
+                egui::Stroke { width: 1., color: self.ctx.get_lb_theme().neutral() },
                 egui::epaint::StrokeKind::Inside,
             );
         }

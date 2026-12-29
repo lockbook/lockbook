@@ -1149,7 +1149,6 @@ impl Thread {
     ) {
         let idx_id = self.salt.with("approval_idx");
         let agent = self.agent().title();
-        self.approval_code.renderer.code_block_fill = Some(t.neutral_bg());
 
         // Rounded top corners (> prompt box), flat bottom flush onto the prompt box.
         let corners =

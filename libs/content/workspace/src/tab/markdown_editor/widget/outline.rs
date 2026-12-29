@@ -15,8 +15,9 @@ use lb_rs::model::text::offset_types::Grapheme;
 
 use crate::style::sheet::sheet_dim;
 use crate::style::{
-    CHROME_BAND_GLYPH, EDGE_FADE, FG_HOVER, Radius, Space, ThemeExt as _, TypeRole, context_menu,
-    control_height, icon_button_glyph, overlay_scroll, paint_fade, phosphor, pin_shadow, tip_text,
+    CHROME_BAND_GLYPH, EDGE_FADE, HOVER, PRESS, Radius, Space, ThemeExt as _, TypeRole,
+    context_menu, control_height, icon_button_glyph, overlay_scroll, paint_fade, phosphor,
+    pin_shadow, tip_text,
 };
 use crate::theme::palette_v2::Theme;
 use crate::widgets::{GlyphonLabel, ShapedLabel, TextOverflow};
@@ -440,8 +441,8 @@ impl Scroll {
                 crate::style::chrome::HOVER_ANIM_SECS,
             );
             if on || hover > 0.0 {
-                let amount = if on { FG_HOVER } else { FG_HOVER * hover };
-                let wash = t.wash_toward_neutral_fg(ground, amount);
+                let steps = if on { PRESS } else { HOVER * hover };
+                let wash = t.step(ground, steps);
                 painter.rect_filled(rect, Radius::Sm.corner(), wash);
             }
             let text_rect = Rect::from_min_max(
@@ -533,7 +534,7 @@ fn fold_toggle(
     if resp.hovered() {
         let pad = vec2(Space::Xxs.pts(), Space::Xxs.pts());
         let well = Rect::from_center_size(caret.center(), g.size() + 2.0 * pad);
-        let wash = t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER);
+        let wash = t.step(t.neutral_bg(), HOVER);
         painter.rect_filled(well, Radius::Sm.corner(), wash);
     }
     painter.galley(at, g, color);

@@ -8,7 +8,7 @@ use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _, RangeIterExt};
 
 use comrak::nodes::NodeValue;
 
-use crate::style::{FG_HOVER, Radius, control_cursor, phosphor, tip_text};
+use crate::style::{HOVER, Radius, control_cursor, phosphor, tip_text};
 use crate::syntax::{Highlights, Lang, Role, agreeing, roles_in};
 use crate::tab::markdown_editor::input::Event;
 use crate::tab::markdown_editor::row_scroll::RowScroller;
@@ -54,11 +54,7 @@ pub struct CopyButton {
 impl CopyButton {
     pub fn paint(&self, ui: &Ui) {
         let theme = ui.ctx().get_lb_theme();
-        let fill = if self.hovered {
-            theme.wash_toward_neutral_fg(self.ground, FG_HOVER)
-        } else {
-            self.ground
-        };
+        let fill = if self.hovered { theme.step(self.ground, HOVER) } else { self.ground };
         let (glyph, ink) = if self.copied {
             (phosphor::CHECK, theme.neutral_fg())
         } else if self.hovered {
@@ -299,10 +295,7 @@ impl<'ast> MdRender {
     fn show_code_rows(
         &mut self, ui: &mut Ui, node: &'ast AstNode<'ast>, rect: Rect, rows: Vec<CodeRow>,
     ) {
-        let theme = self.ctx.get_lb_theme();
-        let fill = self
-            .code_block_fill
-            .unwrap_or_else(|| theme.neutral_bg_secondary());
+        let fill = self.code_fill();
         ui.painter()
             .rect_filled(rect, Radius::Control.corner(), fill);
 

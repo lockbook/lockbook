@@ -373,8 +373,11 @@ impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
         let mut composer = MdEdit::empty(res.ctx.clone());
         composer.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        composer.renderer.on_surface = true;
         wire(&mut composer.renderer, &res.files, &res.images, id, COMPOSER_IMAGE);
         composer.file_id = id;
+        let mut approval_code = MdLabel::new(res.ctx.clone());
+        approval_code.renderer.on_surface = true;
 
         let threads = Supervisor::of(&res.ctx);
         let run = (!embedded)
@@ -428,7 +431,7 @@ impl Thread {
             rows: Vec::new(),
             tasks: Vec::new(),
             asking: None,
-            approval_code: MdLabel::new(res.ctx.clone()),
+            approval_code,
             last_approval: None,
             // TEMP: /note preview approvals
             preview_approvals: Vec::new(),
@@ -576,9 +579,11 @@ impl Thread {
     }
 
     fn row(&self, view: TurnView) -> Row {
+        let mut prompt = self.label(PROMPT_IMAGE);
+        prompt.renderer.on_surface = true;
         Row {
             view,
-            prompt: self.label(PROMPT_IMAGE),
+            prompt,
             answer: self.reader(),
             shots: HashMap::new(),
             fold: Fold::default(),
@@ -710,6 +715,7 @@ impl Thread {
         let Some(row) = self.rows.iter().find(|row| row.view.id == turn) else { return };
         let mut field = MdEdit::empty(self.ctx.clone());
         field.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        field.renderer.on_surface = true;
         field.renderer.spell_check = self.composer.renderer.spell_check;
         wire(&mut field.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE);
         field.file_id = self.id;

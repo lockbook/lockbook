@@ -8,7 +8,8 @@ use crate::theme::palette_v2::ThemeExt;
 
 impl<'ast> MdRender {
     pub fn background_color_highlight(&self) -> Color32 {
-        self.ctx.get_lb_theme().bg().yellow.gamma_multiply(0.35)
+        let theme = self.ctx.get_lb_theme();
+        theme.tint(theme.fg().yellow)
     }
 
     pub fn text_format_highlight(&self, parent: &AstNode<'_>) -> Format {

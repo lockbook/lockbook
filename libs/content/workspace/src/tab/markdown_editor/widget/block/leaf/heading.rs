@@ -6,7 +6,7 @@ use lb_rs::model::text::offset_types::{
 
 use crate::style::chrome::HOVER_ANIM_SECS;
 use crate::style::{
-    FG_HOVER, FG_PRESS, Radius, ThemeExt as _, control_cursor, phosphor, sense_click, tip_text,
+    HOVER, PRESS, Radius, ThemeExt as _, control_cursor, phosphor, sense_click, tip_text,
 };
 use crate::tab::markdown_editor::MdRender;
 use crate::tab::markdown_editor::TouchTarget;
@@ -285,7 +285,7 @@ impl<'ast> MdRender {
             ui.ctx()
                 .animate_bool_with_time(id.with("hover"), resp.hovered(), HOVER_ANIM_SECS);
         if hover > 0.0 {
-            let fill = t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER * hover);
+            let fill = t.step(t.neutral_bg(), HOVER * hover);
             ui.painter().rect_filled(space, Radius::Sm.corner(), fill);
         }
         let (glyph, color) = if copied {
@@ -575,12 +575,9 @@ impl<'ast> MdRender {
             0.0
         };
         if hover > 0.0 {
-            let amt = if marked { FG_PRESS * hover } else { FG_HOVER * hover };
-            ui.painter().rect_filled(
-                space,
-                Radius::Sm.corner(),
-                t.wash_toward_neutral_fg(t.neutral_bg(), amt),
-            );
+            let steps = if marked { PRESS * hover } else { HOVER * hover };
+            ui.painter()
+                .rect_filled(space, Radius::Sm.corner(), t.step(t.neutral_bg(), steps));
         }
 
         let glyph = if folded { phosphor::CARET_RIGHT } else { phosphor::CARET_DOWN };

@@ -53,7 +53,7 @@ fn row_handle_id(line: Grapheme) -> Id {
     Id::unique(("table_row_handle", line))
 }
 
-fn column_handle_id(table: Grapheme, column: usize) -> Id {
+pub fn column_handle_id(table: Grapheme, column: usize) -> Id {
     Id::unique(("table_column_handle", table, column))
 }
 
@@ -309,13 +309,7 @@ impl MdRender {
             drag.parent_start == key && drag.unit == DragUnit::Column(column.index)
         });
         let id = column_handle_id(key, column.index);
-        let theme = self.ctx.get_lb_theme();
 
-        // a column has no selection to show it by
-        if context_menu::is_open_id(ui.ctx(), id) {
-            ui.painter()
-                .rect_filled(column.rect, 0.0, theme.accent().gamma_multiply(0.12));
-        }
         let drags = column.of > 1;
         let glyph = if drags { phosphor::DOTS_SIX } else { "" };
         let resp = self.table_handle(ui, id, pill, glyph, dragging);
@@ -329,7 +323,7 @@ impl MdRender {
             self.render_events
                 .push(Event::Select { region: column.header.content.into() });
         }
-        let chosen = context_menu::show_toggle(&resp, &theme, |e| {
+        let chosen = context_menu::show_toggle(&resp, &self.ctx.get_lb_theme(), |e| {
             e.item(
                 phosphor::COLUMNS_PLUS_LEFT,
                 "Insert Column Left",
@@ -385,9 +379,9 @@ impl MdRender {
         let (fill, edge, ink) = if context_menu::is_open(&resp) {
             (theme.accent(), theme.accent(), theme.neutral_bg())
         } else if resp.hovered() {
-            (theme.neutral_bg(), theme.neutral(), theme.neutral_fg())
+            (theme.neutral_bg(), theme.neutral_fg_secondary(), theme.neutral_fg())
         } else {
-            (theme.neutral_bg(), theme.neutral_bg_tertiary(), theme.neutral_fg_secondary())
+            (theme.neutral_bg(), theme.neutral(), theme.neutral_fg_secondary())
         };
         let painter = ui.painter();
         painter.rect_filled(pill, 4.0, fill);
@@ -476,7 +470,7 @@ impl MdEdit {
         // Source slot: an empty ghost of the card.
         let card_corner = CornerRadius::same(4);
         let fill = theme.neutral_bg();
-        let stroke = Stroke::new(0.5_f32, theme.neutral_bg_tertiary());
+        let stroke = Stroke::new(0.5_f32, theme.neutral());
         painter.rect_filled(src_rect, card_corner, fill);
         painter.rect_stroke(src_rect, card_corner, stroke, StrokeKind::Inside);
 
@@ -496,7 +490,7 @@ impl MdEdit {
                 let top_corners = CornerRadius { sw: 0, se: 0, ..card_corner };
                 painter.rect_filled(cell, top_corners, theme.neutral_bg_secondary());
             } else {
-                let rule = Stroke::new(1.0_f32, theme.neutral_bg_tertiary());
+                let rule = Stroke::new(1.0_f32, theme.neutral());
                 painter.hline(cell.x_range(), cell.top(), rule);
             }
         }

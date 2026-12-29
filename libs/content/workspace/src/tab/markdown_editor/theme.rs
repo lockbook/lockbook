@@ -1,6 +1,7 @@
 use egui::style::{WidgetVisuals, Widgets};
 use egui::{Stroke, Ui};
 
+use crate::style::{HOVER, PRESS};
 use crate::tab::markdown_editor::MdRender;
 use crate::theme::palette_v2::ThemeExt;
 
@@ -11,44 +12,44 @@ impl MdRender {
 
         let rounding = egui::CornerRadius::same(2);
         let expansion = 0.0;
-        let bg_stroke = Stroke::new(1.0_f32, theme.neutral_bg_tertiary());
+        let bg_stroke = Stroke::new(1.0_f32, theme.neutral());
         let fg_stroke = Stroke::new(1.5_f32, self.ctx.get_lb_theme().neutral_fg());
         ui.visuals_mut().widgets = Widgets {
             noninteractive: WidgetVisuals {
-                weak_bg_fill: theme.neutral_bg_tertiary(),
-                bg_fill: theme.neutral_bg_tertiary(),
+                weak_bg_fill: theme.neutral_bg_secondary(),
+                bg_fill: theme.neutral_bg_secondary(),
                 bg_stroke,
                 fg_stroke,
                 corner_radius: rounding,
                 expansion,
             },
             inactive: WidgetVisuals {
-                weak_bg_fill: theme.neutral_bg_secondary(), // button background
-                bg_fill: theme.neutral_bg_secondary(),      // checkbox background
+                weak_bg_fill: theme.neutral_bg_secondary(),
+                bg_fill: theme.neutral_bg_secondary(),
                 bg_stroke,
                 fg_stroke,
                 corner_radius: rounding,
                 expansion,
             },
             hovered: WidgetVisuals {
-                weak_bg_fill: theme.neutral_bg_tertiary(),
-                bg_fill: theme.neutral_bg_tertiary(),
+                weak_bg_fill: theme.step(theme.neutral_bg_secondary(), HOVER),
+                bg_fill: theme.step(theme.neutral_bg_secondary(), HOVER),
                 bg_stroke,
                 fg_stroke,
                 corner_radius: rounding,
                 expansion,
             },
             active: WidgetVisuals {
-                weak_bg_fill: theme.accent_bg().gamma_multiply(0.2),
-                bg_fill: theme.accent_bg().gamma_multiply(0.2),
+                weak_bg_fill: theme.step(theme.neutral_bg_secondary(), PRESS),
+                bg_fill: theme.step(theme.neutral_bg_secondary(), PRESS),
                 bg_stroke,
                 fg_stroke,
                 corner_radius: rounding,
                 expansion,
             },
             open: WidgetVisuals {
-                weak_bg_fill: theme.neutral_bg_tertiary(),
-                bg_fill: theme.neutral_bg_tertiary(),
+                weak_bg_fill: theme.neutral_bg_secondary(),
+                bg_fill: theme.neutral_bg_secondary(),
                 bg_stroke,
                 fg_stroke,
                 corner_radius: rounding,

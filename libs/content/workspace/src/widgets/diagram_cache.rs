@@ -124,26 +124,26 @@ impl DiagramTheme {
         let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
         let bg = theme.neutral_bg();
         let fg = theme.fg();
-        let note = bg.lerp_to_gamma(fg.yellow, 0.18);
+        let note = theme.tint(fg.yellow);
         let roles = [
             (ThemeRole::Canvas, bg),
             (ThemeRole::Surface, theme.neutral_bg_secondary()),
-            (ThemeRole::SurfaceAlt, theme.neutral_bg_tertiary()),
+            (ThemeRole::SurfaceAlt, theme.step(bg, 2.0)),
             (ThemeRole::SurfaceMuted, theme.neutral_bg_secondary()),
             (ThemeRole::Text, theme.neutral_fg()),
             (ThemeRole::SubtleText, theme.neutral_fg_secondary()),
             (ThemeRole::Border, theme.neutral()),
             (ThemeRole::Line, theme.neutral_fg_secondary()),
             (ThemeRole::EdgeLabelBackground, bg),
-            (ThemeRole::ClusterBackground, bg.lerp_to_gamma(theme.neutral_bg_secondary(), 0.5)),
-            (ThemeRole::ClusterBorder, theme.neutral_bg_tertiary()),
+            (ThemeRole::ClusterBackground, bg),
+            (ThemeRole::ClusterBorder, theme.neutral()),
             (ThemeRole::NoteBackground, note),
             (ThemeRole::NoteBorder, fg.yellow),
             (ThemeRole::NoteText, theme.neutral_fg()),
             (ThemeRole::ActorBackground, theme.neutral_bg_secondary()),
             (ThemeRole::ActorBorder, theme.neutral()),
             (ThemeRole::ActorText, theme.neutral_fg()),
-            (ThemeRole::ActivationBackground, theme.neutral_bg_tertiary()),
+            (ThemeRole::ActivationBackground, theme.step(bg, 2.0)),
             (ThemeRole::ActivationBorder, theme.neutral()),
             (ThemeRole::Error, fg.red),
             (ThemeRole::Warning, fg.yellow),

@@ -75,10 +75,13 @@ impl MdRender {
                     }
                     None => {
                         ui.add(
-                            GlyphonLabel::new(&target, ink_secondary(&ui.ctx().get_lb_theme()))
-                                .role(TypeRole::Mono)
-                                .max_width(width)
-                                .text_overflow(TextOverflow::EndEllipsis),
+                            GlyphonLabel::new(
+                                &target,
+                                ui.ctx().get_lb_theme().neutral_fg_secondary(),
+                            )
+                            .role(TypeRole::Mono)
+                            .max_width(width)
+                            .text_overflow(TextOverflow::EndEllipsis),
                         );
                     }
                 }
@@ -139,7 +142,10 @@ impl MdRender {
             self.byline(ui, meta, &t);
         }
         if let Some(description) = meta.description.as_deref() {
-            ui.add(body(description, ink_secondary(&t), false, 3).max_width(ui.available_width()));
+            ui.add(
+                body(description, t.neutral_fg_secondary(), false, 3)
+                    .max_width(ui.available_width()),
+            );
         }
         self.capsules(ui, meta, &t);
         let shown = target
@@ -158,7 +164,7 @@ impl MdRender {
         let t = ui.ctx().get_lb_theme();
         let url = |ui: &mut Ui| {
             ui.add(
-                GlyphonLabel::new(shown, ink_secondary(&t))
+                GlyphonLabel::new(shown, t.neutral_fg_secondary())
                     .role(TypeRole::Mono)
                     .max_width(ui.available_width())
                     .text_overflow(TextOverflow::EndEllipsis),
@@ -219,7 +225,7 @@ impl MdRender {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            ui.add(body(&text, ink_secondary(t), false, 1).max_width(ui.available_width()));
+            ui.add(body(&text, t.neutral_fg_secondary(), false, 1).max_width(ui.available_width()));
         });
     }
 
@@ -240,9 +246,11 @@ impl MdRender {
             ui.spacing_mut().item_spacing = vec2(Space::Xs.pts(), Space::Xs.pts());
             if let Some(status) = meta.status {
                 let (_, color) = status_mark(status, t);
-                let wash = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36);
                 let mark = |p: &Painter, r: Rect| paint_status(p, r, status, t);
-                ui.add(Pill::new(vec![(status.label(), color)], wash).lead(PillLead::Mark(&mark)));
+                ui.add(
+                    Pill::new(vec![(status.label(), color)], t.tint(color))
+                        .lead(PillLead::Mark(&mark)),
+                );
             }
             let quiet = t.neutral_bg_secondary();
             if let Some((add, del)) = &changes {
@@ -254,10 +262,10 @@ impl MdRender {
                 ui.add(Pill::new(spans, quiet));
             }
             if let Some(files) = &files {
-                ui.add(Pill::new(vec![(files.as_str(), ink_secondary(t))], quiet));
+                ui.add(Pill::new(vec![(files.as_str(), t.neutral_fg_secondary())], quiet));
             }
             for l in &meta.labels {
-                let pill = Pill::new(vec![(l.name.as_str(), ink_secondary(t))], quiet);
+                let pill = Pill::new(vec![(l.name.as_str(), t.neutral_fg_secondary())], quiet);
                 ui.add(match l.rgb {
                     Some([r, g, b]) => pill.lead(PillLead::Dot(Color32::from_rgb(r, g, b))),
                     None => pill,
@@ -284,7 +292,7 @@ fn body(text: &str, color: egui::Color32, bold: bool, lines: usize) -> GlyphonLa
 
 /// The mark for where an issue, pull request, or question stands, in its color.
 fn status_mark(status: Status, t: &Theme) -> (&'static str, Color32) {
-    let (fg, quiet) = (t.fg(), ink_secondary(t));
+    let (fg, quiet) = (t.fg(), t.neutral_fg_secondary());
     match status {
         Status::IssueOpen => (CIRCLE, fg.green),
         Status::IssueClosed => (CHECK_CIRCLE, fg.magenta),
@@ -343,11 +351,4 @@ fn ago(at: i64) -> String {
         _ => (s / 31_536_000, "y"),
     };
     format!("{n}{unit} ago")
-}
-
-/// The palette's secondary neutral, 800 on light and 200 on dark: the
-/// quietest grey its rules allow on the card's 50 / 950 background.
-pub(crate) fn ink_secondary(t: &Theme) -> Color32 {
-    let toward_bg = if t.light() { 0.29 } else { 0.15 };
-    t.neutral_fg().lerp_to_gamma(t.neutral_bg(), toward_bg)
 }

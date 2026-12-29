@@ -17,7 +17,7 @@ use lb_rs::model::text::buffer;
 use lb_rs::model::text::offset_types::{Byte, Grapheme, IntoRangeExt as _, RangeExt as _};
 use lb_rs::model::text::operation_types::{Operation, Replace};
 
-mod chrome;
+pub mod chrome;
 mod edit;
 mod paste;
 mod structure;
