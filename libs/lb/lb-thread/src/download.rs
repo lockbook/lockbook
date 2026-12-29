@@ -1,4 +1,4 @@
-use crate::{Error, Harness, antigravity, claude};
+use crate::{Error, Harness, antigravity, claude, codex};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const CLAUDE: &str = "https://downloads.claude.ai/claude-code-releases";
+const CODEX: &str = "https://releases.openai.com/codex";
 const ANTIGRAVITY: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
 const CHUNK: usize = 64 * 1024;
 
@@ -24,7 +25,7 @@ impl Harness {
         match self {
             Harness::ClaudeCode => platform(Vendor::Claude).is_some(),
             Harness::Antigravity => platform(Vendor::Antigravity).is_some(),
-            Harness::Codex => false,
+            Harness::Codex => codex_target().is_some(),
         }
     }
 
@@ -127,7 +128,13 @@ pub fn download(harness: Harness, on: impl FnMut(Fetch)) -> Result<PathBuf, Erro
             fetch_antigravity(ANTIGRAVITY, &home, on)?;
             installed(antigravity::find(), "Antigravity")
         }
-        Harness::Codex => Err(failed("Codex can't be downloaded from here yet")),
+        Harness::Codex => {
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|at| !at.is_empty())
+                .map_or_else(|| home.join(".codex"), PathBuf::from);
+            fetch_codex(CODEX, &home, &codex_home, on)?;
+            installed(codex::find(), "Codex")
+        }
     }
 }
 
@@ -167,6 +174,16 @@ fn platform(vendor: Vendor) -> Option<String> {
     Some(format!("{os}{sep}{arch}{}", if on_musl { musl } else { "" }))
 }
 
+fn codex_target() -> Option<String> {
+    let os = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "linux" => "unknown-linux-musl",
+        _ => return None,
+    };
+    let arch = std::env::consts::ARCH;
+    matches!(arch, "x86_64" | "aarch64").then(|| format!("{arch}-{os}"))
+}
+
 fn fetch_claude(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<(), Error> {
     let platform = platform(Vendor::Claude).ok_or_else(|| failed("this device isn't supported"))?;
     on(Fetch::Asking);
@@ -204,8 +221,10 @@ fn fetch_claude(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<()
 fn published(
     client: &reqwest::blocking::Client, base: &str, channel: &str,
 ) -> Result<String, Error> {
-    let version = text(client, &format!("{base}/{channel}"))?;
-    let version = version.trim();
+    versioned(text(client, &format!("{base}/{channel}"))?.trim())
+}
+
+fn versioned(version: &str) -> Result<String, Error> {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
     if version.is_empty() || !version.chars().all(plain) {
         return Err(failed("the release server answered with something that isn't a version"));
@@ -223,6 +242,73 @@ fn release(
     fetch(client, &format!("{base}/{version}/{platform}/claude"), to, on)?;
     on(Fetch::Checking);
     verify::<Sha256>(to, &checksum)
+}
+
+fn fetch_codex(
+    base: &str, home: &Path, codex_home: &Path, mut on: impl FnMut(Fetch),
+) -> Result<(), Error> {
+    let target = codex_target().ok_or_else(|| failed("this device isn't supported"))?;
+    on(Fetch::Asking);
+    let client = client()?;
+    let latest = json(&client, &format!("{base}/channels/latest"))?;
+    let tag = latest["tag_name"].as_str().unwrap_or_default();
+    let version = versioned(tag.strip_prefix("rust-v").unwrap_or_default())?;
+    let asset = format!("codex-package-{target}.tar.gz");
+    let listed = latest["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|listed| listed["name"] == asset.as_str())
+        })
+        .ok_or_else(|| failed(&format!("there's no Codex for {target}")))?;
+    let checksum = listed["digest"]
+        .as_str()
+        .and_then(|digest| hex_digits(digest.strip_prefix("sha256:")?, 64))
+        .ok_or_else(|| failed("the release manifest has no checksum"))?;
+
+    let standalone = codex_home.join("packages/standalone");
+    let releases = standalone.join("releases");
+    fs::create_dir_all(&releases).map_err(io)?;
+    let lock = fs::File::create(standalone.join("install.lock")).map_err(io)?;
+    lock.lock().map_err(io)?;
+
+    let name = format!("{version}-{target}");
+    let release = releases.join(&name);
+    if !release.join("bin/codex").is_file() {
+        let staging = releases.join(format!(".staging.{name}.{}", std::process::id()));
+        let payload = releases.join(format!(".staging.{name}.{}.tar.gz", std::process::id()));
+        let placed = (|| {
+            fetch(&client, &format!("{base}/releases/{version}/{asset}"), &payload, &mut on)?;
+            on(Fetch::Checking);
+            verify::<Sha256>(&payload, &checksum)?;
+            on(Fetch::Installing);
+            fs::create_dir_all(&staging).map_err(io)?;
+            unpack(&payload, &staging, None)?;
+            if !staging.join("bin/codex").is_file() {
+                return Err(failed("the download has no Codex in it"));
+            }
+            relink(&staging.join("codex"), Path::new("bin/codex"))?;
+            if release.exists() {
+                fs::remove_dir_all(&release).map_err(io)?;
+            }
+            fs::rename(&staging, &release).map_err(io)
+        })();
+        let _ = fs::remove_file(&payload);
+        let _ = fs::remove_dir_all(&staging);
+        placed?;
+    }
+
+    let current = standalone.join("current");
+    relink(&current, &release)?;
+    fs::write(standalone.join("auto-update-version"), &name).map_err(io)?;
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).map_err(io)?;
+    let beside = "codex-code-mode-host";
+    if cfg!(target_os = "macos") && release.join("bin").join(beside).is_file() {
+        relink(&bin.join(beside), &current.join("bin").join(beside))?;
+    }
+    relink(&bin.join("codex"), &current.join("bin/codex"))
 }
 
 fn fetch_antigravity(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<(), Error> {
@@ -258,18 +344,7 @@ fn fetch_antigravity(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Resu
         on(Fetch::Installing);
         let binary = match packed {
             true => {
-                let untar = Command::new("tar")
-                    .arg("-xzf")
-                    .arg(&payload)
-                    .arg("-C")
-                    .arg(&staging)
-                    .arg("antigravity")
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(io)?;
-                if !untar.status.success() || !unpacked.is_file() {
-                    return Err(failed("the download couldn't be unpacked"));
-                }
+                unpack(&payload, &staging, Some("antigravity"))?;
                 &unpacked
             }
             false => &payload,
@@ -278,6 +353,22 @@ fn fetch_antigravity(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Resu
     })();
     cleanup();
     placed
+}
+
+fn unpack(packed: &Path, into: &Path, only: Option<&str>) -> Result<(), Error> {
+    let untar = Command::new("tar")
+        .arg("-xzf")
+        .arg(packed)
+        .arg("-C")
+        .arg(into)
+        .args(only)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(io)?;
+    match untar.status.success() {
+        true => Ok(()),
+        false => Err(failed("the download couldn't be unpacked")),
+    }
 }
 
 fn secure(url: &str) -> bool {
@@ -341,7 +432,11 @@ fn json(client: &reqwest::blocking::Client, url: &str) -> Result<Value, Error> {
 }
 
 fn hex_field(value: &Value, key: &str, len: usize) -> Option<String> {
-    let hex = value.get(key)?.as_str()?.to_ascii_lowercase();
+    hex_digits(value.get(key)?.as_str()?, len)
+}
+
+fn hex_digits(hex: &str, len: usize) -> Option<String> {
+    let hex = hex.to_ascii_lowercase();
     let ok = hex.len() == len && hex.chars().all(|c| c.is_ascii_hexdigit());
     ok.then_some(hex)
 }
@@ -519,6 +614,117 @@ mod tests {
             serve(vec![(manifest_at, manifest("ftp://example.com/agy", &hex::<Sha512>(b"x")))]);
         let err = fetch_antigravity(&insecure, &home(), |_| {}).unwrap_err();
         assert!(err.to_string().contains("no download"), "{err}");
+    }
+
+    #[cfg(unix)]
+    fn codex_server(version: &str, tarball: &[u8], checksum: &[u8]) -> String {
+        let asset = format!("codex-package-{}.tar.gz", codex_target().unwrap());
+        let latest = serde_json::json!({"tag_name": format!("rust-v{version}"), "assets": [
+            {"name": "codex-package_SHA256SUMS", "digest": "sha256:nope"},
+            {"name": asset, "digest": format!("sha256:{}", hex::<Sha256>(checksum))},
+        ]});
+        let tarball_at = Box::leak(format!("/releases/{version}/{asset}").into_boxed_str());
+        serve(vec![
+            ("/channels/latest", latest.to_string().into_bytes()),
+            (tarball_at, tarball.to_vec()),
+        ])
+    }
+
+    #[cfg(unix)]
+    fn codex_package(version: &str) -> Vec<u8> {
+        let packing = home();
+        fs::create_dir_all(packing.join("bin")).unwrap();
+        fs::create_dir_all(packing.join("codex-path")).unwrap();
+        for file in ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"] {
+            fs::write(packing.join(file), format!("#!/bin/sh\necho {file} {version}\n")).unwrap();
+            executable(&packing.join(file)).unwrap();
+        }
+        fs::write(packing.join("codex-package.json"), "{}").unwrap();
+        let packed = Command::new("tar")
+            .args(["-czf", "codex.tar.gz", "bin", "codex-path", "codex-package.json"])
+            .current_dir(&packing)
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        fs::read(packing.join("codex.tar.gz")).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_is_downloaded_checked_and_laid_out_the_way_its_installer_does() {
+        let Some(target) = codex_target() else { return };
+        let (home, codex_home) = (home(), home());
+        let standalone = codex_home.join("packages/standalone");
+        let codex = home.join(".local/bin/codex");
+        let said = |cli: &Path| {
+            String::from_utf8_lossy(&Command::new(cli).output().unwrap().stdout).to_string()
+        };
+
+        for version in ["1.2.3", "1.3.0-alpha.1"] {
+            let tarball = codex_package(version);
+            let base = codex_server(version, &tarball, &tarball);
+            let mut seen = Vec::new();
+            fetch_codex(&base, &home, &codex_home, |fetch| seen.push(fetch)).unwrap();
+            assert_eq!(seen.first(), Some(&Fetch::Asking));
+            assert_eq!(seen.last(), Some(&Fetch::Installing));
+
+            let release = standalone.join(format!("releases/{version}-{target}"));
+            assert_eq!(fs::read_link(standalone.join("current")).unwrap(), release);
+            assert_eq!(fs::read_link(&codex).unwrap(), standalone.join("current/bin/codex"));
+            assert_eq!(fs::read_link(release.join("codex")).unwrap(), Path::new("bin/codex"));
+            assert_eq!(said(&codex), format!("bin/codex {version}\n"));
+            assert!(release.join("codex-path/rg").is_file());
+            let follows = fs::read_to_string(standalone.join("auto-update-version")).unwrap();
+            assert_eq!(follows, format!("{version}-{target}"));
+            let beside = home.join(".local/bin/codex-code-mode-host");
+            assert_eq!(beside.is_file(), cfg!(target_os = "macos"));
+
+            fs::remove_file(&codex).unwrap();
+            let mut again = Vec::new();
+            fetch_codex(&base, &home, &codex_home, |fetch| again.push(fetch)).unwrap();
+            assert_eq!(again, [Fetch::Asking], "a release that's here isn't downloaded twice");
+            assert_eq!(said(&codex), format!("bin/codex {version}\n"));
+        }
+        assert_eq!(fs::read_dir(standalone.join("releases")).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_that_cant_be_trusted_or_unpacked_is_never_installed() {
+        if codex_target().is_none() {
+            return;
+        }
+        let empty = {
+            let packing = home();
+            fs::write(packing.join("README"), "no codex here").unwrap();
+            let packed = Command::new("tar")
+                .args(["-czf", "empty.tar.gz", "README"])
+                .current_dir(&packing)
+                .status()
+                .unwrap();
+            assert!(packed.success());
+            fs::read(packing.join("empty.tar.gz")).unwrap()
+        };
+        let genuine = codex_package("1.2.3");
+        for (tarball, checksum, why) in [
+            (genuine.as_slice(), b"something else".as_slice(), "checksum"),
+            (b"not a tarball", b"not a tarball", "unpacked"),
+            (&empty, &empty, "no Codex in it"),
+        ] {
+            let (home, codex_home) = (home(), home());
+            let base = codex_server("1.2.3", tarball, checksum);
+            let err = fetch_codex(&base, &home, &codex_home, |_| {}).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+            assert!(!home.join(".local/bin/codex").exists());
+            let standalone = codex_home.join("packages/standalone");
+            assert!(!standalone.join("current").exists());
+            assert_eq!(fs::read_dir(standalone.join("releases")).unwrap().count(), 0, "{why}");
+        }
+
+        let unversioned =
+            serve(vec![("/channels/latest", b"{\"tag_name\": \"nightly\"}".to_vec())]);
+        let err = fetch_codex(&unversioned, &home(), &home(), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("isn't a version"), "{err}");
     }
 
     #[test]

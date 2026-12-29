@@ -1458,6 +1458,28 @@ fn a_thread_codex_runs_reads_as_codexs() {
 }
 
 #[test]
+fn a_codex_that_was_just_downloaded_has_its_models_listed() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let codex = std::mem::replace(&mut thread(&mut t).codex, "/nowhere/codex".into());
+    let session = Body::Session { harness: "codex".into(), native: "s".into(), cwd: DIR.into() };
+    thread(&mut t).buffer.push(line(0, "travis", session));
+    until(&mut t, "a missing codex is asked", |thread| thread.listed && thread.listing.is_none());
+    assert!(thread(&mut t).codex_models.is_empty());
+
+    let (done, arrives) = channel();
+    done.send(Ok(codex.clone())).unwrap();
+    thread(&mut t).downloading = Some(Downloading {
+        harness: Harness::Codex,
+        fetch: Arc::new(Mutex::new(Fetch::Installing)),
+        done: Some(arrives),
+    });
+    until(&mut t, "codex's models are listed", |thread| !thread.codex_models.is_empty());
+    let thread = thread(&mut t);
+    assert_eq!(thread.codex, codex);
+    assert!(thread.downloading.is_none());
+}
+
+#[test]
 fn what_codex_asks_to_do_is_the_users_to_allow() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     codex(&mut t);
