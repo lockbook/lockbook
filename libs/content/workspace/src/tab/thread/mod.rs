@@ -1119,7 +1119,10 @@ impl Thread {
         match done {
             Ok(at) => match harness {
                 Harness::ClaudeCode => self.claude = at,
-                Harness::Codex => self.codex = at,
+                Harness::Codex => {
+                    self.codex = at;
+                    self.listed = false;
+                }
                 Harness::Antigravity => {
                     self.antigravity = at;
                     self.agy_listed = false;
