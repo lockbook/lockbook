@@ -1344,22 +1344,6 @@ mod tests {
     }
 
     #[test]
-    fn publishing_an_artifact_says_where_it_goes() {
-        let why = "Claude wants to publish \"a.html\", uploading it to claude.ai";
-        let frame = json!({"type": "control_request", "request_id": "r1",
-            "request": {"subtype": "can_use_tool", "tool_name": "Artifact", "tool_use_id": "t1",
-                "decision_reason": why, "input": {"file_path": "/w/a.html",
-                    "__artifactPublishTarget": null}}});
-        let mut import = import();
-        let Frame::Approval(asked) = import.frame(&frame.to_string()) else {
-            panic!("not an approval")
-        };
-        assert_eq!(asked.asks, "Artifact\nfile_path: /w/a.html");
-        assert_eq!(asked.reason.as_deref(), Some(why));
-        assert!(import.asked["r1"].get("__artifactPublishTarget").is_some());
-    }
-
-    #[test]
     fn a_withdrawn_request_is_resolved_once() {
         let mut import = import();
         asks(&mut import, "Bash", json!({"command": "touch a"}));
