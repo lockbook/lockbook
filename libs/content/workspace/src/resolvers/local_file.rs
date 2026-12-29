@@ -202,23 +202,29 @@ fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Selects `file` in the file manager, through the interface desktops share.
-/// False when none answers.
-#[cfg(all(unix, not(target_os = "macos")))]
+/// Selects `file` in the file manager, through the desktop's portal: the way
+/// that's there on every desktop, and that a Snap or Flatpak may use.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
-    let file = file.to_string_lossy();
-    let path: Vec<_> = file.split('/').map(urlencoding::encode).collect();
-    let asked = std::process::Command::new("dbus-send")
-        .args(["--session", "--print-reply", "--dest=org.freedesktop.FileManager1"])
-        .args(["/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
-        .arg(format!("array:string:file://{}", path.join("/")))
-        .arg("string:")
-        .stdout(std::process::Stdio::null())
-        .status()?;
-    Ok(asked.success())
+    use ashpd::desktop::open_uri::OpenDirectoryRequest;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // The portal takes an open file, and from a sandbox only one open for
+    // reading alone. Opening a pipe would otherwise wait for its other end.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)?;
+    let asked = futures::executor::block_on(async {
+        OpenDirectoryRequest::default()
+            .send(&file)
+            .await?
+            .response()
+    });
+    Ok(asked.is_ok())
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", windows)))]
 fn reveal(_file: &std::path::Path) -> std::io::Result<bool> {
     Ok(false)
 }

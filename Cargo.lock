@@ -11839,6 +11839,7 @@ dependencies = [
 name = "workspace"
 version = "26.12.30"
 dependencies = [
+ "ashpd 0.11.1",
  "base64 0.22.1",
  "basic-human-duration",
  "bezier-rs",
@@ -11873,6 +11874,7 @@ dependencies = [
  "lb-fonts",
  "lb-rs",
  "lb-thread",
+ "libc",
  "linkify",
  "lyon",
  "memmap2",
