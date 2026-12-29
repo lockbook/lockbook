@@ -376,16 +376,12 @@ impl<'ast> MdEdit {
             crate::style::link_cursor(ui.ctx());
         }
         if !is_image || !self.renderer.embeds.is_loaded(url) {
-            let state = || match wikilink {
-                true => self.renderer.link_state_for_wikilink(dest),
-                false => self.renderer.link_state_for_url(dest),
-            };
             // a block card or a tab embed already shows everything its preview would
             let card = !is_image
                 && (self.renderer.link_renders_as_card(node) || tab_embed_title(node).is_some());
-            let preview = (!is_image && !card).then_some((dest, false, wikilink));
+            let preview = (!is_image && !card).then_some(false);
             self.renderer
-                .show_link_tip(ui.ctx(), &response, state, preview);
+                .show_link_tip(ui.ctx(), &response, dest, wikilink, preview);
         }
         if withheld && response.clicked() {
             self.renderer.embeds.load_anyway(url);
