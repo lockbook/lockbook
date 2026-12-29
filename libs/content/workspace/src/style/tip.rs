@@ -218,6 +218,17 @@ fn should_show_tip(ctx: &Context, resp: &Response) -> bool {
     let time_at_rest = time_at_rest(ctx, pointer, now);
     let pointer_still = time_at_rest > 0.0;
 
+    // a tip already up this frame belongs to something in this host, or to a
+    // card this host is on
+    let (last_shown, open_host) = ctx.data_mut(|d| {
+        let last = *d.get_temp_mut_or_insert_with(Id::unique(LAST_TIP_TIME), || f64::NEG_INFINITY);
+        let host = d.get_temp::<Id>(Id::unique(OPEN_TIP_HOST));
+        (last, host)
+    });
+    if last_shown == now && open_host.is_some_and(|host| host != resp.id) {
+        return false;
+    }
+
     if any_click || resp.clicked() || resp.secondary_clicked() || resp.middle_clicked() {
         chill_tip_session(ctx);
         return false;
@@ -228,12 +239,6 @@ fn should_show_tip(ctx: &Context, resp: &Response) -> bool {
         chill_tip_session(ctx);
         return false;
     }
-
-    let (last_shown, open_host) = ctx.data_mut(|d| {
-        let last = *d.get_temp_mut_or_insert_with(Id::unique(LAST_TIP_TIME), || f64::NEG_INFINITY);
-        let host = d.get_temp::<Id>(Id::unique(OPEN_TIP_HOST));
-        (last, host)
-    });
 
     // an open tip rides out a scroll that leaves its host under the pointer
     if open_host == Some(resp.id) {
@@ -453,6 +458,56 @@ mod tests {
         );
         assert!(shown[31..].iter().all(Option::is_some), "{shown:?}");
     }
+
+    /// A link in a card, which has a tip of its own, takes a click without
+    /// putting the card away, and so does the page a host sits on.
+    #[test]
+    fn tips_inside_and_around_a_card_give_way_to_it() {
+        let ctx = Context::default();
+        ctx.set_lb_theme(Theme::default(Mode::Light));
+        let host = Rect::from_min_size(pos2(150.0, 280.0), vec2(100.0, 20.0));
+        let card = Id::unique("host").with("design_tip");
+        let mut inner = Rect::NOTHING;
+        for frame in 0..60 {
+            let button = |pressed| Event::PointerButton {
+                pos: inner.center(),
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let events = match frame {
+                0 => vec![Event::PointerMoved(host.center())],
+                30 => vec![Event::PointerMoved(inner.center())],
+                40 => vec![button(true)],
+                41 => vec![button(false)],
+                _ => vec![],
+            };
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+                time: Some(frame as f64 * 0.1),
+                events,
+                ..Default::default()
+            };
+            let (mut drawn, mut others) = (false, 0);
+            let mut out = ctx.run_ui(input, |ui| {
+                let page = ui.interact(ui.max_rect(), Id::unique("page"), Sense::hover());
+                let resp = ui.interact(host, Id::unique("host"), Sense::hover());
+                tip_card_reachable(ui.ctx(), &resp, host, 200.0, TIP_MARGIN, |ui, _| {
+                    let link = ui.allocate_response(vec2(200.0, 100.0), Sense::click());
+                    inner = link.rect;
+                    drawn = true;
+                    tip_card_placed(ui.ctx(), &link, link.rect, 200.0, TIP_MARGIN, |_| others += 1);
+                });
+                tip_card_placed(ui.ctx(), &page, host, 200.0, TIP_MARGIN, |_| others += 1);
+            });
+            out.textures_delta.clear();
+            if frame > 20 {
+                assert!(drawn && ctx.memory(|m| m.area_rect(card)).is_some(), "frame {frame}");
+                assert_eq!(others, 0, "frame {frame}");
+            }
+        }
+    }
+
     /// One frame of a card on `host` at 0.1 s a frame; whether it showed.
     fn card_frame(ctx: &Context, frame: usize, host: Rect, events: Vec<Event>) -> bool {
         let input = RawInput {
