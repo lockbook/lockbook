@@ -10,6 +10,7 @@ use lb_rs::model::text::operation_types::Operation;
 use crate::file_cache::{FilesExt as _, ResolvedLink, split_fragment, wiki_fragment};
 use crate::link_preview::{self, LinkMeta, Preview, Status};
 use crate::show::DocType;
+use crate::style::color::readable_on;
 use crate::style::{TypeRole, file_row_icon, phosphor};
 use crate::tab::markdown_editor::TouchTarget;
 use crate::tab::markdown_editor::fragment::slugify;
@@ -22,7 +23,7 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::{
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::markdown_editor::{Syntax, View};
 use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet};
-use crate::theme::palette_v2::{ThemeExt as _, readable_on};
+use crate::theme::palette_v2::ThemeExt as _;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use crate::resolvers::LinkState;

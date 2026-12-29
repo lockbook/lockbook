@@ -79,7 +79,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => Theme::mnemonic(mode),
             Self::Apple => Theme::apple(mode),
-            Self::Darcula => Theme::darcula(mode),
+            Self::Darcula => Theme::dracula(mode),
             Self::IntelliJ => Theme::intellij(mode),
             Self::VsCode => Theme::vscode(mode),
             Self::Catppuccin => Theme::catppuccin(mode),
