@@ -38,6 +38,7 @@ pub(crate) const PATCH_MAX: usize = 4_000;
 pub(crate) const TEXT_MAX: usize = 1_000;
 /// A subagent's report is its whole answer.
 pub(crate) const REPORT_MAX: usize = 4_000;
+const ARTIFACTS: &str = "CLAUDE_CODE_ARTIFACT";
 const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 const LIST_WAIT: Duration = Duration::from_secs(20);
 const SETTINGS_WAIT: Duration = Duration::from_secs(5);
@@ -254,6 +255,9 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     if let Some(mode) = spawn.permission_mode {
         command.args(["--permission-mode", mode]);
     }
+    if spawn.artifacts && std::env::var_os(ARTIFACTS).is_none() {
+        command.env(ARTIFACTS, "1");
+    }
     if serve {
         let served = json!({ "mcpServers": { TOOLS: { "type": "sdk", "name": TOOLS } } });
         command.args(["--mcp-config", &served.to_string()]);
@@ -400,7 +404,11 @@ impl Running {
 
 fn approval(id: &str, call: &str, tool: &str, input: &Value) -> Approval {
     let known = ["command", "description", "timeout", "run_in_background"];
-    let args = || input.as_object().into_iter().flatten();
+    let internal = |key: &str| tool == "Artifact" && key.starts_with("__artifact");
+    let args = || {
+        let args = input.as_object().into_iter().flatten();
+        args.filter(|(key, _)| !internal(key))
+    };
     let plain = tool == "Bash" && args().all(|(key, _)| known.contains(&key.as_str()));
     let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_string);
     let command = text("command").filter(|_| plain);
@@ -544,7 +552,11 @@ impl Import {
                 };
                 self.asked.insert(id.to_string(), input.clone());
                 let call = text("/request/tool_use_id").unwrap_or_default();
-                Frame::Approval(approval(id, call, tool, input))
+                let mut approval = approval(id, call, tool, input);
+                if tool == "Artifact" {
+                    approval.reason = text("/request/decision_reason").map(str::to_string);
+                }
+                Frame::Approval(approval)
             }
             (Some("control_request"), _) => {
                 let ours = text("/request/subtype") == Some("mcp_message")
@@ -1329,6 +1341,22 @@ mod tests {
         let asked = asks(&mut import(), "Bash", input);
         assert_eq!(asked.asks, "Bash\ncommand: touch a\ndangerouslyDisableSandbox: true");
         assert_eq!(asked.command, None);
+    }
+
+    #[test]
+    fn publishing_an_artifact_says_where_it_goes() {
+        let why = "Claude wants to publish \"a.html\", uploading it to claude.ai";
+        let frame = json!({"type": "control_request", "request_id": "r1",
+            "request": {"subtype": "can_use_tool", "tool_name": "Artifact", "tool_use_id": "t1",
+                "decision_reason": why, "input": {"file_path": "/w/a.html",
+                    "__artifactPublishTarget": null}}});
+        let mut import = import();
+        let Frame::Approval(asked) = import.frame(&frame.to_string()) else {
+            panic!("not an approval")
+        };
+        assert_eq!(asked.asks, "Artifact\nfile_path: /w/a.html");
+        assert_eq!(asked.reason.as_deref(), Some(why));
+        assert!(import.asked["r1"].get("__artifactPublishTarget").is_some());
     }
 
     #[test]

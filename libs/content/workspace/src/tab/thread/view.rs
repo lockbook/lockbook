@@ -128,6 +128,10 @@ const ANTIGRAVITY_PERMISSION_TIPS: [(Option<&str>, &str); 4] = [
     (Some("full-access"), "Everything goes ahead without asking"),
 ];
 
+const ARTIFACTS_TIP: &str = "Claude Code can publish web pages to claude.ai, where they are stored \
+    outside Lockbook's encryption. Applies to every Claude Code thread on this device, and uses \
+    more of each session's context";
+
 /// Where the column of messages sits.
 struct Lay {
     left: f32,
@@ -143,6 +147,7 @@ enum Pick {
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
+    Artifacts(bool),
     Model(Option<String>),
     Effort(Option<String>),
     Speed(Option<String>),
@@ -1472,6 +1477,7 @@ impl Thread {
             ),
         );
         let prefs = self.settings();
+        let artifacts = self.persistence.get_claude_artifacts();
         let waits = self.working();
         let folder = dir.as_ref().map(|dir| {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
@@ -2034,12 +2040,21 @@ impl Thread {
                                     menu.item_plain(*label, choice);
                                 }
                             }
+                            if agent == Agent::Runs(Harness::ClaudeCode) {
+                                menu.separator();
+                                menu.item_plain_info(
+                                    "Publish artifacts",
+                                    artifacts,
+                                    Some(ARTIFACTS_TIP.into()),
+                                    Pick::Artifacts(!artifacts),
+                                );
+                            }
                             if !begun {
                                 menu.separator();
                                 menu.item(phosphor::FOLDER, "Choose folder…", Pick::Folder);
                             }
                         },
-                        |_| false,
+                        |choice| matches!(choice, Pick::Artifacts(_)),
                     );
                     picked = model_pick.or(authorization_pick);
                 });
@@ -2088,6 +2103,7 @@ impl Thread {
             Some(Pick::Permission(permission)) => {
                 self.set_prefs(ThreadPrefs { permission, ..prefs })
             }
+            Some(Pick::Artifacts(on)) => self.persistence.set_claude_artifacts(on),
             Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
             Some(Pick::Model(model)) => {
                 let listed = match agent {

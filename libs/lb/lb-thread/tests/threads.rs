@@ -384,6 +384,7 @@ fn message(prompt: &str) -> Command {
         effort: None,
         service_tier: None,
         permission_mode: None,
+        artifacts: false,
     }
 }
 

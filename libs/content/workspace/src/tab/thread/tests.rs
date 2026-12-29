@@ -1450,29 +1450,58 @@ fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority high");
 }
 
+fn labels(t: &mut TestWs, name: &str) -> Vec<egui::Pos2> {
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+        ..Default::default()
+    };
+    let mut frame = t.ctx.run_pass(input, |ctx| {
+        ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
+    });
+    frame.textures_delta.clear();
+    frame
+        .shapes
+        .iter()
+        .filter_map(|s| {
+            let egui::Shape::Text(text) = &s.shape else { return None };
+            let center = text.pos + text.galley.size() / 2.0;
+            (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
+        })
+        .collect()
+}
+
+fn label(t: &mut TestWs, name: &str) -> Option<egui::Pos2> {
+    labels(t, name).first().copied()
+}
+
+#[test]
+fn artifacts_are_off_until_chosen_and_apply_from_the_next_message() {
+    if std::env::var_os("CLAUDE_CODE_ARTIFACT").is_some() {
+        return;
+    }
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
+    std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
+    for (at, on) in [false, true, false].into_iter().enumerate() {
+        if at > 0 {
+            let button = label(&mut t, "Default permissions").expect("permissions button");
+            click(&mut t, button);
+            let row = label(&mut t, "Publish artifacts").expect("the menu offers it");
+            click(&mut t, row);
+            assert!(label(&mut t, "Publish artifacts").is_some(), "the menu stays open");
+            t.frame_with(vec![key(egui::Key::Escape)]);
+        }
+        assert_eq!(thread(&mut t).persistence.get_claude_artifacts(), on);
+        thread(&mut t).send("artifacts".into());
+        until(&mut t, "the turn ends", |a| all_ended(a, at + 1));
+        let told = if on { "artifacts 1" } else { "artifacts unset" };
+        assert_eq!(thread(&mut t).rows[at].view.answer, format!("{told}: heard {at} earlier"));
+    }
+}
+
 #[test]
 fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
-    fn labels(t: &mut TestWs, name: &str) -> Vec<egui::Pos2> {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
-            ..Default::default()
-        };
-        let mut frame = t.ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
-        });
-        frame.textures_delta.clear();
-        frame
-            .shapes
-            .iter()
-            .filter_map(|s| {
-                let egui::Shape::Text(text) = &s.shape else { return None };
-                let center = text.pos + text.galley.size() / 2.0;
-                (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
-            })
-            .collect()
-    }
-
-    let label = |t: &mut TestWs, name| labels(t, name).first().copied();
     let menu_width = |t: &TestWs| {
         t.ctx
             .memory(|m| m.area_rect(egui::Id::unique("lb_design_context_menu_area")))

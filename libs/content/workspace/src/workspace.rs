@@ -2300,6 +2300,8 @@ pub struct WsPresistentData {
     model_efforts: HashMap<String, String>,
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    claude_artifacts: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -2360,6 +2362,7 @@ impl Default for WsPresistentData {
             thread_bookmarks: HashMap::new(),
             model_efforts: HashMap::new(),
             device: None,
+            claude_artifacts: false,
         }
     }
 }
@@ -2663,6 +2666,20 @@ impl WsPersistentStore {
             return;
         }
         data_lock.column_width = column_width;
+        drop(data_lock);
+        self.write_to_file();
+    }
+
+    pub fn get_claude_artifacts(&self) -> bool {
+        self.data.read().unwrap().claude_artifacts
+    }
+
+    pub fn set_claude_artifacts(&mut self, artifacts: bool) {
+        let mut data_lock = self.data.write().unwrap();
+        if data_lock.claude_artifacts == artifacts {
+            return;
+        }
+        data_lock.claude_artifacts = artifacts;
         drop(data_lock);
         self.write_to_file();
     }

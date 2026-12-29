@@ -758,6 +758,7 @@ mod tests {
                 effort: None,
                 service_tier: None,
                 permission_mode: None,
+                artifacts: false,
             });
         }
 

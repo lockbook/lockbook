@@ -111,6 +111,7 @@ fn request(prompt: &str, effort: Option<&str>, service_tier: Option<&str>) -> Co
         effort: effort.map(str::to_owned),
         service_tier: service_tier.map(str::to_owned),
         permission_mode: None,
+        artifacts: false,
     }
 }
 
