@@ -39,7 +39,7 @@ pub use chrome::{
     shortcut_cmd_i, shortcut_cmd_n, shortcut_cmd_o, shortcut_enter, shortcut_esc, shortcut_return,
     shortcut_s, tab_icon,
 };
-pub use color::{FG_HOVER, FG_PRESS, HOVER, PRESS, Theme, ThemeExt};
+pub use color::{HOVER, PRESS, Theme, ThemeExt};
 pub use file_row::{
     crumb_label, ellipsize_path, ellipsize_path_tail, home_crumb, parent_crumbs, path_crumbs,
 };

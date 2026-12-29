@@ -1,14 +1,12 @@
-//! Token chip: soft hue wash fill, hue border, neutral text.
+//! Token chip: tint fill, hue border, neutral text.
 //! Optional dismiss.
 
 use egui::{Color32, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use workspace_rs::theme::palette_v2::Palette;
 
 use crate::components::foundation::chrome::{Radius, STROKE_HAIRLINE};
-use crate::components::foundation::color::{
-    CHIP_DISMISS_PRESS, QUIET_PLATE_PRESS, Theme, hue_wash,
-};
-use crate::components::foundation::interact::{ControlFills, interact_fill, sense_click};
+use crate::components::foundation::color::Theme;
+use crate::components::foundation::interact::{interact_fill, sense_click, step_fills};
 use crate::components::foundation::layout::{inset, paint_control_pads};
 use crate::components::foundation::space::Space;
 use crate::components::foundation::space::control as control_space;
@@ -35,8 +33,8 @@ impl ChipHue {
     pub fn colors(self, t: &Theme) -> (Color32, Color32) {
         match self.palette() {
             // Surface plate (raised vs canvas in both modes); mid border, not full fg.
-            None => (t.neutral_bg_secondary(), t.neutral_fg_secondary()),
-            Some(p) => (hue_wash(t, p), t.fg().get_color(p)),
+            None => (t.neutral_bg_secondary(), t.neutral()),
+            Some(p) => (t.tint(t.ink(p)), t.ink(p)),
         }
     }
 }
@@ -136,18 +134,13 @@ impl<'a> Chip<'a> {
             let ir = egui::Rect::from_min_size(pos2(x, mid.top()), vec2(hit_w, mid_h));
             let dresp = ui.interact(ir, response.id.with("chip_dismiss_hit"), sense_click());
             let over = ui.ctx().rect_contains_pointer(ui.layer_id(), ir);
-            let d_fills = ControlFills {
-                rest: body_fill,
-                hover: body_fill.lerp_to_gamma(border, QUIET_PLATE_PRESS),
-                press: body_fill.lerp_to_gamma(border, CHIP_DISMISS_PRESS),
-            };
             let d_fill = interact_fill(
                 ui.ctx(),
                 response.id.with("chip_dismiss"),
                 over,
                 dresp.is_pointer_button_down_on(),
                 dresp.clicked(),
-                d_fills,
+                step_fills(t, body_fill),
             );
             // Wash only the square around the ×, not the full pad stretch.
             let wash = egui::Rect::from_min_size(

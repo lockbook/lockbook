@@ -444,7 +444,7 @@ pub fn show_import_grid(
                                     Align2::LEFT_CENTER,
                                     suffix,
                                     TypeRole::Mono.font_id(),
-                                    t.neutral_fg_secondary().gamma_multiply(0.55),
+                                    t.neutral_fg_secondary(),
                                 );
                         }
                     }

@@ -15,7 +15,7 @@ use workspace_rs::file_cache::{FileCache, FilesExt};
 use workspace_rs::tab::{Destination, Place};
 
 use crate::components::{
-    FG_HOVER, FG_PRESS, Radius, STROKE_HAIRLINE, Space, Theme, TypeRole, claim, context_menu,
+    HOVER, PRESS, Radius, STROKE_HAIRLINE, Space, Theme, TypeRole, claim, context_menu,
     display_file_name, phosphor, place_at, tab_icon, ui_width,
 };
 
@@ -379,7 +379,7 @@ fn tab_button(ui: &mut Ui, t: &Theme, tab: &TabInfo, tab_count: usize, can_reope
     if active {
         ui.painter().rect_filled(chrome, radius, canvas);
     } else if hover_t > 0.0 {
-        let wash = t.wash_toward_neutral_fg(chrome_bg, FG_HOVER * hover_t);
+        let wash = t.step(chrome_bg, HOVER * hover_t);
         ui.painter().rect_filled(chrome, radius, wash);
     }
 
@@ -423,16 +423,12 @@ fn tab_button(ui: &mut Ui, t: &Theme, tab: &TabInfo, tab_count: usize, can_reope
         let close_over = ui.ctx().rect_contains_pointer(ui.layer_id(), close_rect);
         let close_h = ui.ctx().animate_bool(close_resp.id, close_over);
         // Ground = plate under the X (canvas when active; bar/hover when inactive).
-        let tab_ground =
-            if active { canvas } else { t.wash_toward_neutral_fg(chrome_bg, FG_HOVER * hover_t) };
+        let tab_ground = if active { canvas } else { t.step(chrome_bg, HOVER * hover_t) };
         if close_h > 0.0 || close_over {
-            let amount =
-                if close_resp.is_pointer_button_down_on() { FG_PRESS } else { FG_HOVER * close_h };
-            ui.painter().rect_filled(
-                close_rect,
-                Radius::Sm.corner(),
-                t.wash_toward_neutral_fg(tab_ground, amount),
-            );
+            let steps =
+                if close_resp.is_pointer_button_down_on() { PRESS } else { HOVER * close_h };
+            ui.painter()
+                .rect_filled(close_rect, Radius::Sm.corner(), t.step(tab_ground, steps));
         }
         let x_color = t
             .neutral_fg_secondary()

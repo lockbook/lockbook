@@ -20,7 +20,7 @@ use workspace_rs::theme::palette_v2::Palette;
 use workspace_rs::widgets::GlyphonLabel;
 
 use crate::components::{
-    FG_HOVER, FG_PRESS, Radius, STROKE_HAIRLINE, SheetFooterOpts, Space, Spacer, Theme, TypeRole,
+    HOVER, PRESS, Radius, STROKE_HAIRLINE, SheetFooterOpts, Space, Spacer, Theme, TypeRole,
     control_height, overlay_shadow, plate_content_shadow, sense_click, sheet_footer,
     shortcut_enter, ui_width, with_pad_fit,
 };
@@ -422,13 +422,14 @@ fn paint_font_pill_at(
         ui.interact(rect, ui.scope_id().with(("onboard_font_pill", pill.name)), sense_click());
 
     let over = resp.hovered() || ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
-    let base_fill = if selected { t.neutral_bg_secondary() } else { t.neutral_bg() };
-    let fill = if over {
-        let wash = if resp.is_pointer_button_down_on() { FG_PRESS } else { FG_HOVER };
-        t.wash_toward_neutral_fg(base_fill, wash)
+    let steps = if selected || resp.is_pointer_button_down_on() {
+        PRESS
+    } else if over {
+        HOVER
     } else {
-        base_fill
+        0.0
     };
+    let fill = t.step(t.neutral_bg(), steps);
     let (stroke_color, stroke_w) =
         if selected { (t.accent(), 1.5) } else { (t.neutral(), STROKE_HAIRLINE) };
 

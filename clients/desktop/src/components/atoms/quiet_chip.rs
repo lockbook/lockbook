@@ -1,4 +1,4 @@
-//! Quiet chip: paper plate on sidebar chrome, icon + label in one body line-box.
+//! Quiet chip: a plate one step off the sidebar, icon + label in one body line-box.
 //!
 //! Shared shell for sidebar **action** chips (Create / Import / Search) and
 //! **pin** chips. Call sites keep domain behavior (queue, menus, file names).
@@ -8,7 +8,7 @@ use egui::{Color32, Response, Ui, pos2, vec2};
 use crate::components::foundation::chrome::{
     HOVER_ANIM_SECS, Radius, control_height, display_file_name, phosphor_ui_font_id,
 };
-use crate::components::foundation::color::{FG_HOVER, FG_PRESS, Theme};
+use crate::components::foundation::color::{HOVER, PRESS, Theme};
 use crate::components::foundation::layout::ui_width;
 use crate::components::foundation::space::Space;
 use crate::components::foundation::typography::TypeRole;
@@ -55,15 +55,10 @@ pub fn quiet_chip(
     let hover =
         ui.ctx()
             .animate_bool_with_time(resp.id.with("quiet_chip_hov"), over, HOVER_ANIM_SECS);
-    let ground = t.neutral_bg();
-    let fill = if resp.is_pointer_button_down_on() || resp.clicked() {
-        t.wash_toward_neutral_fg(ground, FG_PRESS)
-    } else if hover > 0.0 {
-        let hover_c = t.wash_toward_neutral_fg(ground, FG_HOVER);
-        ground.lerp_to_gamma(hover_c, hover)
-    } else {
-        ground
-    };
+    // one step off the sidebar
+    let rest = t.step(t.neutral_bg_secondary(), 1.0);
+    let held = resp.is_pointer_button_down_on() || resp.clicked();
+    let fill = t.step(rest, if held { PRESS } else { HOVER * hover });
     ui.painter()
         .rect_filled(rect, Radius::Control.corner(), fill);
 

@@ -2,7 +2,7 @@
 
 use egui::{Align, Area, Id, Layout, Order, Rect, Sense, Ui, pos2, vec2};
 
-use crate::components::{FG_HOVER, Theme, claim, phosphor, phosphor_font_id, place_at};
+use crate::components::{HOVER, Theme, claim, phosphor, phosphor_font_id, place_at};
 
 use super::block_window_drag;
 use super::metrics::{
@@ -70,7 +70,7 @@ fn linux_window_button(
         .ctx()
         .animate_bool_with_time(resp.id.with("win_hov"), over, HOVER_ANIM_SECS);
     if hover > 0.0 {
-        let wash = t.wash_toward_neutral_fg(ground, FG_HOVER * hover);
+        let wash = t.step(ground, HOVER * hover);
         ui.painter()
             .circle_filled(rect.center(), LINUX_WASH * 0.5, wash);
     }

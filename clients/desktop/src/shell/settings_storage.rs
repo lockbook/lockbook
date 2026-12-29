@@ -42,7 +42,6 @@ struct Inks {
     added: Color32,
     freed: Color32,
     over: Color32,
-    track: Color32,
 }
 
 impl Inks {
@@ -50,9 +49,8 @@ impl Inks {
         Self {
             synced: t.accent(),
             added: t.fg().get_color(Palette::Yellow),
-            freed: t.accent().gamma_multiply(0.3),
+            freed: t.neutral_fg_secondary(),
             over: t.danger(),
-            track: t.neutral_bg_tertiary(),
         }
     }
 }
@@ -155,7 +153,7 @@ fn paint_bar(ui: &Ui, t: &Theme, inks: &Inks, track: Rect, usage: &UsageMetrics)
     let r = track.height() / 2.0;
 
     let painter = ui.painter();
-    painter.rect_filled(track, r, inks.track);
+    painter.rect_filled(track, r, t.neutral());
 
     let kept = local - added;
     let drawn = Rect::from_min_max(track.min, pos2(x(local + freed), track.bottom()));
@@ -557,7 +555,7 @@ fn usage_row(ui: &mut Ui, t: &Theme, spec: RowSpec) -> Response {
 
     if let Some(frac) = spec.frac {
         let r = ROW_BAR_H / 2.0;
-        painter.rect_filled(bar_rect, r, t.neutral_bg_tertiary());
+        painter.rect_filled(bar_rect, r, t.neutral());
         let fill_w = (bar_rect.width() * frac.clamp(0.0, 1.0)).max(ROW_BAR_H);
         let fill = Rect::from_min_size(bar_rect.min, vec2(fill_w, ROW_BAR_H));
         painter.rect_filled(fill, r, spec.bar);

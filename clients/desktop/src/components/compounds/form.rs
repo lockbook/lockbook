@@ -22,7 +22,7 @@ use egui::{Align, FontId, Id, Layout, Rect, Response, Stroke, TextFormat, Ui, po
 use crate::components::foundation::chrome::{
     Radius, STROKE_HAIRLINE, TOGGLE_ANIM_SECS, control_height, phosphor, phosphor_ui_font_id,
 };
-use crate::components::foundation::color::{FG_HOVER, Theme};
+use crate::components::foundation::color::{HOVER, Theme};
 use crate::components::foundation::interact::sense_click;
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
 use crate::components::foundation::space::Space;
@@ -350,7 +350,7 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
     let fill = if *on {
         t.accent()
     } else if over {
-        t.wash_toward_neutral_fg(ground, FG_HOVER)
+        t.step(ground, HOVER)
     } else {
         ground
     };
@@ -358,7 +358,7 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
         box_rect,
         Radius::Sm.corner(),
         fill,
-        Stroke::new(STROKE_HAIRLINE, if *on { t.accent() } else { t.neutral() }),
+        Stroke::new(STROKE_HAIRLINE, if *on { t.accent() } else { t.neutral_fg_secondary() }),
         egui::StrokeKind::Inside,
     );
     if *on {

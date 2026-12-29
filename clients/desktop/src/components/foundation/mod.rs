@@ -19,11 +19,11 @@ pub use workspace_rs::style::Spacer;
 pub use workspace_rs::style::TypeRole;
 pub use workspace_rs::style::handle_toggle_shortcut;
 pub use workspace_rs::style::sense_click;
-pub use workspace_rs::style::{FG_HOVER, FG_PRESS, Theme, ThemeExt};
 pub use workspace_rs::style::{
     FixedPadContent, claim, origin, place_at, remaining_height, ui_width, with_h_pad,
     with_h_pad_in, with_pad_fit,
 };
+pub use workspace_rs::style::{HOVER, PRESS, Theme, ThemeExt};
 pub use workspace_rs::style::{
     Radius, STROKE_HAIRLINE, control_height, display_file_name, file_row_icon, overlay_shadow,
     paint_plate_shadow, phosphor, phosphor_font_id, phosphor_ui_font_id, pin_shadow,

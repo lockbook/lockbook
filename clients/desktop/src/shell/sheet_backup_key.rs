@@ -253,7 +253,7 @@ fn paint_qr_placeholder(ui: &mut Ui, t: &Theme, side: f32) -> bool {
     let grid_rect = rect.shrink(22.0);
     let n = 11usize;
     let step = grid_rect.width() / n as f32;
-    let dot_ink = t.neutral_fg_secondary().gamma_multiply(0.18);
+    let dot_ink = t.neutral();
     let is_finder = |r: usize, c: usize| -> bool {
         (r < 3 && c < 3) || (r < 3 && c >= n - 3) || (r >= n - 3 && c < 3)
     };

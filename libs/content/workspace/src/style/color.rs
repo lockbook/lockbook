@@ -139,24 +139,6 @@ pub(crate) fn score_on(color: Color32, page: Color32, points: f32) -> Color32 {
     nearest(|t| oklch_to_srgb(l + (end - l) * t, c, h), |color| apca(color, page) >= points)
 }
 
-// Old names, until the last of their callers is on the rules.
-pub const FG_HOVER: f32 = Theme::HOVER_WASH;
-pub const FG_PRESS: f32 = Theme::PRESS_WASH;
-pub const QUIET_PLATE_HOVER: f32 = 0.12;
-pub const QUIET_PLATE_PRESS: f32 = 0.18;
-pub const BG_HOVER: f32 = 0.16;
-pub const BG_PRESS: f32 = 0.24;
-pub const CHIP_DISMISS_PRESS: f32 = 0.30;
-pub const STROKE_EMPHASIS: f32 = 0.40;
-
-pub fn hue_wash(theme: &Theme, p: crate::theme::palette_v2::Palette) -> Color32 {
-    theme.tint(theme.ink(p))
-}
-
-pub fn readable_on(color: Color32, background: Color32) -> Color32 {
-    score_on(color, background, TEXT.light)
-}
-
 // OKLCH ↔ sRGB (Björn Ottosson).
 
 fn srgb_channel_to_linear(c: f32) -> f32 {

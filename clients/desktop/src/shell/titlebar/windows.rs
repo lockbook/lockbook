@@ -2,7 +2,7 @@
 
 use egui::{Align, Area, Id, Layout, Order, Rect, Sense, Ui, pos2, vec2};
 
-use crate::components::{FG_HOVER, STROKE_HAIRLINE, Theme, claim, phosphor, place_at};
+use crate::components::{HOVER, STROKE_HAIRLINE, Theme, claim, phosphor, place_at};
 
 use super::block_window_drag;
 use super::metrics::{CAPTION_W, HEADER_H, caption_cluster_w};
@@ -76,7 +76,7 @@ fn window_button(
         let wash = if danger {
             ground.lerp_to_gamma(t.danger(), hover)
         } else {
-            t.wash_toward_neutral_fg(ground, FG_HOVER * hover)
+            t.step(ground, HOVER * hover)
         };
         let fill =
             Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - STROKE_HAIRLINE));

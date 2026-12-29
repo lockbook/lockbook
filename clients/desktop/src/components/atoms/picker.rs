@@ -12,7 +12,7 @@ use egui::{
 use crate::components::foundation::chrome::{
     Radius, STROKE_HAIRLINE, canvas_overlay_frame, control_height, phosphor, phosphor_ui_font_id,
 };
-use crate::components::foundation::color::{STROKE_EMPHASIS, Theme};
+use crate::components::foundation::color::Theme;
 use crate::components::foundation::interact::{
     canvas_selected_fills, interact_fill, quiet_canvas_fills,
 };
@@ -195,7 +195,7 @@ pub fn picker_fonts(
         Stroke::new(
             STROKE_HAIRLINE,
             t.neutral()
-                .lerp_to_gamma(t.neutral_fg(), STROKE_EMPHASIS * stroke_t),
+                .lerp_to_gamma(t.neutral_fg_secondary(), stroke_t),
         ),
         egui::StrokeKind::Inside,
     );

@@ -486,31 +486,6 @@ impl Theme {
     }
 }
 
-/// Old names, until the last of their callers is on the rules.
-impl Theme {
-    pub const HOVER_WASH: f32 = 0.05;
-    pub const PRESS_WASH: f32 = 0.10;
-
-    pub fn bg(&self) -> ThemeVariant {
-        match self.current {
-            Mode::Light => self.bright,
-            Mode::Dark => self.dim,
-        }
-    }
-
-    pub fn accent_bg(&self) -> Color32 {
-        self.bg().get_color(self.accent_hue)
-    }
-
-    pub fn wash_toward_neutral_fg(&self, rest: Color32, amount: f32) -> Color32 {
-        rest.lerp_to_gamma(self.neutral_fg(), amount.clamp(0.0, 1.0))
-    }
-
-    pub fn neutral_bg_tertiary(&self) -> Color32 {
-        self.neutral()
-    }
-}
-
 pub trait ThemeExt {
     fn set_lb_theme(&self, t: Theme);
     fn get_lb_theme(&self) -> Theme;
