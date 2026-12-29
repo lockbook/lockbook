@@ -20,9 +20,9 @@ use super::*;
 use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
-    HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
-    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, sense_click,
-    tip_card_placed, tip_text,
+    HOVER, HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _,
+    TypeRole, canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id,
+    sense_click, tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::tab::markdown_editor::TouchTarget;
@@ -766,7 +766,7 @@ impl Thread {
             let near = hovered * (1.0 - away / MARK_REACH as f32).max(0.0);
             let rest = match showing {
                 true => t.neutral_fg_secondary(),
-                false => t.neutral_bg_tertiary(),
+                false => t.neutral(),
             };
             let ink = match self.bookmarks.contains(&turn(mark.0).id) {
                 true => t.accent(),
@@ -824,7 +824,7 @@ impl Thread {
         let rule = |ui: &mut Ui| {
             let (line, _) =
                 ui.allocate_exact_size(vec2(MARK_CARD, Space::Sm.pts()), Sense::hover());
-            let stroke = Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary());
+            let stroke = Stroke::new(STROKE_HAIRLINE, t.neutral());
             ui.painter().hline(line.x_range(), line.center().y, stroke);
         };
         egui::Area::new(self.salt.with("thread_mark_card"))
@@ -854,7 +854,7 @@ impl Thread {
                     }
                     rule(ui);
                     for hint in hints.into_iter().flatten() {
-                        ui.label(TypeRole::Body.rich(hint).color(t.neutral()));
+                        ui.label(TypeRole::Body.rich(hint).color(dim));
                     }
                 });
             });
@@ -924,8 +924,11 @@ impl Thread {
             let button = Rect::from_center_size(at, vec2(18.0, 18.0));
             let resp = hand(ui, button, self.salt.with("thread_behind_stop"));
             if resp.hovered() {
-                ui.painter()
-                    .rect_filled(button, Radius::Control.corner(), t.neutral_bg_tertiary());
+                ui.painter().rect_filled(
+                    button,
+                    Radius::Control.corner(),
+                    t.step(t.neutral_bg(), HOVER),
+                );
             }
             let square = Rect::from_center_size(button.center(), vec2(7.0, 7.0));
             ui.painter().rect_filled(square, 2, t.danger());
@@ -1057,7 +1060,7 @@ impl Thread {
             let primary = at + 1 == labels.len();
             let (plate, ink) = match primary {
                 true => (t.neutral_fg(), t.neutral_bg()),
-                false => (t.neutral_bg_tertiary(), t.neutral_fg()),
+                false => (t.step(t.neutral_bg(), 1.0), t.neutral_fg()),
             };
             let said =
                 ui.painter()
@@ -1215,13 +1218,7 @@ impl Thread {
                 (&prev_resp, phosphor::CARET_LEFT, idx > 0),
                 (&next_resp, phosphor::CARET_RIGHT, idx + 1 < count),
             ] {
-                let ink = if !enabled {
-                    t.neutral()
-                } else if resp.hovered() {
-                    t.neutral_fg()
-                } else {
-                    t.neutral_fg_secondary()
-                };
+                let ink = if enabled { t.neutral_fg() } else { t.neutral_fg_secondary() };
                 let g = ui
                     .painter()
                     .layout_no_wrap(glyph.into(), phosphor_font_id(11.0), ink);
@@ -1328,7 +1325,7 @@ impl Thread {
         for (label, chosen) in buttons {
             let (plate, ink) = match chosen {
                 Answer::Allow => (t.neutral_fg(), t.neutral_bg()),
-                _ => (t.neutral_bg_tertiary(), t.neutral_fg()),
+                _ => (t.step(t.neutral_bg_secondary(), 1.0), t.neutral_fg()),
             };
             let said =
                 ui.painter()
@@ -1337,7 +1334,7 @@ impl Thread {
             let button = Rect::from_min_size(pos2(right - size.x, y), size);
             let resp = tap(ui, button, self.salt.with(("approval_btn", &approval.id, label)));
             let fill = if resp.hovered() && chosen != Answer::Allow {
-                t.wash_toward_neutral_fg(plate, Theme::HOVER_WASH)
+                t.step(plate, HOVER)
             } else {
                 plate
             };
@@ -1362,7 +1359,7 @@ impl Thread {
         &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, composer_id: Id,
         send_key: bool,
     ) {
-        let composer_fill = composer_fill(t);
+        let composer_fill = t.neutral_bg_secondary();
         ui.painter()
             .rect_filled(rect, Radius::Surface.corner(), composer_fill);
 
@@ -1391,11 +1388,11 @@ impl Thread {
             let hint = ui.painter().layout_no_wrap(
                 hint,
                 FontId::proportional(COMPOSER_TEXT_SIZE),
-                t.neutral(),
+                t.neutral_fg_secondary(),
             );
             let top = text_rect.top() + (row - hint.size().y) / 2.0;
             ui.painter()
-                .galley(pos2(text_rect.left(), top), hint, t.neutral());
+                .galley(pos2(text_rect.left(), top), hint, t.neutral_fg_secondary());
         }
 
         let bar_bottom = rect.bottom() - BOX_TOOLBAR_BOTTOM_PAD;
@@ -1420,12 +1417,12 @@ impl Thread {
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
             true => (t.neutral_fg(), t.neutral_bg()),
-            false => (t.neutral_bg_tertiary(), t.neutral()),
+            false => (t.step(composer_fill, 1.0), t.neutral_fg_secondary()),
         };
         ui.painter()
             .rect_filled(send_rect, Radius::Control.corner(), plate);
         if running && !typed {
-            paint_spinner(ui, send_rect.center(), plate.lerp_to_gamma(ink, 0.25), ink);
+            paint_spinner(ui, send_rect.center(), t.neutral(), t.neutral_fg());
             ui.ctx().request_repaint_after(Duration::from_millis(40));
         } else {
             let arrow =
@@ -1449,9 +1446,9 @@ impl Thread {
 
         if running {
             let stop = ui.interact(stop_rect, self.salt.with("thread_stop"), sense_click());
-            let rest = t.neutral_bg_tertiary();
+            let rest = t.step(composer_fill, 1.0);
             let plate = match stop.hovered() {
-                true => t.wash_toward_neutral_fg(rest, Theme::HOVER_WASH),
+                true => t.step(rest, HOVER),
                 false => rest,
             };
             ui.painter()
@@ -1733,7 +1730,7 @@ impl Thread {
                             ui.painter().rect_filled(
                                 resp.rect,
                                 Radius::Control.corner(),
-                                t.wash_toward_neutral_fg(composer_fill, 0.035),
+                                t.step(composer_fill, HOVER),
                             );
                         }
                     }
@@ -2144,7 +2141,7 @@ impl Thread {
     /// What stands in for the message box where the session is another device's: whose it is,
     /// and the way to continue from here.
     fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
-        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
+        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral());
         let inner = rect.shrink2(vec2(14.0, Space::Sm.pts()));
 
         let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
@@ -2256,19 +2253,6 @@ fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
         ui.painter()
             .image(texture, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
     }
-}
-
-fn composer_fill(t: &Theme) -> Color32 {
-    let base = t.neutral_bg_secondary();
-    if t.light() {
-        base.lerp_to_gamma(t.neutral_bg(), 0.4)
-    } else {
-        t.wash_toward_neutral_fg(base, 0.055)
-    }
-}
-
-fn message_fill(t: &Theme) -> Color32 {
-    t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
 }
 
 fn touch(ui: &Ui) -> bool {
@@ -2661,7 +2645,7 @@ impl Turn<'_> {
         let plate = Rect::from_min_size(pos2(right - plate_size.x, y), plate_size);
         let hit = ui.interact(plate, self.salt.with("message"), Sense::hover());
         ui.painter()
-            .rect_filled(plate, Radius::Surface.corner(), message_fill(t));
+            .rect_filled(plate, Radius::Surface.corner(), t.neutral_bg_secondary());
         match plain {
             Some(prompt) => prompt.paint(ui.painter(), plate.min + PLATE_PAD),
             None if ui.is_rect_visible(plate) => {
@@ -2789,7 +2773,7 @@ impl Turn<'_> {
         ui.painter().rect(
             plate,
             Radius::Surface.corner(),
-            composer_fill(self.t),
+            self.t.neutral_bg_secondary(),
             Stroke::new(1.0, self.t.accent()),
             egui::StrokeKind::Inside,
         );
@@ -3022,7 +3006,7 @@ fn effort_label(effort: &str) -> String {
 
 /// A ring with a quarter of it turning.
 fn spinner(ui: &Ui, t: &Theme, center: Pos2) {
-    paint_spinner(ui, center, t.neutral_bg_tertiary(), t.fg().get_color(Palette::Yellow));
+    paint_spinner(ui, center, t.neutral(), t.fg().get_color(Palette::Yellow));
 }
 
 fn paint_spinner(ui: &Ui, center: Pos2, track: Color32, ink: Color32) {
