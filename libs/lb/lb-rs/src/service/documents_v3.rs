@@ -117,7 +117,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .filter_map(|file| Some((file.modified().ok()?, file.len())))
             .collect();
         state.sort();
-        let known = self.last_edits.0.lock().unwrap().get(&id).cloned();
+        let edits = &self.thread_cache.last_edits.0;
+        let known = edits.lock().unwrap().get(&id).cloned();
         if let Some((_, edit)) = known.filter(|(seen, _)| *seen == state) {
             return edit;
         }
@@ -126,7 +127,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let at = entry.version.timestamped_value.timestamp as u64;
             (at, Owner(entry.version.public_key))
         });
-        self.last_edits.0.lock().unwrap().insert(id, (state, edit));
+        edits.lock().unwrap().insert(id, (state, edit));
         edit
     }
 

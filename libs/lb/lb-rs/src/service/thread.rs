@@ -21,10 +21,17 @@ use crate::model::signed_meta::SignedMeta;
 use crate::model::thread::{Buffer, Line};
 use crate::model::tree_like::TreeLike;
 use crate::model::{pubkey, symkey};
+use crate::service::documents_v3::LastEdits;
 use crate::service::keychain::Keychain;
 
 #[derive(Default)]
-pub(crate) struct Signatures(Mutex<HashMap<Uuid, Arc<[ECSigned<Version>]>>>);
+pub(crate) struct ThreadCache {
+    signatures: Signatures,
+    pub(crate) last_edits: LastEdits,
+}
+
+#[derive(Default)]
+struct Signatures(Mutex<HashMap<Uuid, Arc<[ECSigned<Version>]>>>);
 
 impl Signatures {
     fn verify(&self, id: Uuid, entries: &[DocEntry]) -> LbResult<()> {
@@ -135,7 +142,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             entries.retain(|e| e.seq <= through);
         }
         entries.extend(doc.local);
-        self.thread_signatures.verify(id, &entries)?;
+        self.thread_cache.signatures.verify(id, &entries)?;
         Ok((hmac, verified_appends(id, &key, &me, &bytes, &entries)?))
     }
 }
