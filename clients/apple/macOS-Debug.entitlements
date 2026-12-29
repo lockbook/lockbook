@@ -12,5 +12,7 @@
 	<true/>
 	<key>com.apple.developer.private-cloud-compute</key>
 	<true/>
+	<key>com.apple.security.device.camera</key>
+	<true/>
 </dict>
 </plist>
