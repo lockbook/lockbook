@@ -76,7 +76,7 @@ async fn share(owner: &Lb, id: Uuid) -> Lb {
 }
 
 #[tokio::test]
-async fn new_threads_in_an_admins_own_files_are_v3() {
+async fn new_threads_an_admin_creates_are_v3() {
     let server = InMemoryServer::in_memory();
     let admin = signed_up(&server, "at").await;
     let root = admin.root().await.unwrap().id;
@@ -113,8 +113,8 @@ async fn new_threads_in_an_admins_own_files_are_v3() {
         .create_file("mine.thread", &theirs.parent, FileType::Document)
         .await
         .unwrap();
-    assert!(!admin.is_v3(inside.id).await.unwrap());
     admin.sync().await.unwrap();
+    assert!(admin.is_v3(inside.id).await.unwrap());
 }
 
 #[tokio::test]

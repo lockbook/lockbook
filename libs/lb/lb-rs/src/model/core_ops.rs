@@ -439,14 +439,10 @@ where
         &mut self, id: Uuid, key: AESKey, parent: &Uuid, name: &str, file_type: FileType,
         keychain: &Keychain,
     ) -> LbResult<Uuid> {
-        let me = keychain.get_pk()?;
         let v3 = cfg!(not(target_family = "wasm"))
             && file_type == FileType::Document
             && name.ends_with(".thread")
-            && keychain.get_account()?.is_dev()
-            && self
-                .maybe_find(parent)
-                .is_some_and(|parent| parent.owner().0 == me);
+            && keychain.get_account()?.is_dev();
         self.create_versioned(id, key, parent, name, file_type, v3, keychain)
     }
 
