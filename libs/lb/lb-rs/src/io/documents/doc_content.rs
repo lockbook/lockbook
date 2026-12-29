@@ -25,6 +25,7 @@ use super::doc_log::{DocLog, LogOp};
 use super::gap::Gap;
 use super::snapshot::{CHUNK_SIZE, Chunk};
 use super::store::{chunk_path, read_chunk, write_chunk};
+use super::timer::Timer;
 use super::version::Version;
 
 impl DocLog {
@@ -66,19 +67,30 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub(crate) fn read_v3(
         &self, id: Uuid, key: &AESKey,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
+        let mut timer = Timer::start();
         let doc = self.open_doc(id, false)?;
-        Ok((doc.latest(), doc.read(key)?))
+        let open_us = timer.lap();
+        let content = doc.read(key)?;
+        let replay_us = timer.lap();
+        let (entries, bytes) = (doc.base.len() + doc.local.len(), content.len());
+        debug!(%id, entries, bytes, open_us, replay_us, "v3 read");
+        Ok((doc.latest(), content))
     }
 
     pub(crate) fn write_v3(
         &self, id: Uuid, key: &AESKey, expected: Option<Option<DocumentHmac>>, content: &[u8],
         snapshot: bool, origin: Option<Uuid>,
     ) -> LbResult<DocumentHmac> {
+        let mut timer = Timer::start();
         let mut doc = self.open_doc(id, true)?;
         let tx = doc.write_tx()?;
+        let open_us = timer.lap();
+        let entries = doc.base.len() + doc.local.len();
         if expected.is_some_and(|expected| expected != doc.latest()) {
+            debug!(%id, entries, open_us, "v3 write found a newer version");
             return Err(LbErrKind::ReReadRequired.into());
         }
+        let mut replay_us = 0;
         let entry = if snapshot {
             let chunk = |plaintext: &[u8]| {
                 let (hmac, encrypted) = compress_encrypt_document(key, plaintext)?;
@@ -94,11 +106,21 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             DocEntry { seq: head(&doc.base) + 1, version, change: Change::Snapshot(chunks?) }
         } else {
             let seq = head(&doc.base).max(head(&doc.local)) + 1;
-            self.diff_entry(id, key, seq, doc.latest(), &doc.read(key)?, content)?
+            let old = doc.read(key)?;
+            replay_us = timer.lap();
+            self.diff_entry(id, key, seq, doc.latest(), &old, content)?
         };
-        let hmac = entry.hmac();
+        let change_us = timer.lap();
+        let (hmac, seq) = (entry.hmac(), entry.seq);
+        let snapshot = entry.is_snapshot();
         doc.push([LogOp::Local(entry)]);
         tx.end_tx(&mut doc)?;
+        let commit_us = timer.lap();
+        let bytes = content.len();
+        debug!(
+            %id, seq, entries, bytes, snapshot, open_us, replay_us, change_us, commit_us,
+            "v3 write"
+        );
         self.events.doc_written(id, Actor::User(origin));
         Ok(hmac)
     }

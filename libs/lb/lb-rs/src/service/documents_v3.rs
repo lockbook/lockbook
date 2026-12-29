@@ -14,6 +14,7 @@ use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::documents::doc_log::DocLog;
 use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
+use crate::io::documents::timer::Timer;
 use crate::io::server::Server;
 use crate::model::api::*;
 use crate::model::crypto::{AESKey, DecryptedDocument};
@@ -159,26 +160,44 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         if entries.is_empty() {
             return Ok(());
         }
+        let mut timer = Timer::start();
         for_chunks(&entries, |hmac| async move {
             let request = PutChunkRequest { id, hmac, chunk: read_chunk(dir, &hmac)? };
             Ok(self.client.put_doc_chunk(account, request).await?)
         })
         .await?;
+        let chunks_us = timer.lap();
+        let (seq, count) = (head(&entries), entries.len());
         let request = PushDocRequest { id, entries: entries.clone() };
-        self.client.push_doc_entry(account, request).await?;
-        self.apply_to_base(id, &key, entries, None)
+        if let Err(err) = self.client.push_doc_entry(account, request).await {
+            let push_us = timer.lap();
+            debug!(%id, seq, entries = count, chunks_us, push_us, ?err, "v3 push failed");
+            return Err(err.into());
+        }
+        let push_us = timer.lap();
+        self.apply_to_base(id, &key, entries, None)?;
+        let apply_us = timer.lap();
+        debug!(%id, seq, entries = count, chunks_us, push_us, apply_us, "v3 push");
+        Ok(())
     }
 
     pub async fn pull_doc_v3(&self, id: Uuid) -> LbResult<()> {
         let account = self.get_account()?;
         let (id, key, document_type) = self.v3_doc(id).await?;
-        let request = GetDocLogRequest { id, after: self.base_head(id)? };
+        let after = self.base_head(id)?;
+        let mut timer = Timer::start();
+        let request = GetDocLogRequest { id, after };
         let entries = self.client.get_doc_log(account, request).await?;
         if entries.is_empty() {
             return Ok(());
         }
+        let log_us = timer.lap();
         self.fetch_chunks(id, from_last_snapshot(&entries)).await?;
+        let chunks_us = timer.lap();
+        let (seq, count) = (head(&entries), entries.len());
         self.apply_to_base(id, &key, entries, Some(document_type))?;
+        let apply_us = timer.lap();
+        debug!(%id, after, seq, entries = count, log_us, chunks_us, apply_us, "v3 pull");
         self.events.doc_written(id, Actor::Sync);
         Ok(())
     }

@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::documents::doc_journal::DocJournal;
+use crate::io::documents::timer::Timer;
 use crate::io::documents::version::Version;
 use crate::io::server::Server;
 use crate::model::crypto::{AESKey, DecryptedDocument, ECSigned};
@@ -132,9 +133,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             tree.decrypt_key(&id, &self.keychain)?
         };
         self.start_live_if_enabled();
+        let mut timer = Timer::start();
         let doc = self.open_doc(id, false)?;
+        let open_us = timer.lap();
         let hmac = doc.latest();
         let bytes = doc.read(&key)?;
+        let replay_us = timer.lap();
         let mut entries = doc.base;
         if entries.first().is_some_and(|e| e.seq > 1) {
             let through = head(&entries);
@@ -142,8 +146,17 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             entries.retain(|e| e.seq <= through);
         }
         entries.extend(doc.local);
+        let history_us = timer.lap();
         self.thread_cache.signatures.verify(id, &entries)?;
-        Ok((hmac, verified_appends(id, &key, &me, &bytes, &entries)?))
+        let signatures_us = timer.lap();
+        let verified = verified_appends(id, &key, &me, &bytes, &entries)?;
+        let appends_us = timer.lap();
+        let (entries, bytes) = (entries.len(), bytes.len());
+        debug!(
+            %id, entries, bytes, open_us, replay_us, history_us, signatures_us, appends_us,
+            "v3 thread read"
+        );
+        Ok((hmac, verified))
     }
 }
 
