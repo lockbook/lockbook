@@ -559,11 +559,17 @@ impl TaskManager {
         });
     }
 
+    fn load(&self, id: Uuid) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
+        self.core
+            .read_thread(id)
+            .or_else(|_| self.core.read_document_with_hmac(id))
+    }
+
     /// The read or write of launched work, off the UI thread.
     #[instrument(level = "trace", skip_all)]
     pub fn run(&self, work: Work) -> Ran {
         match work {
-            Work::Load(id) => Ran::Load(id, self.core.read_document_with_hmac(id)),
+            Work::Load(id) => Ran::Load(id, self.load(id)),
             Work::Save { request, old_hmac, content } => {
                 let new_hmac_result = self.core.safe_write(
                     request.id,

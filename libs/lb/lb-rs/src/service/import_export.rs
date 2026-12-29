@@ -174,7 +174,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         };
         let mut free_name = name.to_string();
         for tries in 1.. {
-            match tree.create(id, key, &parent, &free_name, file_type, &self.keychain) {
+            match tree.create_v1(id, key, &parent, &free_name, file_type, &self.keychain) {
                 Err(err)
                     if matches!(
                         err.kind,

@@ -6,7 +6,7 @@ use crate::harness::{
 use crate::session::{Command, Lease, lost};
 use crate::{
     Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, embeds, push,
-    read, sync,
+    push_lines, read, sync,
 };
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(10);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const EXIT_GRACE: Duration = Duration::from_secs(3);
 const REST_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -35,14 +37,30 @@ pub async fn host<S: Server, D: LocalDocuments>(
 ) -> Result<(), Error> {
     let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
     let _lease = Lease::take(lb, thread).await?;
+    let v3 = lb.is_v3(thread).await?;
     let (dirty, finished) = (Notify::new(), AtomicBool::new(false));
     let pushing = async {
+        let mut retry = None;
         loop {
-            dirty.notified().await;
+            match &mut retry {
+                None => dirty.notified().await,
+                Some(wait) => {
+                    if timeout(*wait, dirty.notified()).await.is_err() {
+                        *wait = (*wait * 2).min(LAST_RETRY);
+                    }
+                }
+            }
             if finished.load(Ordering::SeqCst) {
                 break;
             }
+            if v3 && push_lines(lb, thread).await.is_ok() {
+                retry = None;
+                continue;
+            }
             let _ = lb.sync().await;
+            if v3 {
+                retry.get_or_insert(FIRST_RETRY);
+            }
         }
     };
     let hosting = async {

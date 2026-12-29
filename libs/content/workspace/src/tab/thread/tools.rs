@@ -85,7 +85,8 @@ impl ThreadTools {
     }
 
     fn grants(&self) -> Vec<Grant> {
-        let (Ok(account), Ok(bytes)) = (self.lb.get_account(), self.lb.read_document(self.thread))
+        let (Ok(account), Ok((_, bytes))) =
+            (self.lb.get_account(), self.lb.read_thread(self.thread))
         else {
             return Vec::new();
         };

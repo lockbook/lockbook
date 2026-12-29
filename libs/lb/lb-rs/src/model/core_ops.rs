@@ -135,7 +135,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub fn create_op(
         &mut self, id: Uuid, key: AESKey, parent: &Uuid, name: &str, file_type: FileType,
-        attachment_of: Option<AttachmentAccessInfo>, keychain: &Keychain,
+        attachment_of: Option<AttachmentAccessInfo>, v3: bool, keychain: &Keychain,
     ) -> LbResult<(SignedMeta, Uuid)> {
         validate::file_name(name)?;
 
@@ -144,7 +144,7 @@ where
         }
         let parent_owner = self.find(parent)?.owner().0;
         let parent_key = self.decrypt_key(parent, keychain)?;
-        let file = Meta::create(
+        let mut file = Meta::create(
             id,
             key,
             &parent_owner,
@@ -153,8 +153,11 @@ where
             name,
             file_type,
             attachment_of,
-        )?
-        .sign(keychain)?;
+        )?;
+        if v3 {
+            file = file.into_v3();
+        }
+        let file = file.sign(keychain)?;
         let id = *file.id();
 
         debug!("new {:?} with id: {}", file_type, id);
@@ -187,6 +190,7 @@ where
             &name,
             FileType::Folder,
             Some(attachment_of),
+            false,
             keychain,
         )?;
         Ok(file)
@@ -423,9 +427,10 @@ where
     #[allow(clippy::too_many_arguments)]
     pub fn create_unvalidated(
         &mut self, id: Uuid, key: AESKey, parent: &Uuid, name: &str, file_type: FileType,
-        attachment_of: Option<AttachmentAccessInfo>, keychain: &Keychain,
+        attachment_of: Option<AttachmentAccessInfo>, v3: bool, keychain: &Keychain,
     ) -> LbResult<Uuid> {
-        let (op, id) = self.create_op(id, key, parent, name, file_type, attachment_of, keychain)?;
+        let (op, id) =
+            self.create_op(id, key, parent, name, file_type, attachment_of, v3, keychain)?;
         self.stage_and_promote(Some(op))?;
         Ok(id)
     }
@@ -434,11 +439,34 @@ where
         &mut self, id: Uuid, key: AESKey, parent: &Uuid, name: &str, file_type: FileType,
         keychain: &Keychain,
     ) -> LbResult<Uuid> {
+        let me = keychain.get_pk()?;
+        let v3 = cfg!(not(target_family = "wasm"))
+            && file_type == FileType::Document
+            && name.ends_with(".thread")
+            && keychain.get_account()?.is_dev()
+            && self
+                .maybe_find(parent)
+                .is_some_and(|parent| parent.owner().0 == me);
+        self.create_versioned(id, key, parent, name, file_type, v3, keychain)
+    }
+
+    pub fn create_v1(
+        &mut self, id: Uuid, key: AESKey, parent: &Uuid, name: &str, file_type: FileType,
+        keychain: &Keychain,
+    ) -> LbResult<Uuid> {
+        self.create_versioned(id, key, parent, name, file_type, false, keychain)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_versioned(
+        &mut self, id: Uuid, key: AESKey, parent: &Uuid, name: &str, file_type: FileType, v3: bool,
+        keychain: &Keychain,
+    ) -> LbResult<Uuid> {
         if self.calculate_deleted(parent)? {
             return Err(LbErrKind::FileParentNonexistent.into());
         }
 
-        let (op, id) = self.create_op(id, key, parent, name, file_type, None, keychain)?;
+        let (op, id) = self.create_op(id, key, parent, name, file_type, None, v3, keychain)?;
         self.stage_validate_and_promote(Some(op), Owner(keychain.get_pk()?))?;
         Ok(id)
     }

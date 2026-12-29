@@ -338,7 +338,7 @@ fn inherited(lb: &Lb, me: &str, id: Uuid) -> Option<ThreadPrefs> {
     threads.sort_by_key(|file| Reverse(file.last_modified));
     threads
         .iter()
-        .find_map(|file| last_used(&Buffer::new(&lb.read_document(file.id).ok()?), me))
+        .find_map(|file| last_used(&Buffer::new(&lb.read_thread(file.id).ok()?.1), me))
 }
 
 fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {

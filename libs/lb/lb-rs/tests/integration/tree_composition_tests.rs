@@ -36,6 +36,7 @@ async fn test_stage_promote() {
             "test",
             FileType::Folder,
             None,
+            false,
             &keychain,
         )
         .unwrap();
@@ -68,6 +69,7 @@ async fn test_stage_unstage() {
             "test",
             FileType::Folder,
             None,
+            false,
             &keychain,
         )
         .unwrap();

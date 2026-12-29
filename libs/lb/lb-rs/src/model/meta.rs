@@ -117,6 +117,34 @@ impl Meta {
         })
     }
 
+    pub(crate) fn into_v3(self) -> Self {
+        match self {
+            Meta::V1 {
+                id,
+                file_type,
+                parent,
+                name,
+                owner,
+                is_deleted,
+                user_access_keys,
+                folder_access_key,
+                ..
+            } => Meta::V3 {
+                id,
+                file_type,
+                parent,
+                name,
+                owner,
+                is_deleted,
+                user_access_keys,
+                folder_access_key,
+                attachment_of: None,
+                color: None,
+            },
+            other => other,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         id: Uuid, key: AESKey, owner: &PublicKey, parent: Uuid, parent_key: &AESKey, name: &str,

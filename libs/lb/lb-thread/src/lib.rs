@@ -22,7 +22,7 @@ mod signin;
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
-use lb_rs::model::errors::LbErr;
+use lb_rs::model::errors::{LbErr, LbErrKind};
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
 pub use access::{Access, Answer, HOLD, Wanted};
@@ -296,7 +296,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
 pub async fn read<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid,
 ) -> Result<Buffer, Error> {
-    Ok(Buffer::new(&lb.read_document(thread).await?))
+    Ok(Buffer::new(&lb.read_thread(thread).await?.1))
 }
 
 /// Adds a line. A sync landing between the read and the write is merged with, not overwritten.
@@ -310,25 +310,34 @@ pub(crate) async fn append<S: Server, D: LocalDocuments>(
 pub(crate) async fn append_lines<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, lines: &[Line],
 ) -> Result<(), Error> {
-    let base = lb.read_document(thread).await?;
-    let mut buffer = Buffer::new(&base);
-    for line in lines {
-        buffer.push(line.clone());
-    }
-    lb.write_from_base(thread, &base, buffer.serialize(), None)
-        .await?;
-    Ok(())
+    Ok(lb.append_to_thread(thread, lines).await?)
 }
 
 /// Syncs until the server has this device's version of the thread.
 pub async fn push<S: Server, D: LocalDocuments>(lb: &Lb<S, D>, thread: Uuid) -> Result<(), Error> {
+    let v3 = lb.is_v3(thread).await?;
+    if v3 && lb.local_changes().await.is_empty() {
+        return Ok(lb.sync_doc_v3(thread).await?);
+    }
     for _ in 0..5 {
         sync(lb).await?;
         if !lb.local_changes().await.contains(&thread) {
+            if v3 {
+                push_lines(lb, thread).await?;
+            }
             return Ok(());
         }
     }
     Err(Error::Thread("the thread kept changing locally and couldn't be pushed".into()))
+}
+
+pub(crate) async fn push_lines<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid,
+) -> Result<(), Error> {
+    match lb.push_doc_v3(thread).await {
+        Err(err) if err.kind == LbErrKind::ReReadRequired => Ok(lb.sync_doc_v3(thread).await?),
+        pushed => Ok(pushed?),
+    }
 }
 
 /// Syncs, trying again where it fails.

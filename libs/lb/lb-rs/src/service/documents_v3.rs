@@ -1,9 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
+use db_rs::views::hashmap::DbHashMap;
 use futures::{StreamExt, TryStreamExt, stream};
 use uuid::Uuid;
 
@@ -16,8 +19,9 @@ use crate::model::api::*;
 use crate::model::crypto::{AESKey, DecryptedDocument};
 use crate::model::doc_entry::{DocEntry, after, from_last_snapshot, head};
 use crate::model::errors::{LbErrKind, LbResult};
+use crate::model::file::File;
 use crate::model::file_like::FileLike;
-use crate::model::file_metadata::{DocumentHmac, FileType};
+use crate::model::file_metadata::{DocumentHmac, FileType, Owner};
 use crate::model::filename::DocumentType;
 use crate::model::signed_meta::SignedMeta;
 use crate::model::tree_like::TreeLike;
@@ -37,6 +41,12 @@ async fn for_chunks<F: Future<Output = LbResult<()>>>(
         .try_collect()
         .await
 }
+
+type LogState = Vec<(SystemTime, u64)>;
+type LastEdit = Option<(u64, Owner)>;
+
+#[derive(Default)]
+pub(crate) struct LastEdits(Mutex<HashMap<Uuid, (LogState, LastEdit)>>);
 
 fn target(tree: &impl TreeLike<F = SignedMeta>, id: Uuid) -> LbResult<&SignedMeta> {
     let file = tree.find(&id)?;
@@ -77,6 +87,47 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let key = tree.decrypt_key(&id, &self.keychain)?;
         let name = tree.name(&id, &self.keychain)?;
         Ok((id, key, DocumentType::from_file_name_using_extension(&name)))
+    }
+
+    pub(crate) fn date_v3_docs<T: TreeLike<F = SignedMeta>>(
+        &self, tree: &T, names: &DbHashMap<Owner, String>, files: &mut [File],
+    ) -> LbResult<()> {
+        for file in files {
+            if !tree
+                .find(&file.id)?
+                .timestamped_value
+                .value
+                .is_v3_document()
+            {
+                continue;
+            }
+            let edit = self.last_edit(file.id);
+            if let Some((at, by)) = edit.filter(|(at, _)| *at > file.last_modified) {
+                file.last_modified = at;
+                file.last_modified_by = names.get(&by).cloned().unwrap_or("<unknown>".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn last_edit(&self, id: Uuid) -> LastEdit {
+        let log = fs::read_dir(self.doc_dir(id).join("log")).ok()?;
+        let mut state: LogState = log
+            .filter_map(|file| file.ok()?.metadata().ok())
+            .filter_map(|file| Some((file.modified().ok()?, file.len())))
+            .collect();
+        state.sort();
+        let known = self.last_edits.0.lock().unwrap().get(&id).cloned();
+        if let Some((_, edit)) = known.filter(|(seen, _)| *seen == state) {
+            return edit;
+        }
+        let doc = self.open_doc(id, false).ok()?;
+        let edit = doc.local.last().or(doc.base.last()).map(|entry| {
+            let at = entry.version.timestamped_value.timestamp as u64;
+            (at, Owner(entry.version.public_key))
+        });
+        self.last_edits.0.lock().unwrap().insert(id, (state, edit));
+        edit
     }
 
     pub async fn read_doc_v3(

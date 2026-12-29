@@ -254,7 +254,10 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             ids = Self::omit_attachments(&mut tree, ids)?;
         }
 
-        tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)
+        let mut files =
+            tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)?;
+        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        Ok(files)
     }
 
     /// Every file, attachments folders and their contents included, for lb's own walks.
@@ -266,7 +269,10 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let ids = tree.ids();
 
-        tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)
+        let mut files =
+            tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)?;
+        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        Ok(files)
     }
 
     /// A folder's children as this client lists them: attachments hidden for desktop and mobile,
@@ -283,7 +289,10 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             ids = Self::omit_attachments(&mut tree, ids)?;
         }
 
-        tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)
+        let mut files =
+            tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)?;
+        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        Ok(files)
     }
 
     /// All of `id`'s children that aren't deleted, including the ones listings leave out, for lb's
@@ -316,12 +325,14 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             descendants = Self::omit_attachments(&mut tree, descendants)?;
         }
 
-        tree.decrypt_all(
+        let mut files = tree.decrypt_all(
             &self.keychain,
             descendants.into_iter().chain(iter::once(*id)),
             &db.pub_key_lookup,
             true,
-        )
+        )?;
+        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        Ok(files)
     }
 
     #[instrument(level = "debug", skip(self), err(Debug))]
@@ -338,7 +349,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             return Err(LbErrKind::FileNonexistent.into());
         }
 
-        let file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+        let mut file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+        self.date_v3_docs(&tree, &db.pub_key_lookup, std::slice::from_mut(&mut file))?;
 
         Ok(file)
     }

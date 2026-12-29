@@ -523,6 +523,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                                 &local.name(&id, &self.keychain)?,
                                 local_file.file_type(),
                                 local_file.attachment_of().cloned(),
+                                local_file.timestamped_value.value.is_v3_document(),
                                 &self.keychain,
                             )
                             .map_err(orphaned_creation(id))?;
@@ -612,6 +613,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                                 &local.name(&id, &self.keychain)?,
                                 local_file.file_type(),
                                 local_file.attachment_of().cloned(),
+                                local_file.timestamped_value.value.is_v3_document(),
                                 &self.keychain,
                             )
                             .map_err(orphaned_creation(id))?;
@@ -860,6 +862,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                                                 &merge_name,
                                                 FileType::Document,
                                                 None,
+                                                false,
                                                 &self.keychain,
                                             )?;
                                             let encrypted_document = merge
