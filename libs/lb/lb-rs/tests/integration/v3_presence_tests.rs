@@ -19,6 +19,10 @@ use test_utils::*;
 use tokio::time::{sleep, timeout};
 
 pub(super) async fn create_v3_document<S: Server>(lb: &lb_rs::Lb<S>) -> Uuid {
+    create_v3_named(lb, &format!("{}.md", random_name())).await
+}
+
+pub(super) async fn create_v3_named<S: Server>(lb: &lb_rs::Lb<S>, name: &str) -> Uuid {
     use lb_rs::model::secret_filename::SecretFileName;
 
     let account = lb.get_account().unwrap();
@@ -31,8 +35,7 @@ pub(super) async fn create_v3_document<S: Server>(lb: &lb_rs::Lb<S>) -> Uuid {
         parent,
         owner: Owner(account.public_key()),
         file_type: FileType::Document,
-        name: SecretFileName::from_str(&format!("{}.md", random_name()), &key, &parent_key)
-            .unwrap(),
+        name: SecretFileName::from_str(name, &key, &parent_key).unwrap(),
         folder_access_key: symkey::encrypt(&parent_key, &key).unwrap(),
         user_access_keys: vec![],
         is_deleted: false,

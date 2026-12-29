@@ -9,13 +9,14 @@ use lb_rs::io::documents::snapshot::CHUNK_SIZE;
 use lb_rs::model::access_info::UserAccessMode;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, after, head};
+use lb_rs::model::doc_entry::{DocEntry, head, weight};
 use lb_rs::model::file_like::FileLike;
 use lb_rs::model::file_metadata::{FileType, Owner};
 use lb_rs::model::pubkey;
 use lb_rs::model::server_tree::ServerTree;
 use lb_rs::model::tree_like::TreeLike;
 use rayon::prelude::*;
+use tracing::info;
 use uuid::Uuid;
 
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
@@ -92,8 +93,14 @@ where
             return Err(ClientError(DocLogError::BadSignature));
         }
         self.can_access(Owner(context.public_key), id, true).await?;
-        let head = head(&entries);
-        self.document_service.push_entries(id, entries)?;
+        let (head, count, bytes) = (head(&entries), entries.len(), weight(&entries));
+        if let Err(err) = self.document_service.push_entries(id, entries) {
+            if let ClientError(reason) = &err {
+                info!(%id, head, count, ?reason, "doc entries rejected");
+            }
+            return Err(err);
+        }
+        info!(%id, head, count, bytes, "doc entries pushed");
         let db = self.index_db.lock().await;
         let readers = crate::live::readers(&db.schema, id);
         if !readers.is_empty() {
@@ -105,9 +112,14 @@ where
     pub async fn get_doc_log(
         &self, context: RequestContext<GetDocLogRequest>,
     ) -> DocResult<Vec<DocEntry>> {
-        let GetDocLogRequest { id, after: seq } = context.request;
+        let GetDocLogRequest { id, after, full } = context.request;
         self.can_access(Owner(context.public_key), id, false)
             .await?;
-        Ok(after(&self.document_service.entries(id)?, seq))
+        let entries = self.document_service.entries(id, after, full)?;
+        if !entries.is_empty() {
+            let (head, count, bytes) = (head(&entries), entries.len(), weight(&entries));
+            info!(%id, after, head, count, bytes, full, "doc log served");
+        }
+        Ok(entries)
     }
 }

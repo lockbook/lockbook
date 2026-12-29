@@ -12,7 +12,9 @@ use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
 use crate::model::clock::get_time;
 use crate::model::crypto::{AESKey, DecryptedDocument, ECSigned};
-use crate::model::doc_entry::{Change, DocEntry, check, from_last_snapshot, head, latest};
+use crate::model::doc_entry::{
+    Change, DocEntry, check_skipping_ahead, from_last_snapshot, head, latest, skips_ahead, weight,
+};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
 use crate::model::filename::DocumentType;
@@ -27,14 +29,23 @@ use super::snapshot::{CHUNK_SIZE, Chunk};
 use super::store::{chunk_path, read_chunk, write_chunk};
 use super::version::Version;
 
+const MAX_DIFFS: usize = 256;
+const MAX_DIFF_BYTES: usize = CHUNK_SIZE;
+
 impl DocLog {
     pub fn read_base(&self, key: &AESKey) -> LbResult<DecryptedDocument> {
         self.replay(key, &self.base, vec![])
     }
 
     pub fn read(&self, key: &AESKey) -> LbResult<DecryptedDocument> {
-        let snapshot = self.local.first().is_some_and(DocEntry::is_snapshot);
-        self.replay(key, &self.local, if snapshot { vec![] } else { self.read_base(key)? })
+        let (base, local) = self.since_snapshot();
+        self.replay(key, local, self.replay(key, base, vec![])?)
+    }
+
+    fn snapshot_due(&self, next: &DocEntry) -> bool {
+        let (base, local) = self.since_snapshot();
+        let bytes = weight(base) + weight(local) + weight(std::slice::from_ref(next));
+        base.len() + local.len() >= MAX_DIFFS || bytes >= MAX_DIFF_BYTES
     }
 
     fn replay(
@@ -79,28 +90,37 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         if expected.is_some_and(|expected| expected != doc.latest()) {
             return Err(LbErrKind::ReReadRequired.into());
         }
+        let seq = head(&doc.base).max(head(&doc.local)) + 1;
         let entry = if snapshot {
-            let chunk = |plaintext: &[u8]| {
-                let (hmac, encrypted) = compress_encrypt_document(key, plaintext)?;
-                if !fs::exists(chunk_path(&doc.dir, &hmac))? {
-                    write_chunk(&doc.dir, &hmac, &encrypted)?;
-                }
-                Ok(Chunk { hmac, len: plaintext.len() })
-            };
-            let parts = content.par_chunks(CHUNK_SIZE);
-            let chunks = || parts.map(chunk).collect::<LbResult<_>>();
-            let (hmac, chunks) = rayon::join(|| document_hmac(key, content), chunks);
-            let version = self.sign_version(latest(&doc.base), hmac?)?;
-            DocEntry { seq: head(&doc.base) + 1, version, change: Change::Snapshot(chunks?) }
+            self.snapshot_entry(&doc, key, seq, content)?
         } else {
-            let seq = head(&doc.base).max(head(&doc.local)) + 1;
-            self.diff_entry(id, key, seq, doc.latest(), &doc.read(key)?, content)?
+            match self.diff_entry(id, key, seq, doc.latest(), &doc.read(key)?, content)? {
+                diff if doc.snapshot_due(&diff) => self.snapshot_entry(&doc, key, seq, content)?,
+                diff => diff,
+            }
         };
         let hmac = entry.hmac();
         doc.push([LogOp::Local(entry)]);
         tx.end_tx(&mut doc)?;
         self.events.doc_written(id, Actor::User(origin));
         Ok(hmac)
+    }
+
+    fn snapshot_entry(
+        &self, doc: &DocLog, key: &AESKey, seq: u64, content: &[u8],
+    ) -> LbResult<DocEntry> {
+        let chunk = |plaintext: &[u8]| {
+            let (hmac, encrypted) = compress_encrypt_document(key, plaintext)?;
+            if !fs::exists(chunk_path(&doc.dir, &hmac))? {
+                write_chunk(&doc.dir, &hmac, &encrypted)?;
+            }
+            Ok(Chunk { hmac, len: plaintext.len() })
+        };
+        let parts = content.par_chunks(CHUNK_SIZE);
+        let chunks = || parts.map(chunk).collect::<LbResult<_>>();
+        let (hmac, chunks) = rayon::join(|| document_hmac(key, content), chunks);
+        let version = self.sign_version(doc.latest(), hmac?)?;
+        Ok(DocEntry { seq, version, change: Change::Snapshot(chunks?) })
     }
 
     fn diff_entry(
@@ -119,19 +139,23 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     }
 
     pub(crate) fn apply_to_base(
-        &self, id: Uuid, key: &AESKey, mut entries: Vec<DocEntry>, merge: Option<DocumentType>,
+        &self, id: Uuid, key: &AESKey, mut entries: Vec<DocEntry>, merge: Option<&DocumentType>,
     ) -> LbResult<()> {
         let mut doc = self.open_doc(id, true)?;
         let tx = doc.write_tx()?;
         let old_head = head(&doc.base);
         entries.retain(|entry| entry.seq > old_head);
+        if skips_ahead(old_head, &entries) && !doc.local.is_empty() {
+            return Err(LbErrKind::ReReadRequired.into());
+        }
+        let snapshotted = entries.iter().any(DocEntry::is_snapshot);
         let read = from_last_snapshot(&entries)
             .iter()
             .flat_map(DocEntry::chunks);
         let read: HashSet<DocumentHmac> = read.map(|chunk| chunk.hmac).collect();
         let has_chunk =
             |hmac: &DocumentHmac| !read.contains(hmac) || chunk_path(&doc.dir, hmac).exists();
-        check(&doc.base, id, &entries, has_chunk)
+        check_skipping_ahead(&doc.base, id, &entries, has_chunk)
             .map_err(|err| LbErrKind::Unexpected(format!("entries out of place: {err:?}")))?;
 
         let through = head(&entries).max(old_head);
@@ -158,6 +182,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             }
         }
         tx.end_tx(&mut doc)?;
+        doc.compact_if(snapshotted);
         Ok(())
     }
 

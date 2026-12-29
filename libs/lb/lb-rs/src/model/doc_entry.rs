@@ -63,24 +63,57 @@ pub fn append(entries: &mut Vec<DocEntry>, entry: DocEntry) {
     entries.push(entry);
 }
 
+pub fn weight(entries: &[DocEntry]) -> usize {
+    let weights = entries.iter().map(|entry| match &entry.change {
+        Change::Snapshot(_) => 0,
+        Change::Diff { ops, .. } => ops.value.len(),
+    });
+    weights.sum()
+}
+
+pub fn skips_ahead(seq: u64, entries: &[DocEntry]) -> bool {
+    let first = entries.first();
+    first.is_some_and(|entry| entry.is_snapshot() && entry.seq > seq + 1)
+}
+
 pub fn check(
     state: &[DocEntry], id: Uuid, entries: &[DocEntry], has_chunk: impl Fn(&DocumentHmac) -> bool,
 ) -> Result<(), DocLogError> {
-    let (mut seq, mut hmac) = (head(state), latest(state));
+    check_from((head(state), latest(state)), id, entries, has_chunk)
+}
+
+pub fn check_skipping_ahead(
+    state: &[DocEntry], id: Uuid, entries: &[DocEntry], has_chunk: impl Fn(&DocumentHmac) -> bool,
+) -> Result<(), DocLogError> {
+    let from = match entries.first() {
+        Some(entry) if skips_ahead(head(state), entries) => {
+            (entry.seq - 1, entry.version.timestamped_value.value.base)
+        }
+        _ => (head(state), latest(state)),
+    };
+    check_from(from, id, entries, has_chunk)
+}
+
+fn check_from(
+    from: (u64, Option<DocumentHmac>), id: Uuid, entries: &[DocEntry],
+    has_chunk: impl Fn(&DocumentHmac) -> bool,
+) -> Result<(), DocLogError> {
+    let (mut seq, mut hmac) = from;
+    let mut missing = vec![];
     for entry in entries {
         let version = &entry.version.timestamped_value.value;
         match &entry.change {
-            _ if entry.seq != seq + 1 => return Err(DocLogError::Behind { head: head(state) }),
+            _ if entry.seq != seq + 1 => return Err(DocLogError::Behind { head: from.0 }),
             _ if version.base != hmac => return Err(DocLogError::BaseMismatch),
             Change::Diff { doc_id, .. } if *doc_id != id => return Err(DocLogError::WrongDocument),
             _ => {}
         }
-        let missing = entry.chunks().iter().map(|chunk| chunk.hmac);
-        let missing: Vec<DocumentHmac> = missing.filter(|hmac| !has_chunk(hmac)).collect();
-        if !missing.is_empty() {
-            return Err(DocLogError::ChunksMissing(missing));
-        }
+        let chunks = entry.chunks().iter().map(|chunk| chunk.hmac);
+        missing.extend(chunks.filter(|hmac| !has_chunk(hmac)));
         (seq, hmac) = (entry.seq, Some(version.hmac));
+    }
+    if !missing.is_empty() {
+        return Err(DocLogError::ChunksMissing(missing));
     }
     Ok(())
 }

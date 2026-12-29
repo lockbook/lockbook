@@ -7,7 +7,7 @@ use db_rs::errors::{Error, Result as DbResult};
 use db_rs::log::Log;
 use serde::{Deserialize, Serialize};
 
-use crate::model::doc_entry::{DocEntry, append, latest};
+use crate::model::doc_entry::{DocEntry, append, from_last_snapshot, latest};
 use crate::model::errors::{LbErr, LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
 
@@ -106,6 +106,20 @@ impl DocLog {
         latest(&self.local).or(latest(&self.base))
     }
 
+    pub fn compact_if(&mut self, snapshotted: bool) {
+        if snapshotted {
+            if let Err(err) = self.snapshot() {
+                warn!("compacting {:?} failed: {err:?}", self.dir);
+            }
+        }
+    }
+
+    pub fn since_snapshot(&self) -> (&[DocEntry], &[DocEntry]) {
+        let local = from_last_snapshot(&self.local);
+        let snapshot = local.first().is_some_and(DocEntry::is_snapshot);
+        (if snapshot { &[] } else { &self.base }, local)
+    }
+
     pub fn push(&mut self, ops: impl IntoIterator<Item = LogOp>) {
         for op in ops {
             self.pending.push(op.clone());
@@ -116,7 +130,10 @@ impl DocLog {
     fn apply(&mut self, op: LogOp) {
         match op {
             LogOp::Base(entry) => append(&mut self.base, entry),
-            LogOp::Local(entry) => append(&mut self.local, entry),
+            LogOp::Local(entry) => {
+                self.local.retain(|local| local.seq < entry.seq);
+                self.local.push(entry);
+            }
             LogOp::Trim { through } => self.local.retain(|entry| entry.seq > through),
             LogOp::Requires(version) => self.requires = self.requires.max(Some(version)),
         }

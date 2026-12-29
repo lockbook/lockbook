@@ -8,12 +8,14 @@ use lb_rs::io::documents::doc_journal::DocJournal;
 use lb_rs::io::documents::doc_log::{DocLog, LogOp};
 use lb_rs::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, check};
+use lb_rs::model::doc_entry::{DocEntry, after, check, head, skips_ahead};
 use lb_rs::model::errors::{LbErr, LbErrKind, LbResult};
 use lb_rs::model::file_metadata::DocumentHmac;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::fs::{File, remove_file};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -28,7 +30,7 @@ pub trait DocumentService: DocumentStore {
 
     fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> DocResult<()>;
 
-    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>>;
+    fn entries(&self, id: Uuid, after: u64, full: bool) -> DocResult<Vec<DocEntry>>;
 }
 
 /// A store failure as an endpoint's internal error.
@@ -39,17 +41,24 @@ pub fn stored<T: Debug>(err: LbErr) -> ServerError<T> {
 #[derive(Clone)]
 pub struct OnDiskDocuments {
     config: Config,
+    heads: Arc<Mutex<HashMap<Uuid, u64>>>,
 }
 
 impl From<&Config> for OnDiskDocuments {
     fn from(value: &Config) -> Self {
-        Self { config: value.clone() }
+        Self { config: value.clone(), heads: Default::default() }
     }
 }
 
 impl OnDiskDocuments {
     fn v3_dir(&self, id: Uuid) -> PathBuf {
         self.config.files.path.join("v3").join(id.to_string())
+    }
+
+    fn saw_head(&self, id: Uuid, seq: u64) {
+        let mut heads = self.heads.lock().unwrap();
+        let known = heads.entry(id).or_default();
+        *known = seq.max(*known);
     }
 }
 
@@ -126,12 +135,24 @@ impl DocumentService for OnDiskDocuments {
         let tx = log.write_tx()?;
         let has_chunk = |hmac: &DocumentHmac| chunk_path(&log.dir, hmac).exists();
         check(&log.base, id, &entries, has_chunk).map_err(ClientError)?;
+        let snapshotted = entries.iter().any(DocEntry::is_snapshot);
         log.push(entries.into_iter().map(LogOp::Base));
         tx.end_tx(&mut log)?;
+        self.saw_head(id, head(&log.base));
+        log.compact_if(snapshotted);
         Ok(())
     }
 
-    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
-        Ok(DocJournal::open(&self.v3_dir(id))?.pushed())
+    fn entries(&self, id: Uuid, seq: u64, full: bool) -> DocResult<Vec<DocEntry>> {
+        if self.heads.lock().unwrap().get(&id) == Some(&seq) {
+            return Ok(vec![]);
+        }
+        let dir = self.v3_dir(id);
+        let current = DocLog::init(dir.clone(), Default::default(), false)?.base;
+        self.saw_head(id, head(&current));
+        if full && skips_ahead(seq, &current) {
+            return Ok(after(&DocJournal::open(&dir)?.pushed(), seq));
+        }
+        Ok(after(&current, seq))
     }
 }

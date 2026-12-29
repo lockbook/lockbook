@@ -40,7 +40,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 let key = tree.decrypt_key(&id, &self.keychain)?;
                 drop(tx);
                 self.start_live_if_enabled();
-                return self.write_v3(id, &key, None, content, true, None).map(drop);
+                return self
+                    .write_v3(id, &key, None, content, false, None)
+                    .map(drop);
             }
             (id, tree.decrypt_key(&id, &self.keychain)?)
         };
@@ -88,6 +90,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 let key = tree.decrypt_key(&id, &self.keychain)?;
                 drop(tx);
                 self.start_live_if_enabled();
+                self.pull_if_absent(id).await?;
                 return self.read_v3(id, &key);
             }
             let hmac = tree.find(&id)?.document_hmac().copied();
@@ -146,7 +149,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 let key = tree.decrypt_key(&target_id, &self.keychain)?;
                 drop(tx);
                 self.start_live_if_enabled();
-                return self.write_v3(target_id, &key, Some(old_hmac), content, true, origin);
+                return self.write_v3(target_id, &key, Some(old_hmac), content, false, origin);
             }
             if file.document_hmac() != old_hmac.as_ref() {
                 return Err(LbErrKind::ReReadRequired.into());

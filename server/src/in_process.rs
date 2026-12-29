@@ -14,7 +14,7 @@ use lb_rs::io::server::{ApiResult, LiveConnection, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, check};
+use lb_rs::model::doc_entry::{DocEntry, after, check, from_last_snapshot};
 use lb_rs::model::file_metadata::{DocumentHmac, Owner};
 use uuid::Uuid;
 
@@ -215,14 +215,10 @@ impl DocumentService for InMemDocuments {
         Ok(())
     }
 
-    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
-        Ok(self
-            .logs
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .unwrap_or_default())
+    fn entries(&self, id: Uuid, seq: u64, full: bool) -> DocResult<Vec<DocEntry>> {
+        let logs = self.logs.lock().unwrap();
+        let log = logs.get(&id).map_or(&[][..], Vec::as_slice);
+        Ok(after(if full { log } else { from_last_snapshot(log) }, seq))
     }
 }
 

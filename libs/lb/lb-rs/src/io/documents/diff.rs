@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use similar::{Algorithm, DiffTag, capture_diff_slices};
+use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
+use std::time::{Duration, Instant};
 
 const BLOCK: usize = 4096;
+const TIME_LIMIT: Duration = Duration::from_millis(200);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum DiffOp {
@@ -30,7 +32,8 @@ impl DiffOp {
         let (old, new) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
         let mut start = 0;
         let mut ops = vec![];
-        for op in capture_diff_slices(Algorithm::Myers, old, new) {
+        let deadline = cfg!(not(target_family = "wasm")).then(|| Instant::now() + TIME_LIMIT);
+        for op in capture_diff_slices_deadline(Algorithm::Myers, old, new, deadline) {
             let (at, len, added) = (prefix + start, op.old_range().len(), op.new_range().len());
             let bytes = || new[start..start + added].to_vec();
             match op.tag() {

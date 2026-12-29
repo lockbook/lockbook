@@ -204,6 +204,7 @@ impl Request for PushDocRequest {
 pub struct GetDocLogRequest {
     pub id: Uuid,
     pub after: u64,
+    pub full: bool,
 }
 
 impl Request for GetDocLogRequest {

@@ -51,7 +51,7 @@ impl View for DocJournal {
 
 impl DocJournal {
     pub fn open(dir: &Path) -> LbResult<Self> {
-        let config = Config::default().read_only().from_start();
+        let config = Config::default().from_start();
         let config = config.log_location(dir.join("log"));
         if !fs::exists(&config.log_location)? || Log::find_latest(&config)?.is_none() {
             return Ok(Self::default());
