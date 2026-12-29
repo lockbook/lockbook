@@ -21,7 +21,7 @@
 use egui::{Color32, Context, Id, Response, Sense};
 
 use super::chrome::HOVER_ANIM_SECS;
-use super::color::{FG_HOVER, FG_PRESS, Theme};
+use super::color::{HOVER, PRESS, Theme};
 
 /// Click + hover, **not** keyboard-focusable.
 ///
@@ -172,34 +172,21 @@ pub fn interact_fill_response(ctx: &Context, response: &Response, fills: Control
 
 // ── Quiet control fills (shared by buttons, picker, …) ──────────────────────
 
-/// Quiet control on **canvas** ground — rest is canvas, washes toward fg.
+/// A control that rests as `rest` and steps on from there.
+pub fn step_fills(t: &Theme, rest: Color32) -> ControlFills {
+    ControlFills { rest, hover: t.step(rest, HOVER), press: t.step(rest, PRESS) }
+}
+
+/// Quiet control on **canvas** ground — rest is canvas.
 pub fn quiet_canvas_fills(t: &Theme) -> ControlFills {
-    ControlFills {
-        rest: t.neutral_bg(),
-        hover: t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER),
-        press: t.wash_toward_neutral_fg(t.neutral_bg(), FG_PRESS),
-    }
+    step_fills(t, t.neutral_bg())
 }
 
-/// Quiet control on **secondary** ground — rest is the off-canvas plate
-/// (`neutral_bg_secondary`), same as chips / unfocused fields.
-pub fn quiet_secondary_fills(t: &Theme) -> ControlFills {
-    let rest = t.neutral_bg_secondary();
-    ControlFills {
-        rest,
-        hover: t.wash_toward_neutral_fg(rest, FG_HOVER),
-        press: t.wash_toward_neutral_fg(rest, FG_PRESS),
-    }
-}
-
-/// Settled selection wash on canvas (file row / menu selected item).
+/// A selected item on canvas (menu row): as if held down, and no different
+/// while hovered.
 pub fn canvas_selected_fills(t: &Theme) -> ControlFills {
-    let sel = t.wash_toward_neutral_fg(t.neutral_bg(), FG_PRESS);
-    ControlFills {
-        rest: sel,
-        hover: sel,
-        press: t.wash_toward_neutral_fg(t.neutral_bg(), FG_PRESS + 0.02),
-    }
+    let fill = t.step(t.neutral_bg(), PRESS);
+    ControlFills { rest: fill, hover: fill, press: fill }
 }
 
 #[cfg(test)]

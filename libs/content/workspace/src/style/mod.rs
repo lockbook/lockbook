@@ -39,13 +39,13 @@ pub use chrome::{
     shortcut_cmd_i, shortcut_cmd_n, shortcut_cmd_o, shortcut_enter, shortcut_esc, shortcut_return,
     shortcut_s, tab_icon,
 };
-pub use color::{FG_HOVER, FG_PRESS, Theme, ThemeExt};
+pub use color::{FG_HOVER, FG_PRESS, HOVER, PRESS, Theme, ThemeExt};
 pub use file_row::{
     crumb_label, ellipsize_path, ellipsize_path_tail, home_crumb, parent_crumbs, path_crumbs,
 };
 pub use interact::{
     canvas_selected_fills, control_cursor, interact_fill, interact_fill_response, link_cursor,
-    pointer_on, quiet_canvas_fills, quiet_secondary_fills, sense_click,
+    pointer_on, quiet_canvas_fills, sense_click, step_fills,
 };
 pub use layout::{
     FixedPadContent, claim, origin, place_at, remaining_height, ui_width, with_h_pad,

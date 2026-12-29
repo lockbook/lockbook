@@ -242,7 +242,7 @@ pub fn paint_plate_shadow(
 pub fn paint_doc_border(
     painter: &egui::Painter, rect: Rect, radius: impl Into<CornerRadius>, t: &Theme,
 ) {
-    let stroke = egui::Stroke::new(1.0, t.neutral_bg_tertiary());
+    let stroke = egui::Stroke::new(1.0, t.neutral());
     painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
 }
 
@@ -267,15 +267,13 @@ pub const DRAG_OPACITY: f32 = 0.5;
 pub const DROP_LINE_REACH: f32 = 4.0;
 
 /// Where a drag lands between others, from `start` to `end` along the flow
-/// (across a list, down a column or a line of text): a soft capsule, a line
-/// down its middle, and a hollow dot at `start`. One mark for every drop.
+/// (across a list, down a column or a line of text): a line with a hollow dot
+/// at `start`. One mark for every drop.
 pub fn paint_drop_line(painter: &egui::Painter, start: Pos2, end: Pos2, t: &Theme) {
-    let primary = t.accent_bg();
-    let (dot, half, wash) = (DROP_LINE_REACH, 1.25, 3.0);
+    let primary = t.accent();
+    let (dot, half) = (DROP_LINE_REACH, 1.25);
     let along = (end - start).normalized();
     let across = vec2(along.y.abs(), along.x.abs());
-    let capsule = Rect::from_two_pos(start, end).expand2(across * wash);
-    painter.rect_filled(capsule, CornerRadius::same(3), primary.gamma_multiply(0.18));
     let head = start + along * dot;
     let line = Rect::from_two_pos(head, end).expand2(across * half);
     painter.rect_filled(line, CornerRadius::same(1), primary);

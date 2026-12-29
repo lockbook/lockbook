@@ -18,8 +18,8 @@ use crate::style::chrome::{KbdPart, Shortcut, shortcut_cmd_n, shortcut_cmd_o};
 use crate::style::interact::{interact_fill_response, quiet_canvas_fills};
 use crate::style::space::control as control_space;
 use crate::style::{
-    Radius, SECTION_HEAD_GAP, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeExt, TypeRole, claim,
-    context_menu, control_height, display_file_name, file_row_icon, paint_file_name,
+    PRESS, Radius, SECTION_HEAD_GAP, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeExt, TypeRole,
+    claim, context_menu, control_height, display_file_name, file_row_icon, paint_file_name,
     paint_list_section, phosphor, phosphor_font_id, phosphor_ui_font_id, place_at, sense_click,
     snap_surface_motion, surface_motion,
 };
@@ -494,7 +494,6 @@ impl Workspace {
         let cluster = Rect::from_min_size(pos2(left, top), vec2(col_w, cluster_h));
 
         let accent = t.accent();
-        let is_dark = ui.visuals().dark_mode;
         let bold_title = FontId::new(22.0, FontFamily::Name(Arc::from("Bold")));
         let bold_row = FontId::new(14.0, FontFamily::Name(Arc::from("Bold")));
         let body_sm = FontId::new(12.5, FontFamily::Proportional);
@@ -509,6 +508,7 @@ impl Workspace {
         );
 
         let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
+        let selected_fill = t.step(t.neutral_bg(), PRESS);
         let mut y = top + title_h + head_to_rows;
         for (idx, door) in doors.iter().enumerate() {
             let rect = Rect::from_min_size(pos2(left, y), vec2(col_w, row_h));
@@ -520,28 +520,14 @@ impl Workspace {
             let corner = CornerRadius::same(10);
 
             if selected {
-                let press = resp.is_pointer_button_down_on();
-                let fill_t = match (is_dark, press) {
-                    (true, true) => 0.14,
-                    (true, false) => 0.08,
-                    (false, true) => 0.10,
-                    (false, false) => 0.05,
-                };
-                let fill = t.neutral_bg().lerp_to_gamma(accent, fill_t);
-                ui.painter().rect_filled(rect, corner, fill);
+                ui.painter().rect_filled(rect, corner, selected_fill);
             }
 
             // 34x34 icon badge
             let badge =
                 Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(34.0, 34.0));
-            let badge_fill = if selected {
-                t.neutral_bg()
-                    .lerp_to_gamma(accent, if is_dark { 0.18 } else { 0.12 })
-            } else if is_dark {
-                t.neutral_bg_tertiary().lerp_to_gamma(t.neutral_bg(), 0.25)
-            } else {
-                t.neutral_bg_secondary()
-            };
+            let badge_fill =
+                if selected { t.step(selected_fill, 1.0) } else { t.neutral_bg_secondary() };
             ui.painter()
                 .rect_filled(badge, CornerRadius::same(7), badge_fill);
             let icon_col = if selected { accent } else { t.neutral_fg_secondary() };
@@ -712,23 +698,12 @@ impl Workspace {
         let cluster = Rect::from_min_size(pos2(left, top), vec2(col_w, cluster_h));
 
         let accent = t.accent();
-        let is_dark = ui.visuals().dark_mode;
         let bold_row = FontId::new(13.5, FontFamily::Name(Arc::from("Bold")));
         let body_sm = FontId::new(12.0, FontFamily::Proportional);
         let meta_font = FontId::new(11.5, FontFamily::Proportional);
         let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
 
-        let paint_selection = |ui: &Ui, rect: Rect, corner: CornerRadius, down: bool| {
-            let fill_t = match (is_dark, down) {
-                (true, true) => 0.14,
-                (true, false) => 0.08,
-                (false, true) => 0.10,
-                (false, false) => 0.05,
-            };
-            let fill = t.neutral_bg().lerp_to_gamma(accent, fill_t);
-            ui.painter().rect_filled(rect, corner, fill);
-        };
-
+        let selected_fill = t.step(t.neutral_bg(), PRESS);
         let mut y = top;
 
         // Section 1: START
@@ -745,20 +720,15 @@ impl Workspace {
             let selected = self.landing_page.selected_door == idx;
 
             if selected {
-                paint_selection(ui, rect, CornerRadius::same(10), resp.is_pointer_button_down_on());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(10), selected_fill);
             }
 
             // 32x32 icon badge
             let badge =
                 Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), vec2(32.0, 32.0));
-            let badge_fill = if selected {
-                t.neutral_bg()
-                    .lerp_to_gamma(accent, if is_dark { 0.18 } else { 0.12 })
-            } else if is_dark {
-                t.neutral_bg_tertiary().lerp_to_gamma(t.neutral_bg(), 0.25)
-            } else {
-                t.neutral_bg_secondary()
-            };
+            let badge_fill =
+                if selected { t.step(selected_fill, 1.0) } else { t.neutral_bg_secondary() };
             ui.painter()
                 .rect_filled(badge, CornerRadius::same(7), badge_fill);
             let icon_col = if selected { accent } else { t.neutral_fg_secondary() };
@@ -834,12 +804,8 @@ impl Workspace {
                 let pinned = pinned_ids.contains(&r.id);
 
                 if selected {
-                    paint_selection(
-                        ui,
-                        rect,
-                        CornerRadius::same(8),
-                        resp.is_pointer_button_down_on(),
-                    );
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(8), selected_fill);
                 }
 
                 let pad = 12.0_f32;

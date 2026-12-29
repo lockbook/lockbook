@@ -3,7 +3,7 @@
 use egui::{Color32, Rect, Response, Ui, pos2, vec2};
 
 use crate::style::chrome::control_height;
-use crate::style::color::{FG_HOVER, FG_PRESS, Theme};
+use crate::style::color::{HOVER, PRESS, Theme};
 use crate::style::interact::sense_click;
 use crate::style::space::Space;
 
@@ -54,14 +54,14 @@ pub fn swatches_with_hover(
     }
 
     for (i, &color) in colors.iter().enumerate() {
-        let wash = match pointer == Some(i) {
-            true if resp.is_pointer_button_down_on() => FG_PRESS,
-            true => FG_HOVER,
+        let steps = match pointer == Some(i) {
+            true if resp.is_pointer_button_down_on() => PRESS,
+            true => HOVER,
             false => 0.0,
         };
         let center = cell(i).center();
         ui.painter()
-            .circle_filled(center, DOT.pts() / 2.0, t.wash_toward_neutral_fg(color, wash));
+            .circle_filled(center, DOT.pts() / 2.0, t.solid_step(color, steps));
         if Some(i) == *selected {
             ui.painter()
                 .circle_filled(center, MARK.pts() / 2.0, t.neutral_bg());

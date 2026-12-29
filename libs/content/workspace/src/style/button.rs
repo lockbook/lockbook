@@ -1,6 +1,7 @@
 //! Buttons: primary (ink fill), secondary (off-canvas plate), or quiet (canvas
-//! rest). Danger / accent are tones on the solid primary plate (same hover/press
-//! wash toward `neutral_bg`; label and kbd use `neutral_bg` ink).
+//! rest). Danger / accent are tones on the solid primary plate; label and kbd
+//! use `neutral_bg` ink. The ink fill steps toward the page on hover and press,
+//! the tones away from it.
 //! Padding uses [`Spacer`]s (`control` space tokens) so F2 paints pad bands.
 
 use egui::{
@@ -12,7 +13,7 @@ use crate::style::chrome::{
     HOVER_ANIM_SECS, KbdPart, Radius, STROKE_HAIRLINE, Shortcut, control_height, phosphor,
     phosphor_font_id, phosphor_ui_font_id,
 };
-use crate::style::color::{BG_HOVER, BG_PRESS, FG_HOVER, Theme};
+use crate::style::color::{HOVER, PRESS, Theme};
 use crate::style::interact::{ControlFills, sense_click};
 use crate::style::layout::{inset, paint_control_pads};
 use crate::style::space::control as control_space;
@@ -56,6 +57,8 @@ pub struct Button<'a> {
     label: String,
     treatment: Treatment,
     tone: Tone,
+    /// The opaque fill under the button.
+    ground: Color32,
     enabled: bool,
     height: Option<f32>,
     min_width: Option<f32>,
@@ -73,8 +76,8 @@ impl<'a> Button<'a> {
         Self::new(t, label, Treatment::Primary)
     }
 
-    /// Secondary plate on canvas — `neutral_bg_secondary` rest, same ground as
-    /// chips / unfocused fields. Visible without the ink fill of [`Self::primary`].
+    /// Grey plate, one step off what it sits on: canvas, unless [`Self::on`]
+    /// says otherwise. Visible without the ink fill of [`Self::primary`].
     pub fn secondary(t: &'a Theme, label: impl Into<String>) -> Self {
         Self::new(t, label, Treatment::Secondary)
     }
@@ -90,6 +93,7 @@ impl<'a> Button<'a> {
             label: label.into(),
             treatment,
             tone: Tone::Brand,
+            ground: tokens.neutral_bg(),
             enabled: true,
             height: None,
             min_width: None,
@@ -98,6 +102,12 @@ impl<'a> Button<'a> {
             icon: None,
             copy_feedback: None,
         }
+    }
+
+    /// Sits on `ground` instead of canvas.
+    pub fn on(mut self, ground: Color32) -> Self {
+        self.ground = ground;
+        self
     }
 
     pub fn danger(mut self) -> Self {
@@ -421,18 +431,14 @@ impl<'a> Button<'a> {
                 ),
                 Treatment::Secondary => (
                     ControlFills {
-                        rest: t.neutral_bg_secondary(),
-                        hover: t.neutral_bg_secondary(),
-                        press: t.neutral_bg_secondary(),
+                        rest: t.step(self.ground, 1.0),
+                        hover: t.step(self.ground, 1.0),
+                        press: t.step(self.ground, 1.0),
                     },
                     t.neutral_fg_secondary(),
                 ),
                 Treatment::Quiet => (
-                    ControlFills {
-                        rest: t.neutral_bg(),
-                        hover: t.neutral_bg(),
-                        press: t.neutral_bg(),
-                    },
+                    ControlFills { rest: self.ground, hover: self.ground, press: self.ground },
                     t.neutral_fg_secondary(),
                 ),
             };
@@ -448,8 +454,8 @@ impl<'a> Button<'a> {
                 (
                     ControlFills {
                         rest: base,
-                        hover: base.lerp_to_gamma(t.neutral_bg(), BG_HOVER),
-                        press: base.lerp_to_gamma(t.neutral_bg(), BG_PRESS),
+                        hover: t.solid_step(base, HOVER),
+                        press: t.solid_step(base, PRESS),
                     },
                     t.neutral_bg(),
                 )
@@ -460,7 +466,7 @@ impl<'a> Button<'a> {
                     Tone::Danger => t.danger(),
                     Tone::Accent => t.accent(),
                 };
-                (crate::style::interact::quiet_secondary_fills(t), ink)
+                (crate::style::interact::step_fills(t, t.step(self.ground, 1.0)), ink)
             }
             Treatment::Quiet => {
                 let ink = match self.tone {
@@ -469,8 +475,7 @@ impl<'a> Button<'a> {
                     // Quiet+accent is rare; ink-only emphasis if someone chains it.
                     Tone::Accent => t.accent(),
                 };
-                let fills = crate::style::interact::quiet_canvas_fills(t);
-                (fills, ink)
+                (crate::style::interact::step_fills(t, self.ground), ink)
             }
         }
     }
@@ -573,12 +578,11 @@ fn paint_galley_ink_mid(
 
 /// Frameless square toolbar / view control.
 ///
-/// Hit target = [`control_height`]. **No resting plate** — selection is ink only
-/// (active = full `fg`, idle = muted).
+/// Hit target = [`control_height`]. No resting plate: active is ink only.
 ///
 /// `ground` is the **opaque parent fill** under this control (e.g. `t.neutral_bg_secondary()`
-/// or `t.neutral_bg()`). Washes are relative to that color only:
-/// `ink_wash(ground, FG_HOVER × hover)` — never a hardcoded canvas plate.
+/// or `t.neutral_bg()`). Hover is a step from that color, never a hardcoded
+/// canvas plate.
 /// Caller must pass the real ground; wrong ground is a light-mode flash.
 ///
 /// Hit/hover wash is [`control_height`] square. Glyph size is fixed (phosphor UI
@@ -631,12 +635,11 @@ pub fn icon_button_mark(
     resp
 }
 
-/// What an [`icon_button_mark`] shows behind its mark this frame: `ground`,
-/// or the ghost wash while hovered. Same amount whether or not the mark is
-/// active (active is ink, not plate); it darkens `ground`, never replaces it.
+/// What an [`icon_button_mark`] shows behind its mark this frame:
+/// `ground`, or a step off it while hovered.
 pub fn icon_plate(ui: &Ui, t: &Theme, resp: &Response, ground: Color32) -> Color32 {
     let hover = icon_hover_t(ui, resp, resp.rect);
-    if hover > 0.0 { t.wash_toward_neutral_fg(ground, FG_HOVER * hover) } else { ground }
+    t.step(ground, HOVER * hover)
 }
 
 /// Shared hover probe + ease for frameless icon controls.

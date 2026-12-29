@@ -6,7 +6,7 @@
 use egui::{Response, Stroke, Ui, pos2, vec2};
 
 use crate::style::chrome::{HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, control_height};
-use crate::style::color::{FG_HOVER, Theme};
+use crate::style::color::{HOVER, Theme};
 use crate::style::interact::sense_click;
 use crate::style::space::Space;
 use crate::style::typography::TypeRole;
@@ -137,11 +137,8 @@ pub fn segmented(ui: &mut Ui, t: &Theme, options: &[&str], selected: &mut usize)
 
         if !active && hover_t > 0.0 {
             let wash = seg.shrink2(vec2(pill_inset, pill_inset));
-            ui.painter().rect_filled(
-                wash,
-                pill_r,
-                t.wash_toward_neutral_fg(track_fill, FG_HOVER * hover_t),
-            );
+            ui.painter()
+                .rect_filled(wash, pill_r, t.step(track_fill, HOVER * hover_t));
         }
 
         let ink = if active {

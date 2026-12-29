@@ -13,7 +13,7 @@ use egui::{
 use std::sync::Arc;
 
 use crate::style::chrome::{Radius, STROKE_HAIRLINE, control_height, phosphor_font_id};
-use crate::style::color::{FG_HOVER, Theme};
+use crate::style::color::{HOVER, PRESS, Theme};
 use crate::style::space::Space;
 use crate::style::space::control as control_space;
 use crate::style::spacer::Spacer;
@@ -1039,7 +1039,7 @@ fn paint_rows<T: Clone>(
                 ui.painter().hline(
                     (rect.left() + inset)..=(rect.right() - inset),
                     rect.center().y,
-                    Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+                    Stroke::new(STROKE_HAIRLINE, t.neutral()),
                 );
                 ui.add(Spacer::new(Space::Xxs));
                 out.push(PaintRowOut { clicked: false, hovered: false, rect, emitted: None });
@@ -1144,8 +1144,9 @@ fn paint_slider_row<T: Clone>(
             t.neutral_fg_secondary()
         };
         if action.selected || resp.hovered() {
+            let steps = if action.selected { PRESS } else { HOVER };
             ui.painter()
-                .rect_filled(btn, Radius::Control.corner(), t.neutral_bg_tertiary());
+                .rect_filled(btn, Radius::Control.corner(), t.step(background, steps));
         }
         ui.painter()
             .galley(btn.center() - glyph.size() / 2.0, glyph, ink);
@@ -1190,7 +1191,7 @@ fn paint_slider_row<T: Clone>(
             pos2(track_right, control_cy + track_h * 0.5),
         );
         ui.painter()
-            .rect_filled(track_rect, track_h * 0.5, t.neutral_bg_tertiary());
+            .rect_filled(track_rect, track_h * 0.5, t.neutral());
         if cur_t > 0.0 {
             let fill_rect = Rect::from_min_max(track_rect.min, pos2(cur_x, track_rect.max.y));
             ui.painter()
@@ -1200,11 +1201,7 @@ fn paint_slider_row<T: Clone>(
         // Step tick dots inset inside the rounded track ends
         for idx in 0..n {
             let x = step_left + (idx as f32 / max_idx) * step_w;
-            let dot_ink = if idx <= selected {
-                Color32::from_white_alpha(90)
-            } else {
-                t.neutral_fg_secondary()
-            };
+            let dot_ink = if idx <= selected { t.neutral_bg() } else { t.neutral_fg_secondary() };
             ui.painter()
                 .circle_filled(pos2(x, control_cy), 1.5, dot_ink);
         }
@@ -1254,20 +1251,10 @@ fn paint_one_row<T>(
     let hover_t = if interactive { ui.ctx().animate_bool(row_id.with("hov"), active) } else { 0.0 };
 
     if selected {
-        let base_fill = t.wash_toward_neutral_fg(background, 0.09);
-        let fill = if hover_t > 0.0 {
-            base_fill.lerp_to_gamma(t.wash_toward_neutral_fg(background, 0.14), hover_t)
-        } else {
-            base_fill
-        };
+        let fill = t.step(background, PRESS);
         ui.painter().rect_filled(rect, Radius::Sm.corner(), fill);
     } else if hover_t > 0.0 {
-        let target = if danger {
-            background.lerp_to_gamma(t.danger(), FG_HOVER)
-        } else {
-            t.wash_toward_neutral_fg(background, FG_HOVER)
-        };
-        let fill = background.lerp_to_gamma(target, hover_t);
+        let fill = t.step(background, HOVER * hover_t);
         let wash = rect.shrink(crate::style::chrome::row_wash_inset());
         ui.painter().rect_filled(wash, Radius::Sm.corner(), fill);
     }
