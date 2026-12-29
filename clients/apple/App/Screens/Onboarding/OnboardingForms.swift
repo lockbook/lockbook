@@ -105,7 +105,8 @@ struct SignInForm: View {
                 showScanner = false
                 switch result {
                 case let .success(scan): model.scanned(scan.string)
-                case .failure: model.scanFailed()
+                case .failure(.permissionDenied): model.scanFailed(cameraDenied: true)
+                case .failure: model.scanFailed(cameraDenied: false)
                 }
             }
         #else
@@ -119,12 +120,14 @@ struct SignInForm: View {
 
 struct SyncingStatus: View {
     @Environment(OnboardingModel.self) private var model
+    @Environment(\.onboardingCentered) private var centered
 
     var body: some View {
         VStack(spacing: 20) {
             if let error = model.error {
                 OnboardingHeading("Couldn’t load your notes", "You’re signed in, but the first sync didn’t finish.")
                 OnboardingError(message: error)
+                    .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
 
                 Button(action: model.sync) {
                     OnboardingButtonLabel("Try Again")

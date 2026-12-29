@@ -30,11 +30,14 @@ enum BackupMethod: CaseIterable, Hashable {
     private(set) var working = false
     private(set) var error: String?
 
+    private static let maxUsernameLength = 32
+
     var usernameProblem: String? {
         let allowed = username.unicodeScalars.allSatisfy {
             $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "-_.@".unicodeScalars.contains($0))
         }
-        return allowed ? nil : "Use only letters, numbers and - _ . @"
+        guard allowed else { return "Use only letters, numbers and - _ . @" }
+        return username.count <= Self.maxUsernameLength ? nil : "Use \(Self.maxUsernameLength) characters or fewer"
     }
 
     private var server: String {
@@ -62,15 +65,25 @@ enum BackupMethod: CaseIterable, Hashable {
         run {
             AppState.lb.createAccount(username: username, apiUrl: server, welcomeDoc: true)
         } onSuccess: { [self] _ in
-            AppState.shared.accountCreatedThisSession = true
-            if case let .success(text) = AppState.lb.exportAccountPhrase() {
-                phrase = text.split(separator: " ").map(String.init)
+            accountCreated()
+        } onFailure: { [self] in
+            if case let .success(account) = AppState.lb.getAccount() {
+                self.username = account.username
+                accountCreated()
             }
-            if case let .success(text) = AppState.lb.exportAccountPrivateKey() {
-                compactKey = text
-            }
-            path = [.backup]
         }
+    }
+
+    private func accountCreated() {
+        error = nil
+        AppState.shared.accountCreatedThisSession = true
+        if case let .success(text) = AppState.lb.exportAccountPhrase() {
+            phrase = text.split(separator: " ").map(String.init)
+        }
+        if case let .success(text) = AppState.lb.exportAccountPrivateKey() {
+            compactKey = text
+        }
+        path = [.backup]
     }
 
     func keyChanged() {
@@ -98,15 +111,17 @@ enum BackupMethod: CaseIterable, Hashable {
 
     func scanned(_ text: String) {
         guard Self.looksComplete(text) else {
-            error = "That QR code isn’t a Lockbook key."
+            error = "That QR code isn’t a Lockbook key"
             return
         }
         accountKey = text
         signIn()
     }
 
-    func scanFailed() {
-        error = "Could not read that QR code."
+    func scanFailed(cameraDenied: Bool) {
+        error = cameraDenied
+            ? "Lockbook can’t use the camera. Allow it in Settings, then try again."
+            : "Couldn’t read that QR code"
     }
 
     func sync() {
@@ -134,6 +149,15 @@ enum BackupMethod: CaseIterable, Hashable {
         AppState.shared.checkIfLoggedIn()
     }
 
+    private static func message(for error: LbError) -> String {
+        switch error.code {
+        case .accountNonexistent, .usernameNotFound: "No account uses that key"
+        case .keyPhraseInvalid: "That phrase isn’t right. Check the words and their order."
+        case .serverUnreachable: "Couldn’t reach the server. Check your connection and try again."
+        default: error.msg
+        }
+    }
+
     private func run<T>(
         reportsFailure: Bool = true,
         _ operation: @escaping () -> Result<T, LbError>,
@@ -152,7 +176,7 @@ enum BackupMethod: CaseIterable, Hashable {
                     onSuccess(value)
                 case let .failure(err):
                     if reportsFailure {
-                        error = err.msg
+                        error = Self.message(for: err)
                     }
                     onFailure()
                 }
