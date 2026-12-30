@@ -10,6 +10,7 @@ use super::typography;
 const MODE_PREF_ID: &str = "design_mode_preference";
 const THEME_FAMILY_ID: &str = "design_theme_family";
 const THEME_ACCENT_ID: &str = "design_theme_accent";
+const BLACK_BACKGROUND_ID: &str = "design_black_background";
 const DETECTED_MODE_ID: &str = "design_detected_system_mode";
 const OS_PROBE_TTL_SECS: f64 = 1.0;
 
@@ -207,8 +208,16 @@ pub fn set_theme_accent(ctx: &Context, accent: Palette) {
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
 }
 
+pub fn set_black_background(ctx: &Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(BLACK_BACKGROUND_ID), on));
+    ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
-    let theme = theme_family(ctx).build(mode);
+    let mut theme = theme_family(ctx).build(mode);
+    if ctx.data(|d| d.get_temp(Id::unique(BLACK_BACKGROUND_ID)) == Some(true)) {
+        theme = theme.with_black_page();
+    }
     match ctx
         .data(|d| d.get_temp::<Option<Palette>>(Id::unique(THEME_ACCENT_ID)))
         .flatten()

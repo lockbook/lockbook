@@ -49,8 +49,8 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::SearchType;
 
 use crate::components::{
-    self, Space, Spacer, Theme, ThemeExt, TypeRole, handle_toggle_shortcut, set_mode_preference,
-    set_theme_accent, set_theme_family, sheet_panel_fit,
+    self, Space, Spacer, Theme, ThemeExt, TypeRole, handle_toggle_shortcut, set_black_background,
+    set_mode_preference, set_theme_accent, set_theme_family, sheet_panel_fit,
 };
 use crate::settings::Settings;
 
@@ -580,6 +580,7 @@ impl ShellApp {
         }
         self.theme_applied = true;
         set_mode_preference(ctx, self.settings.theme_mode);
+        set_black_background(ctx, self.settings.black_background);
         self.show_saved_theme(ctx);
     }
 

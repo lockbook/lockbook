@@ -12,6 +12,7 @@ pub struct Settings {
     pub theme_family: ThemeFamily,
     /// Overrides the theme's accent; cleared when the theme changes.
     pub theme_accent: Option<Palette>,
+    pub black_background: bool,
     pub sidebar_usage: bool,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
     /// installed family names; unset draws in the platform's
@@ -81,6 +82,7 @@ impl Default for Settings {
             theme_mode: ModePreference::System,
             theme_family: ThemeFamily::default(),
             theme_accent: None,
+            black_background: false,
             sidebar_usage: true,
             path: "".to_string(),
             zen_mode: false,

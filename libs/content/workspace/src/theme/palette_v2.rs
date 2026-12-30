@@ -296,6 +296,13 @@ impl Theme {
         self
     }
 
+    /// The theme with black for its dark page. Its hues stay as they are: what
+    /// reads on a dark page reads better on black.
+    pub fn with_black_page(mut self) -> Self {
+        self.dim.black = Color32::BLACK;
+        self
+    }
+
     pub fn with_mode(mut self, mode: Mode) -> Self {
         self.current = mode;
         self
@@ -578,7 +585,7 @@ mod tests {
         Palette::Cyan,
     ];
 
-    /// Every theme in both modes.
+    /// Every theme in both modes, and on black.
     fn themes() -> impl Iterator<Item = Theme> {
         let make: [fn(Mode) -> Theme; 7] = [
             Theme::mnemonic,
@@ -591,6 +598,7 @@ mod tests {
         ];
         make.into_iter()
             .flat_map(|make| [make(Mode::Light), make(Mode::Dark)])
+            .flat_map(|theme| [theme, theme.with_black_page()])
     }
 
     /// What `fill` costs text on the page.

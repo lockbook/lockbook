@@ -347,6 +347,11 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             };
             queue.push(A::SetThemeMode(pref));
         }
+        let mut black_background = app.settings.black_background;
+        let detail = "Applies in dark mode.";
+        if form_toggle_detail(ui, t, "Black background", detail, &mut black_background).changed() {
+            queue.push(A::SetBlackBackground(black_background));
+        }
         let names: Vec<&str> = ThemeFamily::ALL.iter().map(|f| f.label()).collect();
         let saved = app.settings.theme_family;
         let mut fam = ThemeFamily::ALL
