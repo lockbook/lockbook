@@ -2,7 +2,7 @@
 //! file manager; it is never opened or run.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
 use egui::{Context, Id};
@@ -68,12 +68,60 @@ fn has_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
+/// Whether `url` names a file on another computer.
+pub fn on_another_computer(url: &str) -> bool {
+    let slashes = |path: &str| path.chars().take_while(|c| ['/', '\\'].contains(c)).count() > 1;
+    match strip_file_scheme(url) {
+        Some(rest) => slashes(rest) && local_path(url).is_none(),
+        None => slashes(&decode(url).unwrap_or(url.into())),
+    }
+}
+
+pub const ELSEWHERE: &str = "This path is on another computer, which Lockbook won't contact.\nOpen it from your file manager.";
+
 const NOT_HERE: &str = match HAS_FILE_MANAGER {
     true => {
-        "There's no file here in your Lockbook or on this computer.\nCheck the spelling. It may be on another computer."
+        "No file is at this path, in Lockbook or on this computer.\nCheck the spelling. It may be on another computer."
     }
-    false => "This file isn't in your Lockbook. It may be on a computer.",
+    false => "No file is at this path in Lockbook.\nIt may be on a computer.",
 };
+
+/// Why nothing at `path` can be looked for or shown, where the app's sandbox
+/// keeps it from the computer's files. A Flatpak could be let through to the
+/// file manager, but that would let it copy and delete any file too.
+fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
+    static FLATPAK: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("FLATPAK_ID").is_ok_and(|id| id == "net.lockbook.Lockbook"));
+    /// The home folder, in the Snap
+    static SNAP: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        std::env::var("SNAP_NAME")
+            .is_ok_and(|name| name == "lockbook-desktop")
+            .then(|| {
+                std::env::var_os("SNAP_REAL_HOME")
+                    .unwrap_or_default()
+                    .into()
+            })
+    });
+
+    if *FLATPAK {
+        return Some(
+            "Lockbook's Flatpak can't show files on your computer.\nLook for this one in your file manager.",
+        );
+    }
+    let home = SNAP.as_ref()?;
+    (!snap_reaches(home, &path.file)).then_some(
+        "Lockbook's Snap can only show files in your home folder that aren't hidden.\nLook for this one in your file manager.",
+    )
+}
+
+/// A Snap reaches what's in the home folder, but nothing at its top that's
+/// hidden.
+fn snap_reaches(home: &Path, file: &str) -> bool {
+    Path::new(file).strip_prefix(home).is_ok_and(|rest| {
+        let top = rest.components().next();
+        top.is_none_or(|top| !top.as_os_str().as_encoded_bytes().starts_with(b"."))
+    })
+}
 
 /// Whether each file that links drawn in a context name was missing when last
 /// looked for, and the thread that looks. It ends with the context.
@@ -118,11 +166,14 @@ pub fn look_for(path: &LocalPath, ctx: &Context) -> Option<PathBuf> {
     file
 }
 
-/// How a link to `path` is drawn: red where there's no such file. The file is
-/// looked for once, when a link to it is first drawn, and then whenever one is
+/// How a link to `path` is drawn: red where there's no such file, and unknown
+/// where the app can't look. The file is looked for once, when a link to it is first drawn, and then whenever one is
 /// opened. Looking reads the disk, so it's done on another thread, and until
 /// it's done the file is taken to be there.
 pub fn local_link_state(path: &LocalPath, ctx: &Context) -> LinkState {
+    if let Some(message) = out_of_reach(path) {
+        return LinkState::Unknown { message: message.into() };
+    }
     let missing = !HAS_FILE_MANAGER || {
         let seen = Seen::of(ctx);
         let mut files = seen.missing.lock().unwrap();
@@ -142,6 +193,9 @@ pub fn local_link_state(path: &LocalPath, ctx: &Context) -> LinkState {
 pub fn show_in_file_manager(path: LocalPath, ctx: &Context) {
     if !HAS_FILE_MANAGER {
         return explain(path, NOT_HERE, ctx);
+    }
+    if let Some(message) = out_of_reach(&path) {
+        return explain(path, message, ctx);
     }
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -181,7 +235,7 @@ fn find(path: &LocalPath) -> Option<PathBuf> {
 
 /// Selects `file` in the file manager. False when it says it didn't.
 #[cfg(target_os = "macos")]
-fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
+fn reveal(file: &Path) -> std::io::Result<bool> {
     let open = std::process::Command::new("/usr/bin/open")
         .arg("-R")
         .arg(file)
@@ -191,7 +245,7 @@ fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
 
 /// Selects `file` in the file manager. Explorer doesn't say whether it did.
 #[cfg(windows)]
-fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
+fn reveal(file: &Path) -> std::io::Result<bool> {
     use std::os::windows::process::CommandExt as _;
 
     // Explorer reads its own quoting, and takes only backslashes
@@ -203,9 +257,9 @@ fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
 }
 
 /// Selects `file` in the file manager, through the desktop's portal: the way
-/// that's there on every desktop, and that a Snap or Flatpak may use.
+/// that's there on every desktop, and that a Snap may use.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
+fn reveal(file: &Path) -> std::io::Result<bool> {
     use ashpd::desktop::open_uri::OpenDirectoryRequest;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -225,7 +279,7 @@ fn reveal(file: &std::path::Path) -> std::io::Result<bool> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", windows)))]
-fn reveal(_file: &std::path::Path) -> std::io::Result<bool> {
+fn reveal(_file: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
@@ -261,6 +315,21 @@ mod tests {
             "file://localhost.evil/a.txt",
         ] {
             assert_eq!(local_path(url), None, "{url}");
+            assert!(on_another_computer(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_snap_reaches_what_is_not_hidden_in_the_home_folder() {
+        for (file, reached) in [
+            ("/home/me/proj/a.txt", true),
+            ("/home/me/proj/.env", true),
+            ("/home/me", true),
+            ("/home/me/.config/a.txt", false),
+            ("/home/me2/a.txt", false),
+            ("/tmp/a.txt", false),
+        ] {
+            assert_eq!(snap_reaches(Path::new("/home/me"), file), reached, "{file}");
         }
     }
 
@@ -270,6 +339,7 @@ mod tests {
             ["a.txt", "../a.txt", "~/a.txt", "#a", "", "file:a.txt", "https://a.b/c", "[[/a.png]]"]
         {
             assert_eq!(local_path(url), None, "{url}");
+            assert!(!on_another_computer(url), "{url}");
         }
     }
 

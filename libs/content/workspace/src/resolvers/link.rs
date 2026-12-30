@@ -10,6 +10,8 @@ use crate::file_cache::{
 use lb_rs::model::file::File;
 use lb_rs::model::file::ShareMode;
 
+use crate::resolvers::local_file::{ELSEWHERE, on_another_computer};
+
 pub use crate::file_cache::ResolvedLink;
 
 /// Visual state for a link, used to color the link text and potentially show
@@ -21,6 +23,10 @@ pub enum LinkState {
         message: String,
     },
     Broken {
+        message: String,
+    },
+    /// Whether it leads anywhere can't be told from here, nor can it be opened.
+    Unknown {
         message: String,
     },
     /// A wikilink to a note that doesn't exist yet; opening it creates the note.
@@ -118,6 +124,7 @@ impl LinkResolver for FileCacheLinkResolver {
                 message: tooltip(&*files, note, yellow(&*files, note, Form::of(url))),
             },
             None if files.resolve_link(url, note).is_some() => LinkState::Normal,
+            None if on_another_computer(url) => LinkState::Broken { message: ELSEWHERE.into() },
             None => {
                 let why = if link_id(url).is_some() {
                     Why::new(
@@ -313,6 +320,7 @@ mod tests {
             LinkState::Normal => "normal".into(),
             LinkState::Warning { message } => format!("warning: {message}"),
             LinkState::Broken { message } => format!("broken: {message}"),
+            LinkState::Unknown { message } => format!("unknown: {message}"),
             LinkState::Placeholder { message } => format!("placeholder: {message}"),
         }
     }

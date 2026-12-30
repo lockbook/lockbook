@@ -39,7 +39,7 @@ impl<'ast> MdRender {
         let parent_text_format = self.text_format(parent);
         let theme = self.ctx.get_lb_theme();
         let color = match state {
-            LinkState::Normal => theme.accent(),
+            LinkState::Normal | LinkState::Unknown { .. } => theme.accent(),
             LinkState::Warning { .. } => theme.fg().yellow,
             LinkState::Broken { .. } => theme.fg().red,
             LinkState::Placeholder { .. } => theme.fg().cyan,
@@ -238,7 +238,7 @@ impl<'ast> MdRender {
     }
 
     /// The hover card for a link to `dest`, a wiki title when `wikilink`: for a
-    /// yellow or red link, what's wrong, then the fix in quieter ink; for any
+    /// yellow, red or unknown link, what's wrong, then the fix in quieter ink; for any
     /// other, its preview card (a web page's, or the tab a file's), else where
     /// it goes. `preview` is whether the link's text is its URL, for links
     /// that may preview.
@@ -278,6 +278,7 @@ impl<'ast> MdRender {
         };
         if let LinkState::Warning { message }
         | LinkState::Broken { message }
+        | LinkState::Unknown { message }
         | LinkState::Placeholder { message } = state
         {
             return tip(&|ui| {
@@ -699,8 +700,8 @@ impl<'ast> MdRender {
             match self.resolve_link(&url) {
                 Some(ResolvedLink::File(id)) => linked.push((url, id)),
                 Some(ResolvedLink::Local(path)) => match local_link_state(&path, ctx) {
-                    LinkState::Broken { .. } => broken.push((url, false)),
-                    _ => local.push(path),
+                    LinkState::Normal => local.push(path),
+                    _ => broken.push((url, false)),
                 },
                 Some(ResolvedLink::External(url)) => {
                     urls.push(egui::OpenUrl { url, new_tab: false });

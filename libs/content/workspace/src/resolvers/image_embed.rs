@@ -113,7 +113,7 @@ impl EmbedResolver for ImageEmbedResolver {
                 _ => None,
             };
             let (icon, dot) = match state {
-                Some(LinkState::Normal) => (phosphor::IMAGE, None),
+                Some(LinkState::Normal | LinkState::Unknown { .. }) => (phosphor::IMAGE, None),
                 _ => (phosphor::IMAGE_BROKEN, Some(theme.fg().red)),
             };
             // what's missing; hover says why
