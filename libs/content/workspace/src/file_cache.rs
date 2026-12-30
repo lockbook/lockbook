@@ -1272,6 +1272,16 @@ pub(crate) fn web_link(url: &str) -> bool {
         && !official
 }
 
+/// Whether opening `url` could start an app of its author's choosing, which
+/// the reader is asked about first: any URL but a web page's or one that
+/// begins an email, a call, or a text.
+pub fn opens_another_app(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or(url, |(scheme, _)| scheme);
+    !["http", "https", "mailto", "tel", "sms"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
 /// A link destination's file part and its heading fragment. A web URL's
 /// `#` is the site's, so it stays on the URL.
 pub fn split_fragment(url: &str) -> (&str, Option<&str>) {

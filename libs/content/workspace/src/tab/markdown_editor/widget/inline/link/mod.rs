@@ -7,7 +7,9 @@ use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
 
 use lb_rs::model::text::operation_types::Operation;
 
-use crate::file_cache::{FilesExt as _, ResolvedLink, split_fragment, wiki_fragment};
+use crate::file_cache::{
+    FilesExt as _, ResolvedLink, opens_another_app, split_fragment, wiki_fragment,
+};
 use crate::link_preview::{self, LinkMeta, Preview, Status};
 use crate::show::DocType;
 use crate::style::{TypeRole, file_row_icon, phosphor};
@@ -22,13 +24,14 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::{
 };
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::markdown_editor::{Syntax, View};
-use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet};
+use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet, SheetOpens};
 use crate::theme::palette_v2::{ThemeExt as _, readable_on};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use crate::resolvers::LinkState;
 use crate::resolvers::local_file::{local_link_state, show_in_file_manager};
 use crate::resolvers::rich_spans;
+use crate::show::{OPENS_ANOTHER_APP, address_label};
 use crate::widgets::GlyphonLabel;
 
 /// Width cap of a link's hover card.
@@ -238,7 +241,8 @@ impl<'ast> MdRender {
     }
 
     /// The hover card for a link to `dest`, a wiki title when `wikilink`: for a
-    /// yellow, red or unknown link, what's wrong, then the fix in quieter ink; for any
+    /// yellow, red or unknown link, what's wrong, then the fix in quieter ink;
+    /// for one to another app, its address first, and that it opens one; for any
     /// other, its preview card (a web page's, or the tab a file's), else where
     /// it goes. `preview` is whether the link's text is its URL, for links
     /// that may preview.
@@ -276,14 +280,28 @@ impl<'ast> MdRender {
             true => self.link_state_for_wikilink(dest),
             false => self.link_state_for_url(dest),
         };
-        if let LinkState::Warning { message }
-        | LinkState::Broken { message }
-        | LinkState::Unknown { message }
-        | LinkState::Placeholder { message } = state
-        {
+        let app = match self.resolve_link(dest) {
+            Some(ResolvedLink::External(url)) if !wikilink && opens_another_app(&url) => Some(url),
+            _ => None,
+        };
+        let message = match state {
+            LinkState::Warning { message }
+            | LinkState::Broken { message }
+            | LinkState::Unknown { message }
+            | LinkState::Placeholder { message } => Some(message),
+            LinkState::Normal => app.is_some().then(|| OPENS_ANOTHER_APP.into()),
+        };
+        if let Some(message) = message {
             return tip(&|ui| {
+                if let Some(address) = &app {
+                    ui.add(address_label(address, t.neutral_fg(), LINK_TIP_W));
+                }
                 for (i, text) in message.lines().enumerate() {
-                    let ink = if i == 0 { t.neutral_fg() } else { t.neutral_fg_secondary() };
+                    let ink = if i == 0 && app.is_none() {
+                        t.neutral_fg()
+                    } else {
+                        t.neutral_fg_secondary()
+                    };
                     line(ui, rich_spans(text), ink);
                 }
             });
@@ -505,7 +523,8 @@ impl<'ast> MdRender {
 
     /// Open `url` in-app for internal file links, in the browser for web URLs,
     /// and in the file manager for files on this computer; an unresolved
-    /// destination explains itself instead. `new_tab` is only for an explicit
+    /// destination explains itself instead. The workspace asks about a URL
+    /// that opens another app before it leaves. `new_tab` is only for an explicit
     /// new-tab request (cmd-click / multi-open).
     pub fn open_resolved_link(&self, url: &str, ctx: &egui::Context, new_tab: bool) {
         match self.resolve_link(url) {
@@ -562,8 +581,7 @@ impl<'ast> MdRender {
         let shown = self.files.read().unwrap().path(file_id);
         let heading = heading.map(String::from);
         ctx.show_link_sheet(LinkSheet {
-            open: Some((file_id, new_tab)),
-            heading,
+            open: Some(SheetOpens::File { id: file_id, heading, new_tab }),
             shown,
             message: reason,
         });
@@ -572,7 +590,7 @@ impl<'ast> MdRender {
     /// Says why a link that names nothing the reader can see doesn't open.
     fn explain_unopenable(&self, shown: &str, state: LinkState, ctx: &egui::Context) {
         if let LinkState::Broken { message } = state {
-            let sheet = LinkSheet { open: None, heading: None, shown: shown.into(), message };
+            let sheet = LinkSheet { open: None, shown: shown.into(), message };
             ctx.show_link_sheet(sheet);
         }
     }

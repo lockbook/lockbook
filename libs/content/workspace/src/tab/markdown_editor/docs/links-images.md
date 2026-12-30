@@ -1,5 +1,5 @@
 # Links and images
-A link goes to another Lockbook file, a web URL, or a file on a computer. Syntax is a normal markdown link, wiki link, or autolink; an image is a markdown image or a wiki embed. On open, a Lockbook file stays in the app, a web URL resolves through the host system, and a file on a computer is shown in the file manager.
+A link goes to another Lockbook file, a web URL, or a file on a computer. Syntax is a normal markdown link, wiki link, or autolink; an image is a markdown image or a wiki embed. On open, a Lockbook file stays in the app, a web URL resolves through the host system, any other app's URL (`zotero://…`) does too once the reader confirms it, and a file on a computer is shown in the file manager.
 
 ## Scope
 A link means the same file, or fails the same way, for everyone who can read the note. A note's scope is the subtree of its innermost shared ancestor (the whole tree for a note under no share), and relative paths and wiki titles resolve inside it: wiki titles match below the top, nearest first, and as in Obsidian only `.md` may be left off (`[[Plan]]` is `Plan.md`, a drawing is `[[Sketch.svg]]`); equally near matches are a tie, which resolves to nothing. Inside the scope, where a recipient places a share changes nothing.
@@ -8,19 +8,22 @@ A link's color answers these in order, and the first that applies decides:
 
 1. **Can't Lockbook look from here?** The link is unknown: drawn as a good one, since it may well be. Hovering or opening it says why nothing can look. Only files on a computer are ever unknown, on a phone or in a sandboxed app.
 2. **Does it open nothing?** The link is red: Lockbook looked and found nothing it can open, or refuses to open it at all (a file on another computer). Nothing is handed to the operating system.
-3. **May it open something else, or nothing, for other readers?** The link is yellow. One to a Lockbook file asks before it opens. One to a file on this computer doesn't, since it's only shown where it is.
+3. **May it open something else, or nothing, for other readers?** The link is yellow. One to a Lockbook file asks before it opens. One to a file on this computer doesn't, since it's only shown where it is. One to another app asks whatever its color.
 4. **Otherwise** it's good, and in the accent color.
 
 Images follow links: a good image shows; a yellow one is hidden like a spoiler (an eye-slash, "Click to show", a yellow dot) because in a write share a collaborator may have put a file of *yours* here; a tap shows it, and the picture then says nothing more; a red one has a red dot and shows why nothing resolves.
 
-Good is anything found inside the scope, and an absolute path in a note no one else reads. Yellow is a relative path or wiki title found only past the scope, anywhere in the reader's files, an id link (`lb://<id>` or `https://app.lockbook.net/open/<id>`) to a file outside the scope, and an absolute path in a shared note, which each reader resolves from their own root, or on their own computer. Yellow asks the owner too: with write access, anyone can add links to a note.
+Good is anything found inside the scope, and an absolute path in a note no one else reads. Yellow is a relative path or wiki title found only past the scope, anywhere in the reader's files, an id link (`lb://<id>` or `https://app.lockbook.net/open/<id>`) to a file outside the scope, an absolute path in a shared note, which each reader resolves from their own root, or on their own computer, and another app's URL in a shared note, since other readers may not have the app. Yellow asks the owner too: with write access, anyone can add links to a note.
+
+## Other apps
+A web page, an email, a call, or a text (`http`, `https`, `mailto`, `tel`, `sms`) opens at once. Any other URL can start an app and tell it what to do, and whoever wrote the link chose which, so opening one always asks first, on a sheet with its address. Each link in a selection asks for itself. No URL is refused for its app, as a list of bad ones is never finished, and none is remembered as allowed. The question is asked where URLs leave for the host system, so no way of opening a link gets around it. Hovering the link shows the address and that it opens another app.
 
 ## Files on a computer
 A full path (`/Users/me/shot.png`, `C:/me/shot.png`) with nothing at it in Lockbook, and any `file://` URL, names a file on a computer: agents write these for what they make. It means that path on the computer you're using. Opening it selects the file in Finder, Explorer, or the desktop's file manager; the file itself is never opened or run. If nothing is there, the path is tried without the place in the file it ends with (`host.rs:42`, `plan.md#goals`), and then a sheet says the file isn't here. A `#` means what it does in any link, a place in the file, though a file manager can't go to it; a `%23` is part of the name. No other file ever stands in for the one named.
 
 Such a link is red where the file isn't, so its color can differ from one computer to the next. In a shared note it's yellow where the file is. The disk is never read on the UI thread: the file is looked for in the background once, when a link to it is first drawn, and again when one is opened. The link shows what was last found, and is taken to be good until something has been. An image at such a path is a box with its name, with the link's dot. Relative links never reach the computer.
 
-A path on another computer (`//server/a.txt`, `file://server/a.txt`, `smb://server/a.txt`) is refused, not even looked for. On Windows, looking signs in to the server, which gives whoever runs it something to guess the reader's password from; everywhere, it tells them who read the note and when. Drawing the link would be enough.
+A path on another computer (`//server/a.txt`, `file://server/a.txt`, `smb://server/a.txt`) is refused, not even looked for. On Windows, looking signs in to the server, which gives whoever runs it something to guess the reader's password from; everywhere, it tells them who read the note and when. Drawing the link would be enough. A Windows path with a second `:`, other than for the line it ends with, isn't looked for either: no file's name has one, and Windows has marked disks as damaged on being asked for some.
 
 A phone has no file manager to show a file in, so there these links are unknown. A sandboxed app can only show files it's allowed to open: the Snap those in the home folder, but nothing at its top that's hidden (`~/.config`); the Flatpak none. Links to the rest are unknown.
 

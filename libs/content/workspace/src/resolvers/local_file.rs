@@ -217,27 +217,28 @@ pub fn show_in_file_manager(path: LocalPath, ctx: &Context) {
 }
 
 fn explain(path: LocalPath, message: &str, ctx: &Context) {
-    ctx.show_link_sheet(LinkSheet {
-        open: None,
-        heading: None,
-        shown: path.whole,
-        message: message.into(),
-    });
+    ctx.show_link_sheet(LinkSheet { open: None, shown: path.whole, message: message.into() });
 }
 
 /// The file at `path` as written, since a `#` or `:42` can be the name's, else
 /// without the place in it.
 fn find(path: &LocalPath) -> Option<PathBuf> {
-    // on Windows a path without a drive can name another machine, and a quote,
-    // which no name has, would end the one Explorer is given
-    let whole = &path.whole;
-    if cfg!(windows) != has_drive(whole) || cfg!(windows) && whole.contains('"') {
-        return None;
-    }
-    [whole, &path.file]
-        .into_iter()
+    names(path, cfg!(windows))
         .map(PathBuf::from)
         .find(|file| file.symlink_metadata().is_ok())
+}
+
+/// The names to look for `path` under. On Windows one without a drive can be on
+/// another computer. A second `:` there asks for a hidden part of the file or
+/// the disk, and some of those have damaged disks just by being looked for; a
+/// quote would end the path Explorer is given. No file's name has either.
+fn names(path: &LocalPath, windows: bool) -> impl Iterator<Item = &str> {
+    [path.whole.as_str(), &path.file]
+        .into_iter()
+        .filter(move |name| match windows {
+            true => has_drive(name) && !name[2..].contains([':', '"']),
+            false => !has_drive(name),
+        })
 }
 
 /// Selects `file` in the file manager. False when it says it didn't.
@@ -349,6 +350,23 @@ mod tests {
         {
             assert_eq!(local_path(url), None, "{url}");
             assert!(!on_another_computer(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn windows_is_only_asked_for_names_a_file_can_have() {
+        for (url, looked_for) in [
+            ("C:/me/a.txt", vec!["C:/me/a.txt", "C:/me/a.txt"]),
+            ("C:/me/a.txt:42:7", vec!["C:/me/a.txt"]),
+            ("file:///C:/me/a.txt#L4", vec!["C:/me/a.txt#L4", "C:/me/a.txt"]),
+            ("C:/:$i30:$bitmap", vec![]),
+            ("C:/%3A$i30%3A$bitmap", vec![]),
+            ("C:/me/a.txt:hidden:42", vec![]),
+            ("C:/me/a.txt\" /root,", vec![]),
+            ("/me/a.txt", vec![]),
+        ] {
+            let path = local_path(url).unwrap();
+            assert_eq!(names(&path, true).collect::<Vec<_>>(), looked_for, "{url}");
         }
     }
 

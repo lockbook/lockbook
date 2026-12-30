@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use lb_rs::Uuid;
 
 use crate::file_cache::{
-    FileCache, FilesExt, Reach, link_id, split_fragment, web_link, wiki_fragment,
+    FileCache, FilesExt, Reach, link_id, opens_another_app, split_fragment, web_link, wiki_fragment,
 };
 #[cfg(test)]
 use lb_rs::model::file::File;
@@ -124,15 +124,22 @@ impl LinkResolver for FileCacheLinkResolver {
             Some(_) => LinkState::Warning {
                 message: tooltip(&*files, note, yellow(&*files, note, Form::of(url))),
             },
-            None if web_link(url) => LinkState::Normal,
-            None if matches!(files.resolve_link(url, note), Some(ResolvedLink::Local(_))) => {
+            None if web_link(url) && !opens_another_app(url) => LinkState::Normal,
+            None if files.resolve_link(url, note).is_some() => {
                 if files.scope_top(note) == files.root().id {
                     return LinkState::Normal;
                 }
-                let why = Why::new(
-                    "This file is on your computer, so other readers may not be able to open it.",
-                    "Add it to Lockbook and link to that.",
-                );
+                let why = if web_link(url) {
+                    Why::new(
+                        "This opens another app, which other readers may not have.",
+                        "Link to a web page if there is one.",
+                    )
+                } else {
+                    Why::new(
+                        "This file is on your computer, so other readers may not be able to open it.",
+                        "Add it to Lockbook and link to that.",
+                    )
+                };
                 LinkState::Warning { message: tooltip(&*files, note, why) }
             }
             None if on_another_computer(url) => LinkState::Broken { message: ELSEWHERE.into() },
@@ -427,6 +434,18 @@ mod tests {
                 ),
                 false,
             ),
+            (
+                "zotero://select/items/1",
+                format!(
+                    "warning: {}",
+                    line2(
+                        "This opens another app, which other readers may not have.",
+                        "Link to a web page if there is one."
+                    )
+                ),
+                false,
+            ),
+            ("mailto:a@b.c", "normal".into(), false),
             ("smb://server/a.txt", format!("broken: {ELSEWHERE}"), false),
             (
                 "missing.md",
