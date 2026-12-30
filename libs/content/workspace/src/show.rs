@@ -9,6 +9,7 @@ use web_time::Instant;
 
 use crate::file_cache::{FilesExt as _, link_id, split_fragment};
 use crate::output::Response;
+use crate::resolvers::local_file::computer_only;
 use crate::search::SearchType;
 use crate::tab::{ExtendedInput as _, ExtendedOutput as _, image_viewer};
 use crate::theme::palette_v2::ThemeExt;
@@ -138,7 +139,7 @@ impl Workspace {
 
                 // Links in notes open through their resolver; this catches the
                 // rest. An id link to a file here opens in the app, and `lb:`
-                // and `file:` never reach the OS.
+                // and a computer's files never reach the OS.
                 let mut open_ids: Vec<(Uuid, Option<String>, bool)> = Vec::new();
                 let files = Arc::clone(&self.files);
                 let files = files.read().unwrap();
@@ -153,7 +154,8 @@ impl Workspace {
                             }
                             _ => {
                                 let url = url.url.to_ascii_lowercase();
-                                !url.starts_with("lb:") && !url.starts_with("file:")
+                                let ours = url.starts_with("lb:") || url.starts_with("file:");
+                                !ours && !computer_only(&url)
                             }
                         }
                     });

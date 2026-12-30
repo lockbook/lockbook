@@ -1877,6 +1877,7 @@ pub(crate) mod tests {
         assert!(web_link("tel:123"));
         assert!(!web_link("file:///Users/me/a.txt"));
         assert!(!web_link("file://server/a.txt"));
+        assert!(!web_link("smb://server/a.txt"));
         assert!(!web_link("Q3:plan.md"));
         assert!(!web_link("#heading"));
         assert!(web_link(&format!("http://localhost:8000/open/{id}")));

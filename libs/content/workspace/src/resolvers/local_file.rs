@@ -53,10 +53,21 @@ pub struct LocalPath {
     pub file: String,
 }
 
-/// Whether `url` is written as only a computer's files are: `file:` or a
-/// drive. A path from `/` may be Lockbook's.
+/// Whether `url` is written as only a computer's files are: `file:`, a drive,
+/// or a shared folder's scheme. A path from `/` may be Lockbook's.
 pub fn computer_only(url: &str) -> bool {
-    strip_file_scheme(url).is_some_and(|rest| rest.starts_with('/')) || has_drive(url)
+    strip_file_scheme(url).is_some_and(|rest| rest.starts_with('/'))
+        || has_drive(url)
+        || network_share(url)
+}
+
+/// Whether `url` opens a folder another computer shares: `//server/…` as a URL.
+fn network_share(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        ["smb", "cifs", "afp", "nfs"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    })
 }
 
 fn strip_file_scheme(url: &str) -> Option<&str> {
@@ -68,27 +79,25 @@ fn has_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-/// Whether `url` names a file on another computer.
+/// Whether `url` names a file on another computer. One is never looked for or
+/// opened: Windows signs in to the server just to look, which gives whoever runs
+/// it something to guess the reader's password from, and any system tells it
+/// who's reading and when.
 pub fn on_another_computer(url: &str) -> bool {
     let slashes = |path: &str| path.chars().take_while(|c| ['/', '\\'].contains(c)).count() > 1;
     match strip_file_scheme(url) {
         Some(rest) => slashes(rest) && local_path(url).is_none(),
-        None => slashes(&decode(url).unwrap_or(url.into())),
+        None => network_share(url) || slashes(&decode(url).unwrap_or(url.into())),
     }
 }
 
-pub const ELSEWHERE: &str = "This path is on another computer, which Lockbook won't contact.\nOpen it from your file manager.";
+pub const ELSEWHERE: &str = "This path is on another computer, which Lockbook won't contact.\nIf you trust it, open it from your file manager.";
 
-const NOT_HERE: &str = match HAS_FILE_MANAGER {
-    true => {
-        "No file is at this path, in Lockbook or on this computer.\nCheck the spelling. It may be on another computer."
-    }
-    false => "No file is at this path in Lockbook.\nIt may be on a computer.",
-};
+const NOT_HERE: &str = "No file is at this path, in Lockbook or on this computer.\nCheck the spelling. It may be on another computer.";
 
-/// Why nothing at `path` can be looked for or shown, where the app's sandbox
-/// keeps it from the computer's files. A Flatpak could be let through to the
-/// file manager, but that would let it copy and delete any file too.
+/// Why nothing at `path` can be looked for or shown, on a phone or where the
+/// app's sandbox keeps it from the computer's files. A Flatpak could be let
+/// through to the file manager, but that would let it copy and delete any file.
 fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
     static FLATPAK: LazyLock<bool> =
         LazyLock::new(|| std::env::var("FLATPAK_ID").is_ok_and(|id| id == "net.lockbook.Lockbook"));
@@ -103,6 +112,9 @@ fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
             })
     });
 
+    if !HAS_FILE_MANAGER {
+        return Some("No file is at this path in Lockbook.\nIt may be on a computer.");
+    }
     if *FLATPAK {
         return Some(
             "Lockbook's Flatpak can't show files on your computer.\nLook for this one in your file manager.",
@@ -174,14 +186,12 @@ pub fn local_link_state(path: &LocalPath, ctx: &Context) -> LinkState {
     if let Some(message) = out_of_reach(path) {
         return LinkState::Unknown { message: message.into() };
     }
-    let missing = !HAS_FILE_MANAGER || {
-        let seen = Seen::of(ctx);
-        let mut files = seen.missing.lock().unwrap();
-        *files.entry(path.clone()).or_insert_with(|| {
-            let _ = seen.look.send((path.clone(), ctx.clone()));
-            false
-        })
-    };
+    let seen = Seen::of(ctx);
+    let mut files = seen.missing.lock().unwrap();
+    let missing = *files.entry(path.clone()).or_insert_with(|| {
+        let _ = seen.look.send((path.clone(), ctx.clone()));
+        false
+    });
     match missing {
         true => LinkState::Broken { message: NOT_HERE.into() },
         false => LinkState::Normal,
@@ -191,9 +201,6 @@ pub fn local_link_state(path: &LocalPath, ctx: &Context) -> LinkState {
 /// Shows the file at `path` in the file manager, or a sheet saying why not.
 /// Off the UI thread, since it reads the disk.
 pub fn show_in_file_manager(path: LocalPath, ctx: &Context) {
-    if !HAS_FILE_MANAGER {
-        return explain(path, NOT_HERE, ctx);
-    }
     if let Some(message) = out_of_reach(&path) {
         return explain(path, message, ctx);
     }
@@ -313,6 +320,8 @@ mod tests {
             "file://server/share/a.txt",
             "file:////server/share/a.txt",
             "file://localhost.evil/a.txt",
+            "smb://server/share/a.txt",
+            "SMB://server",
         ] {
             assert_eq!(local_path(url), None, "{url}");
             assert!(on_another_computer(url), "{url}");

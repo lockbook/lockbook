@@ -6,8 +6,9 @@ use epaint::RectShape;
 use lb_rs::Uuid;
 
 use crate::file_cache::{FilesExt as _, Reach, ResolvedLink, web_link};
+use crate::resolvers::link::FileCacheLinkResolver;
 use crate::resolvers::local_file::local_link_state;
-use crate::resolvers::{EmbedResolver, LinkState};
+use crate::resolvers::{EmbedResolver, LinkResolver as _, LinkState};
 use crate::style::TypeRole;
 use crate::style::chrome::phosphor;
 use crate::theme::palette_v2::ThemeExt as _;
@@ -106,14 +107,17 @@ impl EmbedResolver for ImageEmbedResolver {
         let theme = ui.ctx().get_lb_theme();
         let Some((key, waits)) = self.locate(url) else {
             // one on this computer isn't shown, but a click goes to it
-            let files = self.images.files();
-            let resolved = files.read().unwrap().resolve_link(url, self.file_id);
-            let state = match resolved {
-                Some(ResolvedLink::Local(path)) => Some(local_link_state(&path, ui.ctx())),
+            let links = FileCacheLinkResolver::new(self.images.files(), self.file_id);
+            let state = match links.resolve_link(url) {
+                Some(ResolvedLink::Local(path)) => match local_link_state(&path, ui.ctx()) {
+                    LinkState::Normal => Some(links.link_state(url)),
+                    state => Some(state),
+                },
                 _ => None,
             };
             let (icon, dot) = match state {
                 Some(LinkState::Normal | LinkState::Unknown { .. }) => (phosphor::IMAGE, None),
+                Some(LinkState::Warning { .. }) => (phosphor::IMAGE, Some(theme.fg().yellow)),
                 _ => (phosphor::IMAGE_BROKEN, Some(theme.fg().red)),
             };
             // what's missing; hover says why

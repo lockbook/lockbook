@@ -579,7 +579,10 @@ impl<'ast> MdRender {
 
     pub fn link_state_for_url(&self, url: &str) -> LinkState {
         match self.resolve_link(url) {
-            Some(ResolvedLink::Local(path)) => local_link_state(&path, &self.ctx),
+            Some(ResolvedLink::Local(path)) => match local_link_state(&path, &self.ctx) {
+                LinkState::Normal => self.link_resolver.link_state(url),
+                state => state,
+            },
             _ => self.link_resolver.link_state(url),
         }
     }
