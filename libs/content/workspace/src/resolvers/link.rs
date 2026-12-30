@@ -10,6 +10,8 @@ use crate::file_cache::{
 use lb_rs::model::file::File;
 use lb_rs::model::file::ShareMode;
 
+use crate::resolvers::local_file::{ELSEWHERE, on_another_computer};
+
 pub use crate::file_cache::ResolvedLink;
 
 /// Visual state for a link, used to color the link text and potentially show
@@ -117,7 +119,8 @@ impl LinkResolver for FileCacheLinkResolver {
             Some(_) => LinkState::Warning {
                 message: tooltip(&*files, note, yellow(&*files, note, Form::of(url))),
             },
-            None if files.resolve_link(url, note).is_some() => LinkState::Normal,
+            None if web_link(url) => LinkState::Normal,
+            None if on_another_computer(url) => LinkState::Broken { message: ELSEWHERE.into() },
             None => {
                 let why = if link_id(url).is_some() {
                     Why::new(
@@ -397,6 +400,10 @@ mod tests {
                 ),
                 false,
             ),
+            ("zotero://select/items/1", "normal".into(), false),
+            ("mailto:a@b.c", "normal".into(), false),
+            ("smb://server/a.txt", format!("broken: {ELSEWHERE}"), false),
+            ("//server/a.txt", format!("broken: {ELSEWHERE}"), false),
             (
                 "missing.md",
                 format!(

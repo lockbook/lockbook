@@ -21,7 +21,7 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::{
 };
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::markdown_editor::{Syntax, View};
-use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet};
+use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet, SheetOpens};
 use crate::theme::palette_v2::{ThemeExt as _, readable_on};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -493,8 +493,9 @@ impl<'ast> MdRender {
     }
 
     /// Open `url` in-app for internal file links and in the browser for web
-    /// URLs; an unresolved destination explains itself instead. `new_tab` is
-    /// only for an explicit new-tab request (cmd-click / multi-open).
+    /// URLs; an unresolved destination explains itself instead. The workspace asks
+    /// about a URL that opens another app before it leaves. `new_tab` is only for
+    /// an explicit new-tab request (cmd-click / multi-open).
     pub fn open_resolved_link(&self, url: &str, ctx: &egui::Context, new_tab: bool) {
         match self.resolve_link(url) {
             Some(ResolvedLink::File(file_id)) => self.open_linked_file(url, file_id, ctx, new_tab),
@@ -549,8 +550,7 @@ impl<'ast> MdRender {
         let shown = self.files.read().unwrap().path(file_id);
         let heading = heading.map(String::from);
         ctx.show_link_sheet(LinkSheet {
-            open: Some((file_id, new_tab)),
-            heading,
+            open: Some(SheetOpens::File { id: file_id, heading, new_tab }),
             shown,
             message: reason,
         });
@@ -559,7 +559,7 @@ impl<'ast> MdRender {
     /// Says why a link that names nothing the reader can see doesn't open.
     fn explain_unopenable(&self, shown: &str, state: LinkState, ctx: &egui::Context) {
         if let LinkState::Broken { message } = state {
-            let sheet = LinkSheet { open: None, heading: None, shown: shown.into(), message };
+            let sheet = LinkSheet { open: None, shown: shown.into(), message };
             ctx.show_link_sheet(sheet);
         }
     }

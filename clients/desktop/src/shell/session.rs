@@ -97,6 +97,8 @@ impl Ready {
         let mut workspace = Workspace::new(&core, ctx, true, Some(file_cache));
         workspace.desktop_tab_policy = true;
         workspace.empty_vault_welcome = true;
+        // On Linux a URL can go straight to its app
+        workspace.browser_asks = cfg!(any(target_os = "macos", windows));
         workspace.sidebar_open = true;
 
         let status = core.status();

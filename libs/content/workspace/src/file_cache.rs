@@ -16,6 +16,7 @@ use tracing::instrument;
 use urlencoding::decode;
 
 use crate::note_index::NoteIndex;
+use crate::resolvers::local_file::on_a_computer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedLink {
@@ -640,7 +641,9 @@ pub trait FilesExt {
     fn locate_in_attachments(&self, url: &str, note: Uuid) -> Option<Uuid> {
         let folder = self.attachments_folder(note)?;
         let (url, _) = split_fragment(url);
-        if url.is_empty() || url.starts_with('/') || link_id(url).is_some() || web_link(url) {
+        let elsewhere =
+            url.starts_with('/') || on_a_computer(url) || link_id(url).is_some() || web_link(url);
+        if url.is_empty() || elsewhere {
             return None;
         }
         let decoded = decode(url)
@@ -1242,7 +1245,7 @@ pub fn link_id(url: &str) -> Option<Uuid> {
 /// `scheme://` URL other than Lockbook's own, or `mailto:`, `tel:`, or
 /// `sms:`. A bare `word:` is a file name (`Q3:plan.md`). An
 /// external URL from `app.lockbook.net` names a file you can't see, so it
-/// isn't one.
+/// isn't one, and nor is a file on a computer, which the host could run.
 pub(crate) fn web_link(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else { return false };
     let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -1256,7 +1259,18 @@ pub(crate) fn web_link(url: &str) -> bool {
     is_scheme
         && (rest.starts_with("//") || opaque)
         && !scheme.eq_ignore_ascii_case("lb")
+        && !on_a_computer(url)
         && !official
+}
+
+/// Whether opening `url` could start an app of its author's choosing, which
+/// the reader is asked about first: any URL but a web page's or one that
+/// begins an email, a call, or a text.
+pub fn opens_another_app(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or(url, |(scheme, _)| scheme);
+    !["http", "https", "mailto", "tel", "sms"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
 /// A link destination's file part and its heading fragment. A web URL's
@@ -1837,7 +1851,9 @@ pub(crate) mod tests {
         assert!(web_link("https://example.com"));
         assert!(web_link("mailto:a@b.c"));
         assert!(web_link("tel:123"));
-        assert!(web_link("file:///Users/me/a.txt"));
+        assert!(!web_link("file:///Users/me/a.txt"));
+        assert!(!web_link("file://server/a.txt"));
+        assert!(!web_link("smb://server/a.txt"));
         assert!(!web_link("Q3:plan.md"));
         assert!(!web_link("#heading"));
         assert!(web_link(&format!("http://localhost:8000/open/{id}")));

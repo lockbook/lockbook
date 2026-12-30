@@ -1190,19 +1190,24 @@ pub struct CopiedRendered {
     pub html: String,
 }
 
-/// A sheet about a link the reader tried to open: why it may open differently
-/// for others, with an Open action, or why it can't open at all.
+/// A sheet about a link the reader tried to open: why to think first, with an
+/// Open action, or why it can't open at all.
 #[derive(Clone, Debug)]
 pub struct LinkSheet {
-    /// The file to open on confirmation, and whether in a new tab; None when
-    /// the link can't open.
-    pub open: Option<(Uuid, bool)>,
-    /// The `#fragment` naming the heading to open at.
-    pub heading: Option<String>,
+    /// What opens on confirmation; None when the link can't open.
+    pub open: Option<SheetOpens>,
     /// What the link reaches or names: a path, or the destination as written.
     pub shown: String,
     /// Why, then the fix on the next line when the reader can act on it.
     pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum SheetOpens {
+    /// A Lockbook file, at the heading its `#fragment` names.
+    File { id: Uuid, heading: Option<String>, new_tab: bool },
+    /// The app `shown`, a URL, is for.
+    App,
 }
 
 impl ExtendedOutput for egui::Context {
