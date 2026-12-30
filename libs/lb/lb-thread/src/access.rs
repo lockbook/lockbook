@@ -66,18 +66,7 @@ fn reach(accesses: &[Access]) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Answer {
-    Deny,
-    Allow,
-    AllowWider,
-}
-
-impl Answer {
-    pub fn allows(self) -> bool {
-        self != Answer::Deny
-    }
-}
+pub use lb_rs::model::thread::Answer;
 
 #[cfg(test)]
 mod tests {

@@ -90,14 +90,16 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     }
 
     #[instrument(level = "debug", skip_all, fields(%id, lines = lines.len()))]
-    pub async fn append_to_thread(&self, id: Uuid, lines: &[Line]) -> LbResult<()> {
+    pub async fn append_to_thread(
+        &self, id: Uuid, lines: &[Line], origin: Option<Uuid>,
+    ) -> LbResult<()> {
         if !self.is_v3(id).await? {
             let base = self.read_document(id).await?;
             let mut buffer = Buffer::new(&base);
             for line in lines {
                 buffer.push(line.clone());
             }
-            self.write_from_base(id, &base, buffer.serialize(), None)
+            self.write_from_base(id, &base, buffer.serialize(), origin)
                 .await?;
             return Ok(());
         }
@@ -113,7 +115,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 return Err(LbErrKind::Unexpected(cut.into()).into());
             }
             content.extend_from_slice(&added);
-            match self.safe_write_diff(id, hmac, &content, None).await {
+            match self.safe_write_diff(id, hmac, &content, origin).await {
                 Err(err) if err.kind == LbErrKind::ReReadRequired => continue,
                 written => return written.map(drop),
             }

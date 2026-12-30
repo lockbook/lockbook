@@ -16,7 +16,8 @@ use egui::{Id, Pos2, Rect};
 use lb_chat::{Kind, ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
-use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
+use lb_rs::model::thread::{Body, Buffer, Control, Line, Outcome, TaskStatus};
+use lb_thread::remote::{self, Asking};
 use lb_thread::render::{self, TaskView, TurnView};
 use lb_thread::{
     Account, Answer, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Signing,
@@ -47,7 +48,6 @@ const COMPOSER_IMAGE: f32 = 140.0;
 const PROMPT_IMAGE: f32 = 260.0;
 const ANSWER_IMAGE: f32 = 480.0;
 const SHOT_IMAGE: f32 = 260.0;
-const ACCESS: &str = "access";
 
 /// How a thread's turns run on this device.
 #[derive(Clone, Default, PartialEq)]
@@ -109,9 +109,16 @@ pub struct Thread {
     offering: Option<Receiver<Offered>>,
 
     buffer: Buffer,
+    v3: bool,
+    local_session: bool,
+    followed: Option<Uuid>,
+    away: bool,
+    pending_approvals: Vec<Approval>,
+    outbox: Option<Outbox>,
+    queued: HashSet<Uuid>,
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
-    asking: Option<Asking>,
+    asking: Option<(Uuid, Asking)>,
     approval_code: MdLabel,
     last_approval: Option<Approval>,
     // TEMP: /note preview approvals
@@ -145,6 +152,11 @@ pub struct Thread {
     following: bool,
 }
 
+struct Outbox {
+    tx: UnboundedSender<Control>,
+    rx: Receiver<(bool, Result<Line, String>)>,
+}
+
 struct InlineEdit {
     turn: Uuid,
     field: MdEdit,
@@ -153,6 +165,7 @@ struct InlineEdit {
 
 struct Row {
     view: TurnView,
+    posting: bool,
     prompt: MdLabel,
     answer: MdEdit,
     shots: HashMap<String, MdLabel>,
@@ -173,20 +186,6 @@ struct Fold {
     lingering: bool,
 }
 
-#[derive(Clone, PartialEq, Debug)]
-struct Asking {
-    path: String,
-    reason: String,
-    write: bool,
-}
-
-impl Asking {
-    fn asks(&self) -> String {
-        let how = if self.write { "read and write in" } else { "read" };
-        format!("{how} {}", self.path)
-    }
-}
-
 pub(crate) struct Run {
     commands: UnboundedSender<Command>,
     rx: Receiver<Ran>,
@@ -204,6 +203,42 @@ pub(crate) enum Ran {
 }
 
 impl Run {
+    fn start(
+        lb: lb_rs::blocking::Lb, id: Uuid, ctx: egui::Context, device: String,
+        options: impl FnOnce() -> Option<Options> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let (commands, taken) = unbounded_channel();
+        let hosting = std::thread::spawn(move || {
+            let said = |ran: Ran| {
+                let _ = tx.send(ran);
+                ctx.request_repaint();
+            };
+            let on_event = |event| said(Ran::Event(Box::new(event)));
+            let tools = tools::ThreadTools::new(lb.clone(), id);
+            let result = match options() {
+                None => lb_chat::host(&lb, id, &device, Box::new(tools), taken, on_event),
+                Some(mut opts) => {
+                    opts.device = device;
+                    opts.remote = true;
+                    opts.serve = Some(tools.into_serve());
+                    block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
+                }
+            };
+            said(Ran::Done(result));
+            Supervisor::finished();
+        });
+        Self {
+            commands,
+            rx,
+            open: HashSet::new(),
+            hosting: Some(hosting),
+            heard: Vec::new(),
+            approvals: Vec::new(),
+            done: false,
+        }
+    }
+
     fn listen(&mut self) -> bool {
         let writing =
             |ran: &Ran| matches!(ran, Ran::Event(event) if matches!(**event, Event::Writing(_)));
@@ -425,6 +460,13 @@ impl Thread {
             asked: false,
             offering: None,
             buffer: Buffer::new(bytes),
+            v3: !embedded && res.core.is_own_v3_thread(id).unwrap_or(false),
+            local_session: false,
+            followed: None,
+            away: false,
+            pending_approvals: Vec::new(),
+            outbox: None,
+            queued: HashSet::new(),
             rows: Vec::new(),
             tasks: Vec::new(),
             asking: None,
@@ -515,38 +557,53 @@ impl Thread {
             }
             self.rows.push(row);
         }
-        self.tasks = render::tasks(&self.buffer);
-        self.asking = self.asked();
-    }
-
-    fn asked(&self) -> Option<Asking> {
-        let turns = self.buffer.turns();
-        let last = turns.last().filter(|turn| turn.start.by == self.me)?;
-        let mut asked = None;
-        for line in self.buffer.lines() {
-            match &line.body {
-                Body::Item { turn, agent: None, item } if *turn == last.id => match item {
-                    Item::Call { call, name, args, .. } if name.ends_with("request_access") => {
-                        asked = Some((call, args));
-                    }
-                    Item::Result { call, ok: false, .. } => {
-                        asked = asked.filter(|(asked, _)| *asked != call);
-                    }
-                    _ => {}
-                },
-                Body::Grant { .. } => asked = None,
-                _ => {}
+        if self.v3 {
+            let was_local = self.local_session;
+            if !was_local {
+                self.local_session = remote::local(
+                    &self.core.async_lb().config.writeable_path,
+                    self.id,
+                    &self.buffer,
+                );
+            }
+            self.pending_approvals = remote::approvals(&self.buffer);
+            self.follow_prompt();
+            if self.remote() {
+                self.receive_models();
+            } else if !was_local {
+                self.publish_models();
+            }
+            self.queued.clear();
+            for line in remote::queued(&self.buffer) {
+                let Body::Control { action: Control::Send { prompt, model, effort, .. } } =
+                    &line.body
+                else {
+                    continue;
+                };
+                let view = TurnView {
+                    id: line.id,
+                    by: line.by.clone(),
+                    device: line.device.clone(),
+                    prompt: prompt.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    started: line.ts,
+                    last_activity: line.ts,
+                    ..Default::default()
+                };
+                let row = rows.remove(&line.id).unwrap_or_else(|| self.row(view));
+                self.queued.insert(line.id);
+                self.rows.push(row);
             }
         }
-        let (_, args) = asked?;
-        let text = |key: &str| args.get(key)?.as_str().map(str::to_string);
-        let write = args.get("write").and_then(|write| write.as_bool());
-        Some(Asking { path: text("path")?, reason: text("reason")?, write: write.unwrap_or(false) })
+        self.tasks = render::tasks(&self.buffer);
+        self.asking = remote::requested(&self.buffer, &self.me).filter(|_| self.queued.is_empty());
     }
 
     fn answer(&mut self, allow: bool) {
-        let Some(asking) = self.asking.take() else { return };
-        if allow {
+        let Some((id, asking)) = self.asking.take() else { return };
+        let grant = (allow && (self.remote() || self.local_session)).then_some(id);
+        if allow && grant.is_none() {
             let grant = Command::Grant { path: asking.path.clone(), write: asking.write };
             let told = |run: &Run| run.commands.send(grant.clone()).is_ok();
             if !self.run.as_ref().is_some_and(told) {
@@ -555,10 +612,11 @@ impl Thread {
                 self.run = Some(run);
             }
         }
-        self.send(match allow {
+        let text = match allow {
             true => format!("Go ahead: you can {}.", asking.asks()),
             false => format!("No: leave {} alone.", asking.path),
-        });
+        };
+        self.send_message(text, None, grant);
     }
 
     fn label(&self, image: f32) -> MdLabel {
@@ -578,6 +636,7 @@ impl Thread {
     fn row(&self, view: TurnView) -> Row {
         Row {
             view,
+            posting: false,
             prompt: self.label(PROMPT_IMAGE),
             answer: self.reader(),
             shots: HashMap::new(),
@@ -635,10 +694,10 @@ impl Thread {
     }
 
     fn send(&mut self, text: String) {
-        self.send_replacing(text, None);
+        self.send_message(text, None, None);
     }
 
-    fn send_replacing(&mut self, text: String, replaced: Option<Uuid>) {
+    fn send_message(&mut self, text: String, replaced: Option<Uuid>, grant: Option<Uuid>) {
         // TEMP: /note preview commands
         if self.try_note_preview(&text) {
             return;
@@ -659,7 +718,7 @@ impl Thread {
         }
         let prefs = self.settings();
         let now = chrono::Local::now().timestamp_millis();
-        let echo = self.row(TurnView {
+        let mut echo = self.row(TurnView {
             id: Uuid::new_v4(),
             by: self.me.clone(),
             device: self.device.clone(),
@@ -670,9 +729,31 @@ impl Thread {
             permission: prefs.permission.clone(),
             ..Default::default()
         });
-        self.sending.push(echo);
         self.recalled = None;
         self.jump = true;
+        let target = match self.host() {
+            Host::Remote(session) => Some(session),
+            Host::Here if self.local_session => self.buffer.session().map(|s| s.id),
+            _ => None,
+        };
+        echo.posting = target.is_some();
+        self.sending.push(echo);
+        if let Some(session) = target {
+            if self.local_session && self.run.is_none() && !Supervisor::busy(self.id) {
+                self.run = Some(self.begin());
+            }
+            self.post(Control::Send {
+                session,
+                prompt: text,
+                model: prefs.model,
+                effort: prefs.effort,
+                service_tier: prefs.service_tier,
+                permission: prefs.permission,
+                replace: replaced,
+                grant,
+            });
+            return;
+        }
         let command = Command::Send {
             prompt: text,
             model: prefs.model,
@@ -738,7 +819,7 @@ impl Thread {
         let changed = text != row.view.prompt;
         self.keep();
         if changed {
-            self.send_replacing(text, Some(turn));
+            self.send_message(text, Some(turn), None);
         }
     }
 
@@ -754,6 +835,9 @@ impl Thread {
     }
 
     fn recover(&mut self) {
+        if self.remote() {
+            return;
+        }
         let me = Me { by: self.me.clone(), device: self.device.clone() };
         let lost = lb_thread::lost(&self.buffer, &me);
         if lost.is_empty() || self.embedded || self.run.is_some() || self.recovering.is_some() {
@@ -844,6 +928,57 @@ impl Thread {
         }
     }
 
+    fn publish_models(&mut self) {
+        let models = match self.agent() {
+            Agent::Runs(Harness::Codex) => &self.codex_models,
+            Agent::Runs(Harness::Antigravity) => &self.antigravity_models,
+            Agent::Runs(Harness::ClaudeCode) => &self.claude_models,
+            Agent::Lockbook => return,
+        };
+        if self.local_session && !models.is_empty() && remote::models(&self.buffer) != Some(models)
+        {
+            self.post(Control::Models { models: models.clone() });
+        }
+    }
+
+    fn receive_models(&mut self) {
+        let Some(models) = remote::models(&self.buffer).cloned() else { return };
+        match self.agent() {
+            Agent::Runs(Harness::Codex) => {
+                self.codex_models = models;
+                self.listed = true;
+            }
+            Agent::Runs(Harness::Antigravity) => self.antigravity_models = models,
+            Agent::Runs(Harness::ClaudeCode) => self.claude_models = models,
+            Agent::Lockbook => {}
+        }
+    }
+
+    fn follow_prompt(&mut self) {
+        let queued = remote::queued(&self.buffer).pop();
+        let turns = self.buffer.turns();
+        let ran = turns.iter().rfind(|turn| turn.from.is_none());
+        let newest = queued.map(|line| line.id).or(ran.map(|turn| turn.id));
+        if newest.is_none() || self.followed == newest {
+            return;
+        }
+        let Some(mut prefs) = last_used(&self.buffer, &self.me) else { return };
+        if let Some(Line {
+            body:
+                Body::Control { action: Control::Send { model, effort, service_tier, permission, .. } },
+            ..
+        }) = queued
+        {
+            prefs.model.clone_from(model);
+            prefs.effort.clone_from(effort);
+            prefs.service_tier.clone_from(service_tier);
+            prefs.permission.clone_from(permission);
+        }
+        self.followed = newest;
+        self.inheriting = None;
+        self.prefs = prefs;
+    }
+
     fn settings(&self) -> ThreadPrefs {
         let harness = self.agent().pref();
         if harness != self.prefs.harness {
@@ -900,6 +1035,9 @@ impl Thread {
     }
 
     fn poll_offer(&mut self) {
+        if self.remote() {
+            return;
+        }
         let free = self.lockbook() && self.offering.is_none();
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
@@ -923,6 +1061,7 @@ impl Thread {
         }
         if let Some(listed) = arrived(&mut self.listing) {
             self.codex_models = listed;
+            self.publish_models();
         }
         let agy = self.agent() == Agent::Runs(Harness::Antigravity);
         if agy && !std::mem::replace(&mut self.agy_listed, true) {
@@ -931,6 +1070,7 @@ impl Thread {
         }
         if let Some(listed) = arrived(&mut self.agy_listing) {
             self.antigravity_models = listed;
+            self.publish_models();
         }
         self.poll_claude();
         self.poll_download();
@@ -1150,6 +1290,7 @@ impl Thread {
         }
         if let Some(listed) = arrived(&mut self.claude_listing) {
             self.claude_models = listed;
+            self.publish_models();
         }
         let due = match &self.newer_asked {
             Some((asked, at)) => *asked != real || at.elapsed() > NEWER_EVERY,
@@ -1239,6 +1380,9 @@ impl Thread {
         match self.buffer.session() {
             None => Host::Nobody,
             Some(_) if self.lockbook() => Host::Here,
+            Some(s) if self.v3 && s.by == self.me && Harness::named(s.harness).is_some() => {
+                if self.local_session { Host::Here } else { Host::Remote(s.id) }
+            }
             Some(s) if s.by == self.me && s.device == self.device => Host::Here,
             Some(s) => Host::Elsewhere { by: s.by.to_string(), device: s.device.to_string() },
         }
@@ -1267,59 +1411,145 @@ impl Thread {
         let antigravity = self.antigravity.clone();
         let sessions = self.sessions.clone();
 
-        let (tx, rx) = channel();
-        let (commands, taken) = unbounded_channel();
-        let (lb, id, ctx, device) =
-            (self.core.clone(), self.id, self.ctx.clone(), self.device.clone());
-        let hosting = std::thread::spawn(move || {
-            let said = |ran: Ran| {
-                let _ = tx.send(ran);
-                ctx.request_repaint();
-            };
-            let on_event = |event| said(Ran::Event(Box::new(event)));
-            let result = match target {
-                None => {
-                    let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
-                    lb_chat::host(&lb, id, &device, tools, taken, on_event)
+        let device = self
+            .buffer
+            .session()
+            .filter(|_| self.local_session)
+            .map_or_else(|| self.device.clone(), |s| s.device.to_string());
+        let options = move || {
+            target.map(|(harness, dir)| {
+                let mut opts = Options::new(dir);
+                opts.harness = harness;
+                opts.claude = claude;
+                opts.codex = codex;
+                opts.antigravity = antigravity;
+                if let Some(sessions) = sessions {
+                    opts.sessions = sessions;
                 }
-                Some((harness, dir)) => {
-                    let mut opts = Options::new(dir);
-                    opts.harness = harness;
-                    opts.claude = claude;
-                    opts.codex = codex;
-                    opts.antigravity = antigravity;
-                    if let Some(sessions) = sessions {
-                        opts.sessions = sessions;
+                opts
+            })
+        };
+        let mut supervisor = self.threads.lock().unwrap();
+        if self.v3 {
+            if let Some(run) = supervisor.claim(self.id) {
+                if !run.commands.is_closed() {
+                    return run;
+                }
+            }
+        }
+        let run = Run::start(self.core.clone(), self.id, self.ctx.clone(), device, options);
+        if self.v3 {
+            Supervisor::track(self.id, &run);
+        }
+        run
+    }
+
+    fn post(&mut self, action: Control) {
+        let outbox = self.outbox.get_or_insert_with(|| {
+            let (tx, mut next) = unbounded_channel::<Control>();
+            let (sent, rx) = channel();
+            let (lb, id, device, ctx) =
+                (self.core.async_lb().clone(), self.id, self.device.clone(), self.ctx.clone());
+            self.core.spawn(async move {
+                while let Some(action) = next.recv().await {
+                    let prompt = matches!(action, Control::Send { .. });
+                    let posted = remote::submit(&lb, id, &device, action).await;
+                    if let Ok(line) = &posted {
+                        let (lb, line) = (lb.clone(), line.clone());
+                        let (sent, ctx) = (sent.clone(), ctx.clone());
+                        tokio::spawn(async move {
+                            if let Err(err) = remote::deliver(&lb, id, &line).await {
+                                let _ = sent.send((false, Err(err.to_string())));
+                                ctx.request_repaint();
+                            }
+                        });
                     }
-                    opts.device = device;
-                    let tools = tools::ThreadTools::new(lb.clone(), id);
-                    opts.serve = Some(tools.into_serve());
-                    block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
+                    let _ = sent.send((prompt, posted.map_err(|err| err.to_string())));
+                    ctx.request_repaint();
                 }
-            };
-            said(Ran::Done(result));
+            });
+            Outbox { tx, rx }
         });
-        let (open, heard) = (HashSet::new(), Vec::new());
-        Run {
-            commands,
-            rx,
-            open,
-            hosting: Some(hosting),
-            heard,
-            approvals: Vec::new(),
-            done: false,
+        if outbox.tx.send(action).is_err() {
+            self.outbox = None;
+            self.error = Some("Could not queue the message.".into());
         }
     }
 
-    fn tell(&self, command: Command) {
-        if let Some(run) = &self.run {
+    fn poll_outbox(&mut self) {
+        let Some(outbox) = &self.outbox else { return };
+        let replies: Vec<_> = outbox.rx.try_iter().collect();
+        for (prompt, result) in replies {
+            let echo = self
+                .sending
+                .iter()
+                .position(|row| prompt && row.posting)
+                .map(|i| self.sending.remove(i));
+            match result {
+                Ok(line) => {
+                    if prompt {
+                        self.followed = Some(line.id);
+                    }
+                    self.take(vec![line]);
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                    if let Some(echo) = echo {
+                        let draft = self.draft();
+                        let join = if draft.is_empty() { "" } else { "\n\n" };
+                        self.write(&format!("{}{join}{draft}", echo.view.prompt));
+                    }
+                }
+            }
+        }
+    }
+
+    fn tell(&mut self, command: Command) {
+        if let Command::Unsend(turn) = command {
+            if self.queued.contains(&turn) {
+                self.post(Control::Stop { turn });
+                return;
+            }
+        }
+        if self.follows() {
+            match command {
+                Command::Stop => {
+                    if let Some(turn) = self.buffer.turns().into_iter().find(|t| t.is_open()) {
+                        self.post(Control::Stop { turn: turn.id });
+                    }
+                }
+                Command::StopTask(task) => {
+                    if let Some(started) = remote::task_start(&self.buffer, &task) {
+                        self.post(Control::StopTask { task, started });
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(run) = &self.run {
             let _ = run.commands.send(command);
         }
     }
 
+    fn remote(&self) -> bool {
+        matches!(self.host(), Host::Remote(_))
+    }
+
+    fn follows(&self) -> bool {
+        self.remote() || self.away
+    }
+
+    fn active_turn(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| !run.open.is_empty())
+            || (self.follows()
+                && self
+                    .rows
+                    .iter()
+                    .any(|r| r.view.ended.is_none() && !self.queued.contains(&r.view.id)))
+    }
+
     fn approvals(&self) -> Vec<Approval> {
-        let access = self.asking.as_ref().map(|asking| Approval {
-            id: ACCESS.into(),
+        let access = self.asking.as_ref().map(|(id, asking)| Approval {
+            id: format!("access-{id}"),
             call: String::new(),
             asks: asking.asks(),
             command: None,
@@ -1327,7 +1557,9 @@ impl Thread {
             wider: None,
         });
         let mut all: Vec<Approval> = access.into_iter().collect();
-        if let Some(run) = &self.run {
+        if self.follows() {
+            all.extend(self.pending_approvals.iter().cloned());
+        } else if let Some(run) = &self.run {
             all.extend(run.approvals.iter().cloned());
         }
         all.extend(self.preview_approvals.iter().cloned());
@@ -1335,7 +1567,8 @@ impl Thread {
     }
 
     fn approve(&mut self, approval: &str, answer: Answer) {
-        if approval == ACCESS {
+        let access = self.asking.as_ref().map(|(id, _)| format!("access-{id}"));
+        if access.as_deref() == Some(approval) {
             return self.answer(answer.allows());
         }
         if self
@@ -1344,6 +1577,10 @@ impl Thread {
             .any(|asked| asked.id == approval)
         {
             self.preview_approvals.retain(|asked| asked.id != approval);
+            return;
+        }
+        if self.follows() {
+            self.post(Control::Answer { approval: approval.into(), answer });
             return;
         }
         let Some(run) = &mut self.run else { return };
@@ -1433,7 +1670,7 @@ impl Thread {
                 };
                 self.account = Some((harness, Signed::Signing(Box::new(signing))));
             }
-            "access" => self.asking = Some(demo_asking()),
+            "access" => self.asking = Some((Uuid::new_v4(), demo_asking())),
             "approval" => {
                 self.preview_approvals
                     .retain(|a| a.id != "preview-approval-1");
@@ -1451,7 +1688,7 @@ impl Thread {
             "all" => {
                 self.error = Some(demo_error());
                 self.account = Some((harness, Signed::Out(demo_methods())));
-                self.asking = Some(demo_asking());
+                self.asking = Some((Uuid::new_v4(), demo_asking()));
                 self.preview_approvals = vec![demo_approval()];
                 self.tasks.retain(|t| t.id != "preview-task-1");
                 self.tasks.push(demo_task());
@@ -1475,6 +1712,13 @@ impl Thread {
     // === END TEMP ===
 
     pub fn working(&self) -> bool {
+        if !self.queued.is_empty() {
+            return true;
+        }
+        if self.follows() {
+            return self.active_turn()
+                || self.tasks.iter().any(|t| t.status == TaskStatus::Running);
+        }
         let running = |task: &TaskView| task.status == TaskStatus::Running;
         self.run
             .as_ref()
@@ -1550,6 +1794,11 @@ impl Thread {
     }
 
     fn poll_run(&mut self) -> bool {
+        self.poll_outbox();
+        if self.v3 && !self.embedded && self.run.is_none() {
+            self.run = self.threads.lock().unwrap().claim(self.id);
+        }
+        self.away = self.local_session && self.run.is_none() && Supervisor::busy(self.id);
         let Some(run) = &mut self.run else { return false };
         let finished = run.listen();
         let mut lines = Vec::new();
@@ -1559,8 +1808,9 @@ impl Thread {
                 Ran::Event(event) => match *event {
                     Event::Line(line) => {
                         let sent = matches!(line.body, Body::Start { from: None, .. });
-                        if sent && !self.sending.is_empty() {
-                            self.sending.remove(0);
+                        if let Some(i) = self.sending.iter().position(|row| sent && !row.posting) {
+                            self.sending.remove(i);
+                            self.followed = line.body.turn();
                         }
                         let ended = |writing: &Writing| match &line.body {
                             Body::End { turn, .. } => *turn == writing.turn,
@@ -1584,7 +1834,13 @@ impl Thread {
             self.run = None;
             self.writing = None;
             self.error = result.err().or(self.error.take());
-            let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
+            let mut unsent = Vec::new();
+            self.sending.retain(|row| {
+                if !row.posting {
+                    unsent.push(row.view.prompt.clone());
+                }
+                row.posting
+            });
             if !unsent.is_empty() && self.draft().is_empty() {
                 self.write(&unsent.join("\n\n"));
             }
@@ -1630,7 +1886,10 @@ impl Thread {
         if let Some(ended) = &view.ended {
             return State::Ended(ended.outcome);
         }
-        let here = view.by == self.me && view.device == self.device;
+        if self.queued.contains(&view.id) {
+            return State::Queued;
+        }
+        let here = !self.follows() && view.by == self.me && view.device == self.device;
         let taken = view.delivered.is_some() || view.from_task;
         let mine = self
             .run
@@ -1739,6 +1998,7 @@ enum Host {
     /// No session yet: whoever sends first begins it.
     Nobody,
     Here,
+    Remote(Uuid),
     Elsewhere {
         by: String,
         device: String,
@@ -1761,6 +2021,7 @@ fn message(text: &str) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Sending,
+    Queued,
     Sent,
     Running,
     /// Never ended, and nothing is heard from it.

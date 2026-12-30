@@ -259,7 +259,7 @@ impl Thread {
             if focused && !completing && !composing {
                 let pressed =
                     |key: Key| ui.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
-                let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
+                let running = self.active_turn();
                 let mut took = None;
                 if pressed(Key::Escape) && self.keying.is_some() {
                     self.keying = None;
@@ -514,6 +514,11 @@ impl Thread {
                         y = rect.bottom() + TURN_GAP;
                     } else if self.rows.is_empty() {
                         let hint = match (self.lockbook(), self.keyless) {
+                            (false, _) if self.v3 => {
+                                "Start a session on this device. You can send messages and \
+                                 answer permission requests from any device on your Lockbook \
+                                 account."
+                            }
                             (false, _) => {
                                 "Send a message to start a session on this device. Anyone \
                                      with the thread can follow it, and fork it to continue on \
@@ -577,10 +582,12 @@ impl Thread {
                             None => &mut self.rows[at],
                         };
                         let id = row.view.id;
-                        let mine = row.view.by == self.me && row.view.device == self.device;
-                        let queued = busy
-                            && state == State::Sent
-                            && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
+                        let mine =
+                            row.view.by == self.me && (self.v3 || row.view.device == self.device);
+                        let queued = state == State::Queued
+                            || (busy
+                                && state == State::Sent
+                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id)));
                         let cx = Turn {
                             t,
                             lay,
@@ -908,7 +915,7 @@ impl Thread {
             _ => format!("{} running", counts.join(" and ")),
         };
         let ids: Vec<String> = running.iter().map(|task| task.id.clone()).collect();
-        let can_stop = self.run.is_some();
+        let can_stop = self.run.is_some() || self.follows();
         let room = if can_stop { TOOLBAR } else { 0.0 };
         spinner(ui, t, pos2(row.left() + 7.0, row.center().y));
         let label = GlyphonLabel::new(&text, t.neutral_fg_secondary())
@@ -1382,12 +1389,19 @@ impl Thread {
             let signing = self
                 .signing_hint()
                 .map(|hint| format!("{hint} (Esc to go back)"));
+            let target = self
+                .buffer
+                .session()
+                .filter(|_| self.remote())
+                .map(|s| format!("Message {}", s.device));
             let hint = match (keying, self.keying) {
                 (true, Some(kind)) => {
                     format!("Paste your {} API key (Esc to go back)", kind.title())
                 }
                 (true, None) => "Paste your Anthropic or OpenAI API key".to_string(),
-                (false, _) => signing.unwrap_or_else(|| "Message this thread".to_string()),
+                (false, _) => target
+                    .or(signing)
+                    .unwrap_or_else(|| "Message this thread".to_string()),
             };
             let hint = ui.painter().layout_no_wrap(
                 hint,
@@ -1410,9 +1424,10 @@ impl Thread {
         let send_rect =
             Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.center().y - TOOLBAR / 2.0), side);
         let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
-        let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
+        let running = self.active_turn();
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
+        let remote = self.remote();
         let signing = self.signing_hint().is_some();
         let can_send = typed
             && self.editing.is_none()
@@ -1438,6 +1453,7 @@ impl Thread {
         let tip = match (self.editing.is_some(), lockbook || dir.is_some(), running) {
             (true, _, _) => "Finish editing the message first".to_string(),
             (false, false, _) => "Choose a folder for turns to run in first".to_string(),
+            (false, true, true) if remote || self.local_session => "Queue after this turn".into(),
             (false, true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
                 "Queue this: it's taken up when this turn ends".to_string()
             }
@@ -1497,8 +1513,9 @@ impl Thread {
                 (label, Some(format!("{DOWNLOAD}{}", harness.id())))
             }))
             .collect();
-        let choosing =
-            self.forking.is_none() && harnesses.iter().any(|(_, value)| *value != agent.pref());
+        let choosing = !remote
+            && self.forking.is_none()
+            && harnesses.iter().any(|(_, value)| *value != agent.pref());
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let unkeyed: Vec<Kind> = Kind::ALL
             .into_iter()
@@ -1642,6 +1659,7 @@ impl Thread {
             .iter()
             .find(|(_, value)| value.as_deref() == model.as_deref())
             .map(|(name, _)| name.as_str())
+            .or(model.as_deref())
             .unwrap_or("Default");
         let permission_label = permissions
             .0
@@ -1708,8 +1726,22 @@ impl Thread {
                     let authorization_label =
                         if lockbook { "Lockbook permissions" } else { permission_label };
                     let folder_label = folder.as_deref().unwrap_or("Choose folder");
+                    let room = pickers.width() - model_width - Space::Sm.pts() - 2.0 * SETTINGS_PAD;
+                    let show_folder = !lockbook
+                        && (!remote
+                            || text_width(authorization_label) + text_width(folder_label) + 46.0
+                                <= room);
+                    let authorization_label = if remote && text_width(authorization_label) > room {
+                        match prefs.permission.as_deref() {
+                            None => "Permissions",
+                            Some("bypassPermissions") => "Bypass",
+                            _ => authorization_label,
+                        }
+                    } else {
+                        authorization_label
+                    };
                     let authorization_width = text_width(authorization_label)
-                        + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
+                        + if show_folder { text_width(folder_label) + 46.0 } else { 0.0 }
                         + 2.0 * SETTINGS_PAD;
                     let content_width = model_width + Space::Sm.pts() + authorization_width;
                     let (pickers, _) = ui.allocate_exact_size(
@@ -1777,7 +1809,7 @@ impl Thread {
                         phosphor_font_id(14.0),
                         t.neutral_fg_secondary(),
                     );
-                    if !lockbook {
+                    if show_folder {
                         ui.painter().galley(
                             pos2(
                                 folder_rect.left(),
@@ -1800,7 +1832,7 @@ impl Thread {
                     let approval_rect = Rect::from_min_max(
                         authorization_rect.min,
                         pos2(
-                            if lockbook {
+                            if !show_folder {
                                 authorization_rect.right()
                             } else {
                                 folder_rect.left() - 19.0
@@ -1815,7 +1847,7 @@ impl Thread {
                         approval_rect,
                         true,
                     );
-                    if !lockbook {
+                    if show_folder {
                         toolbar_label(
                             ui,
                             "in",
@@ -2380,7 +2412,7 @@ impl Turn<'_> {
             true => self.notice(ui, view, y),
             false => self.message(ui, view, &mut row.prompt, y, areas, edit),
         };
-        if matches!(self.state, State::Sent | State::Sending) {
+        if matches!(self.state, State::Queued | State::Sent | State::Sending) {
             return y - Space::Sm.pts();
         }
 
@@ -2408,7 +2440,7 @@ impl Turn<'_> {
             ms => duration(ms),
         };
         let label = match (self.state, &view.ended) {
-            (State::Running | State::Sent | State::Sending, _) => {
+            (State::Running | State::Queued | State::Sent | State::Sending, _) => {
                 format!("Working for {}", took(self.now))
             }
             (State::Quiet, _) => format!("No word since {}", clock(view.last_activity)),
@@ -2678,7 +2710,7 @@ impl Turn<'_> {
 
         let untouched = view.steps.is_empty() && view.answer.is_empty();
         let status = match (self.state, view.delivered) {
-            (State::Sent, _) if self.queued => Some("Queued"),
+            (State::Queued | State::Sent, _) if self.queued => Some("Queued"),
             (State::Ended(Outcome::Failed | Outcome::Stopped | Outcome::Lost), None)
                 if untouched =>
             {
@@ -2708,7 +2740,8 @@ impl Turn<'_> {
                 ),
                 (true, "Remove", "Take this message back", Ask::Unsend(view.id)),
             ];
-            let held = self.queued && self.agent != Agent::Runs(Harness::Codex);
+            let held = self.state == State::Queued
+                || (self.queued && self.agent != Agent::Runs(Harness::Codex));
             let actions_width: f32 = asks
                 .iter()
                 .filter(|(show, ..)| held && *show)

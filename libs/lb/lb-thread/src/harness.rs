@@ -37,33 +37,7 @@ impl Harness {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub struct Model {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub efforts: Vec<String>,
-    pub effort: Option<String>,
-    pub service_tiers: Vec<ServiceTier>,
-    pub default: bool,
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct ServiceTier {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct Approval {
-    pub id: String,
-    pub call: String,
-    pub asks: String,
-    /// Raw shell command when the approval is for executing one, for syntax highlighting.
-    pub command: Option<String>,
-    pub reason: Option<String>,
-    pub wider: Option<String>,
-}
+pub use lb_rs::model::thread::{Approval, Model, ServiceTier};
 
 pub(crate) struct Picture {
     pub media: &'static str,

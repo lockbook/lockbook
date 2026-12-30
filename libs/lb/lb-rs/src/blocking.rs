@@ -101,6 +101,11 @@ impl Lb {
         self.block_on(async { self.lb.begin_tx().await.end() });
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.rt.spawn(work);
+    }
+
     pub fn create_account(
         &self, username: &str, api_url: &str, welcome_doc: bool,
     ) -> LbResult<Account> {
@@ -156,7 +161,11 @@ impl Lb {
     }
 
     pub fn append_to_thread(&self, id: Uuid, lines: &[crate::model::thread::Line]) -> LbResult<()> {
-        self.block_on(self.lb.append_to_thread(id, lines))
+        self.block_on(self.lb.append_to_thread(id, lines, None))
+    }
+
+    pub fn is_own_v3_thread(&self, id: Uuid) -> LbResult<bool> {
+        self.block_on(self.lb.is_own_v3_thread(id))
     }
 
     pub fn on_presence(&self, wake: Wake) {
