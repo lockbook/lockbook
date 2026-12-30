@@ -1,8 +1,8 @@
 //! Step 3 (Create-only experiment) — Choose a look (Layout 4c).
 //!
 //! Centered column on `t.neutral_bg()`:
-//! - Live Markdown preview rendered via `MdLabel` inside `plate_content_shadow`
-//!   using true `t.neutral_bg()` (never a raised surface) and `overlay_shadow(t)`.
+//! - Live Markdown preview rendered via `MdLabel` inside `overlay_frame(t)`
+//!   filled with true `t.neutral_bg()` (never a raised surface).
 //! - Two focusable rows (`Accent` swatches and `Font` pills): `Tab`/`⇧Tab` and
 //!   `↑`/`↓` switch rows; `←`/`→` cycle the active row.
 //! - `Back (Esc)` + `Continue (↩)` with no loading spinner.
@@ -20,8 +20,8 @@ use workspace_rs::widgets::GlyphonLabel;
 
 use crate::components::{
     ACCENTS, HOVER, PRESS, Radius, STROKE_HAIRLINE, SheetFooterOpts, Space, Spacer, Theme,
-    TypeRole, control_height, overlay_shadow, plate_content_shadow, sense_click, sheet_footer,
-    shortcut_enter, ui_width, with_pad_fit,
+    TypeRole, control_height, overlay_frame, sense_click, sheet_footer, shortcut_enter, ui_width,
+    with_pad_fit,
 };
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardStep};
@@ -158,22 +158,19 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         );
         ui.add(Spacer::new(Space::Lg));
 
-        // Live Markdown specimen card: true neutral_bg() on neutral_bg() with overlay_shadow.
+        // Live Markdown specimen card: true neutral_bg() on neutral_bg(), lifted by overlay_frame.
         let card_w = ui_width(ui).max(1.0);
-        plate_content_shadow(
-            ui,
-            t.neutral_bg(),
-            overlay_shadow(t),
-            Radius::Surface.corner(),
-            |ui| {
+        overlay_frame(t)
+            .fill(t.neutral_bg())
+            .corner_radius(Radius::Surface.corner())
+            .show(ui, |ui| {
                 ui.set_width(card_w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 with_pad_fit(ui, Space::Lg, |ui| {
                     ui.set_min_height(specimen_slot_h);
                     paint_specimen(app, ui);
                 });
-            },
-        );
+            });
 
         ui.add(Spacer::new(Space::Lg));
 

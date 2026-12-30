@@ -1373,8 +1373,8 @@ fn menu_frame(t: &Theme) -> Frame {
         STROKE_HAIRLINE,
         if t.light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(24) },
     );
-    crate::style::chrome::canvas_overlay_frame(t, Space::Xxs)
+    let frame = crate::style::chrome::canvas_overlay_frame(t, Space::Xxs)
         .inner_margin(Margin::symmetric(pad, pad))
-        .shadow(shadow)
-        .stroke(inner_stroke)
+        .shadow(shadow);
+    if t.neutral_bg() == Color32::BLACK { frame } else { frame.stroke(inner_stroke) }
 }

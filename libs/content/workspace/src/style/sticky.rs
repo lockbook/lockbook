@@ -6,7 +6,7 @@ use egui::{Id, Rect, Response, Sense, Ui, pos2, vec2};
 use lb_rs::Uuid;
 
 use crate::file_cache::FilesExt;
-use crate::style::chrome::{file_row_icon, phosphor, pin_shadow};
+use crate::style::chrome::{file_row_icon, own_fill_frame, phosphor};
 use crate::style::color::Theme;
 use crate::style::file_row::FileRow;
 
@@ -182,11 +182,10 @@ pub fn paint_sticky_viewport(
             continue;
         }
         let elevated = s.elevated();
-        // Workspace paper + pin_shadow. Opaque fill so inflow rows can't
-        // show through; same `neutral_bg` as the editor canvas.
+        // Opaque fill so inflow rows can't show through.
         if elevated {
-            let shadow = pin_shadow(t);
-            let extra = shadow.offset[1] as f32 + shadow.blur as f32;
+            let frame = own_fill_frame(t, t.neutral_bg_secondary());
+            let extra = frame.shadow.offset[1] as f32 + frame.shadow.blur as f32;
             let shadow_clip = Rect::from_min_max(
                 clip.min,
                 pos2(clip.max.x, (clip.max.y + extra).min(view_clip.max.y)),
@@ -197,11 +196,9 @@ pub fn paint_sticky_viewport(
             } else {
                 egui::CornerRadius::ZERO
             };
-            let painter = ui.painter().with_clip_rect(shadow_clip);
-            painter.add(shadow.as_shape(full, corners));
             ui.painter()
-                .with_clip_rect(clip)
-                .rect_filled(full, corners, t.neutral_bg_secondary());
+                .with_clip_rect(shadow_clip)
+                .add(frame.corner_radius(corners).paint(full));
         }
         // Elevated pin owns the full plate for hits; wash is 1 px inset in FileRow.
         let hit = full;

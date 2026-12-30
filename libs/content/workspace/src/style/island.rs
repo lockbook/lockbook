@@ -4,7 +4,7 @@
 
 use egui::{Align, Color32, Layout, Rect, Ui};
 
-use crate::style::chrome::{Radius, control_height, overlay_shadow};
+use crate::style::chrome::{Radius, control_height, overlay_frame};
 use crate::style::color::{Theme, ThemeExt};
 use crate::style::layout::place_at;
 use crate::style::space::Space;
@@ -33,7 +33,7 @@ pub fn fill(t: &Theme) -> Color32 {
 pub fn island<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = ui.ctx().get_lb_theme();
     let radius = Radius::Control.corner();
-    ui.painter().add(overlay_shadow(&t).as_shape(rect, radius));
-    ui.painter().rect_filled(rect, radius, fill(&t));
+    let plate = overlay_frame(&t).fill(fill(&t)).corner_radius(radius);
+    ui.painter().add(plate.paint(rect));
     place_at(ui, rect.shrink(pad()), Layout::left_to_right(Align::Center), add).0
 }

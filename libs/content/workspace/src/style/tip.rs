@@ -12,7 +12,7 @@
 //! Anchored to the host control; a card the pointer can reach opens beside
 //! where the pointer rested instead. Canvas plate + hairline.
 
-use egui::{Align2, Area, Context, Frame, Id, Margin, Order, Pos2, Rect, Response, Ui, Vec2, vec2};
+use egui::{Align2, Area, Context, Id, Margin, Order, Pos2, Rect, Response, Ui, Vec2, vec2};
 
 use super::chrome::{Radius, TIP_CHAIN_DWELL_SECS, TIP_CHAIN_GRACE_SECS};
 use super::color::ThemeExt;
@@ -376,12 +376,11 @@ fn show_area(
         .default_size(vec2(0.0, 0.0))
         .fade_in(false)
         .show(ctx, |ui| {
-            let shadow = crate::style::overlay_shadow(&t);
+            let frame = crate::style::overlay_frame(&t);
             // the area clips to `side`; only the shadow may cross it
-            ui.set_clip_rect((side + shadow.margin()).intersect(screen));
-            Frame::new()
+            ui.set_clip_rect((side + frame.shadow.margin()).intersect(screen));
+            frame
                 .fill(t.neutral_bg())
-                .shadow(shadow)
                 .corner_radius(Radius::Control.corner())
                 .inner_margin(margin)
                 .show(ui, |ui| {
@@ -631,7 +630,10 @@ mod tests {
             out = Some(frame_out);
         }
         let card = ctx.memory(|m| m.area_rect(card)).unwrap();
-        let shadow = card + crate::style::overlay_shadow(&ctx.get_lb_theme()).margin();
+        let shadow = card
+            + crate::style::overlay_frame(&ctx.get_lb_theme())
+                .shadow
+                .margin();
         let shapes = out.unwrap().shapes;
         assert!(!shapes.is_empty());
         for s in shapes {

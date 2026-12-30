@@ -121,19 +121,15 @@ fn page_account_phrase(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         .and_then(|r| r.workspace.core.export_account_phrase().ok());
     let phrase = phrase.as_deref().unwrap_or("Preparing phrase…");
     // Elevated plate + pad — natural height, no tight form_group squeeze.
-    crate::components::plate_content_shadow(
-        ui,
-        t.neutral_bg_secondary(),
-        crate::components::pin_shadow(t),
-        Radius::Control.corner(),
-        |ui| {
+    crate::components::own_fill_frame(t, t.neutral_bg_secondary())
+        .corner_radius(Radius::Control.corner())
+        .show(ui, |ui| {
             ui.set_width(ui_width(ui));
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             crate::components::with_pad_fit(ui, Space::Md, |ui| {
                 ui.label(TypeRole::Mono.rich(phrase).color(t.neutral_fg()));
             });
-        },
-    );
+        });
 
     ui.add(Spacer::new(Space::Md));
     let foot = sheet_footer(

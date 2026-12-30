@@ -133,13 +133,10 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                 ui.allocate_exact_size(vec2(settings_w, settings_h), Sense::hover());
             readout.plate = plate_rect;
 
-            crate::components::paint_plate_shadow(
-                ui,
-                plate_rect,
-                Radius::Surface.corner(),
-                t.neutral_bg_secondary(),
-                crate::components::overlay_shadow(t),
-            );
+            let plate = crate::components::overlay_frame(t)
+                .fill(t.neutral_bg_secondary())
+                .corner_radius(Radius::Surface.corner());
+            ui.painter().add(plate.paint(plate_rect));
 
             let header_h = header_band_h().min(settings_h * 0.45).max(1.0);
             let header_rect = Rect::from_min_size(plate_rect.min, vec2(settings_w, header_h));
@@ -687,12 +684,9 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
             // Elevated surface + Outside hairline. Natural height (newlines);
             // horizontal scroll for long lines — outer settings body scrolls
             // vertically (no nested vertical / fixed 320 box that overflowed).
-            crate::components::plate_content_shadow(
-                ui,
-                t.neutral_bg_secondary(),
-                crate::components::pin_shadow(t),
-                Radius::Control.corner(),
-                |ui| {
+            crate::components::own_fill_frame(t, t.neutral_bg_secondary())
+                .corner_radius(Radius::Control.corner())
+                .show(ui, |ui| {
                     ui.set_width(ui_width(ui).max(1.0));
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     crate::components::with_pad_fit(ui, Space::Sm, |ui| {
@@ -708,8 +702,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
                                 );
                             });
                     });
-                },
-            );
+                });
         }
     }
 }

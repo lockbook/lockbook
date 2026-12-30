@@ -834,8 +834,8 @@ impl MdEdit {
         let card = card_rect.translate(offset);
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(crate::style::DRAG_OPACITY);
-        painter.add(crate::style::overlay_shadow(&theme).as_shape(card, card_corner));
-        painter.rect_filled(card, card_corner, fill);
+        let frame = crate::style::overlay_frame(&theme).fill(fill);
+        painter.add(frame.corner_radius(card_corner).paint(card));
 
         // Re-draw the span translated.
         let section = drag.section_range;
