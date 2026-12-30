@@ -15,6 +15,7 @@ mod fork;
 mod harness;
 mod host;
 mod process;
+pub mod remote;
 pub mod render;
 mod session;
 mod signin;
@@ -105,6 +106,7 @@ pub struct Options {
     pub sessions: PathBuf,
     pub serve: Option<Serve>,
     pub hold: Duration,
+    pub remote: bool,
 }
 
 pub const TOOLS: &str = "lockbook";
@@ -200,6 +202,7 @@ impl Options {
             sessions: claude::sessions(),
             serve: None,
             hold: HOLD,
+            remote: false,
         }
     }
 }
@@ -310,7 +313,7 @@ pub(crate) async fn append<S: Server, D: LocalDocuments>(
 pub(crate) async fn append_lines<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, lines: &[Line],
 ) -> Result<(), Error> {
-    Ok(lb.append_to_thread(thread, lines).await?)
+    Ok(lb.append_to_thread(thread, lines, None).await?)
 }
 
 /// Syncs until the server has this device's version of the thread.
@@ -366,6 +369,19 @@ pub fn embeds(prompt: &str) -> Vec<&str> {
         rest = &rest[open + 2 + close..];
     }
     links
+}
+
+pub(crate) fn media(link: &str) -> Option<&'static str> {
+    if link.contains("://") {
+        return None;
+    }
+    match link.rsplit('.').next()?.to_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
 }
 
 pub struct Me {

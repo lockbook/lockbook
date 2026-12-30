@@ -174,7 +174,7 @@ async fn lines_from_two_offline_devices_all_survive() {
     for n in 0..5 {
         for (lb, device) in [(&laptop, "laptop"), (&phone, "phone")] {
             let line = grant(device, &format!("/{device}/{n}"));
-            lb.append_to_thread(id, &[line]).await.unwrap();
+            lb.append_to_thread(id, &[line], None).await.unwrap();
         }
     }
     for lb in [&laptop, &phone, &laptop] {
@@ -225,14 +225,14 @@ async fn a_guest_cannot_write_as_the_owner() {
     let id = owner.create_at_path("pair.thread").await.unwrap().id;
     let real = grant("laptop", "/mine");
     owner
-        .append_to_thread(id, std::slice::from_ref(&real))
+        .append_to_thread(id, std::slice::from_ref(&real), None)
         .await
         .unwrap();
     owner.sync().await.unwrap();
     let guest = share(&owner, id).await;
     let forged = grant("laptop", "/secret");
     guest
-        .append_to_thread(id, std::slice::from_ref(&forged))
+        .append_to_thread(id, std::slice::from_ref(&forged), None)
         .await
         .unwrap();
     guest.sync().await.unwrap();
@@ -283,7 +283,7 @@ async fn a_thread_was_last_modified_when_its_last_line_was_written() {
     laptop.sync().await.unwrap();
     sleep(Duration::from_millis(20)).await;
     laptop
-        .append_to_thread(older.id, &[grant("laptop", "/x")])
+        .append_to_thread(older.id, &[grant("laptop", "/x")], None)
         .await
         .unwrap();
     laptop.sync().await.unwrap();

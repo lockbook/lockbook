@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use egui::pos2;
-use lb_rs::model::thread::{Body, Detail, Item, Line, TaskKind};
+use lb_rs::model::thread::{Body, Detail, Item, Line, ServiceTier, TaskKind};
 
 use super::*;
 use crate::tab::{ContentState, TabContent};
@@ -606,6 +606,131 @@ fn thread_pickers_cover_the_native_caret_and_take_taps_over_the_draft() {
 }
 
 #[test]
+fn a_remote_session_with_the_same_device_name_keeps_its_queue_and_settings() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    let me = Me { by: a.me.clone(), device: a.device.clone() };
+    let session = me.line(Body::Session {
+        harness: "codex".into(),
+        native: "on the laptop".into(),
+        cwd: DIR.into(),
+    });
+    let first = Uuid::new_v4();
+    let start = Body::Start {
+        turn: first,
+        prompt: "begin".into(),
+        checkout: None,
+        model: None,
+        effort: None,
+        service_tier: None,
+        permission: Some("read-only".into()),
+        from: None,
+    };
+    let model = |id: &str| Model {
+        id: id.into(),
+        name: id.into(),
+        description: None,
+        efforts: Vec::new(),
+        effort: None,
+        service_tiers: vec![ServiceTier { id: "priority".into(), name: "Fast".into() }],
+        default: false,
+    };
+    let models = vec![model("chosen")];
+    let queued = me.line(Body::Control {
+        action: Control::Send {
+            session: session.id,
+            prompt: "keep going".into(),
+            model: Some("chosen".into()),
+            effort: Some("high".into()),
+            service_tier: Some("priority".into()),
+            permission: Some("read-only".into()),
+            replace: None,
+            grant: None,
+        },
+    });
+    let (id, turn) = (session.id, queued.id);
+    a.v3 = true;
+    a.take(vec![
+        session,
+        me.line(Body::Control { action: Control::Models { models: models.clone() } }),
+        me.line(start),
+        me.line(Body::End { turn: first, outcome: Outcome::Done, detail: None }),
+        queued,
+    ]);
+    assert_eq!(a.host(), Host::Remote(id));
+    assert!(a.run.is_none());
+    assert_eq!(a.codex_models, models);
+    assert!(a.state(&a.rows[1].view, 0) == State::Queued);
+    assert_eq!(a.settings().model.as_deref(), Some("chosen"));
+    assert_eq!(a.settings().effort.as_deref(), Some("high"));
+    assert_eq!(a.settings().service_tier.as_deref(), Some("priority"));
+    assert_eq!(a.settings().permission.as_deref(), Some("read-only"));
+    a.set_prefs(ThreadPrefs { model: Some("picked".into()), ..a.settings() });
+    a.take(vec![me.line(ask(turn, "keep going")), me.line(Body::Delivered { turn })]);
+    assert_eq!(a.rows.len(), 2);
+    assert!(a.state(&a.rows[1].view, 0) == State::Running);
+    assert_eq!(a.settings().model.as_deref(), Some("picked"));
+    a.take(vec![me.line(Body::End { turn, outcome: Outcome::Done, detail: None })]);
+    assert!(all_ended(a, 2));
+    a.take(vec![me.line(ask(Uuid::new_v4(), "from the laptop"))]);
+    assert!(a.settings().model.is_none());
+}
+
+#[test]
+fn a_tab_follows_the_run_another_window_hosts() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    let me = Me { by: a.me.clone(), device: a.device.clone() };
+    let session = me.line(Body::Session {
+        harness: "codex".into(),
+        native: "in the other window".into(),
+        cwd: DIR.into(),
+    });
+    let turn = Uuid::new_v4();
+    let asked = Approval {
+        id: "token".into(),
+        call: String::new(),
+        asks: "run `make`".into(),
+        command: Some("make".into()),
+        reason: None,
+        wider: None,
+    };
+    let pending = Control::Approvals { turn: Some(turn), pending: vec![asked.clone()] };
+    (a.v3, a.local_session) = (true, true);
+    a.take(vec![
+        session,
+        me.line(ask(turn, "build it")),
+        me.line(Body::Delivered { turn }),
+        me.line(Body::Control { action: pending }),
+    ]);
+    assert_eq!(a.host(), Host::Here);
+    a.poll_run();
+    assert!(!a.active_turn() && a.approvals().is_empty());
+
+    let ((commands, _taken), (_ran, rx)) = (unbounded_channel(), channel());
+    let other = Run {
+        commands,
+        rx,
+        open: HashSet::from([turn]),
+        hosting: None,
+        heard: Vec::new(),
+        approvals: Vec::new(),
+        done: false,
+    };
+    Supervisor::track(id, &other);
+    a.poll_run();
+    assert!(a.active_turn() && a.working());
+    assert_eq!(a.approvals(), [asked]);
+    let now = chrono::Local::now().timestamp_millis();
+    a.take(vec![me.line(Body::Delivered { turn })]);
+    assert!(a.state(&a.rows[0].view, now) == State::Running);
+
+    drop(other);
+    a.poll_run();
+    assert!(!a.active_turn() && a.approvals().is_empty());
+}
+
+#[test]
 fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     let now = chrono::Local::now().timestamp_millis();
     let (mut lines, underway) = sample(now);
@@ -897,11 +1022,15 @@ fn access_the_agent_asks_for_is_the_users_to_give() {
         Asking { path: "/elsewhere/".into(), reason: "to compare the plans".into(), write: false };
     open(&mut t, "running.thread", asking(&me, &me, true, false));
     t.frame();
-    assert_eq!(thread(&mut t).asking, Some(asked.clone()), "asked while the turn runs");
+    assert_eq!(
+        thread(&mut t).asking.as_ref().map(|(_, a)| a),
+        Some(&asked),
+        "asked while the turn runs"
+    );
 
     open(&mut t, "asked.thread", asking(&me, &me, true, true));
     t.frame();
-    assert_eq!(thread(&mut t).asking, Some(asked));
+    assert_eq!(thread(&mut t).asking.as_ref().map(|(_, a)| a), Some(&asked));
     let shown = thread(&mut t).approvals()[0].clone();
     assert_eq!(shown.asks, "read /elsewhere/");
     assert_eq!(shown.reason.as_deref(), Some("to compare the plans"));
@@ -1792,7 +1921,7 @@ fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
     assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
 
     agy_turn(&mut t, "lockbook:request_access:/plan.md");
-    assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
+    assert_eq!(thread(&mut t).asking.as_ref().unwrap().1.path, "/plan.md");
     thread(&mut t).answer(true);
     until(&mut t, "grant accepted", |a| all_ended(a, 6));
     assert_eq!(agy_turn(&mut t, "lockbook:read:/plan.md"), "lockbook said: launch on Tuesday");
