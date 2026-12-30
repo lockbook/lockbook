@@ -149,6 +149,11 @@ impl LinkResolver for FileCacheLinkResolver {
                         "This file was deleted or isn't shared with you.",
                         "Ask the owner to share it or remove the link.",
                     )
+                } else if url.starts_with('/') {
+                    Why::new(
+                        "No file is at this path in Lockbook.",
+                        "A link to a file on a computer starts with **file://**.",
+                    )
                 } else {
                     let path = split_fragment(url).0;
                     not_found(&*files, note, &format!("No file you can see is at **{path}**."))
@@ -446,7 +451,19 @@ mod tests {
                 false,
             ),
             ("mailto:a@b.c", "normal".into(), false),
+            (
+                "/Users/alice/a.txt",
+                format!(
+                    "broken: {}",
+                    line2(
+                        "No file is at this path in Lockbook.",
+                        "A link to a file on a computer starts with **file://**."
+                    )
+                ),
+                false,
+            ),
             ("smb://server/a.txt", format!("broken: {ELSEWHERE}"), false),
+            ("//server/a.txt", format!("broken: {ELSEWHERE}"), false),
             (
                 "missing.md",
                 format!(

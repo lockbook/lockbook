@@ -15,9 +15,10 @@ use crate::tab::{ExtendedOutput as _, LinkSheet};
 const HAS_FILE_MANAGER: bool =
     cfg!(not(any(target_os = "ios", target_os = "android", target_family = "wasm")));
 
-/// The file on a computer `url` names by its full path: `/…`, `C:\…`, or
-/// `file:///…`. None for one on another machine (`//server/…`,
-/// `file://server/…`): only looking for it would contact the server named.
+/// The file on this computer `url` names: `file:///…`, or `C:\…`, which no
+/// Lockbook path looks like. A path from `/` is Lockbook's. None for a file on
+/// another machine (`file://server/…`): only looking for it would contact the
+/// server named.
 pub fn local_path(url: &str) -> Option<LocalPath> {
     /// `host.rs:42`, `host.rs:42:7`, `host.rs:42-50`, `host.rs#L42`, `plan.md#goals`
     static PLACE: LazyLock<Regex> =
@@ -28,7 +29,8 @@ pub fn local_path(url: &str) -> Option<LocalPath> {
             Some(rest) => rest.strip_prefix("localhost").unwrap_or(rest),
             None => rest,
         },
-        None => url,
+        None if has_drive(url) => url,
+        None => return None,
     };
     let read = |path: &str| {
         let path = decode(path).map_or(path.into(), |p| p.into_owned());
@@ -53,9 +55,9 @@ pub struct LocalPath {
     pub file: String,
 }
 
-/// Whether `url` is written as only a computer's files are: `file:`, a drive,
-/// or a shared folder's scheme. A path from `/` may be Lockbook's.
-pub fn computer_only(url: &str) -> bool {
+/// Whether `url` names a file on a computer, this one or another: by `file:`, a
+/// drive, or a shared folder's scheme.
+pub fn on_a_computer(url: &str) -> bool {
     strip_file_scheme(url).is_some_and(|rest| rest.starts_with('/'))
         || has_drive(url)
         || network_share(url)
@@ -93,7 +95,8 @@ pub fn on_another_computer(url: &str) -> bool {
 
 pub const ELSEWHERE: &str = "This path is on another computer, which Lockbook won't contact.\nIf you trust it, open it from your file manager.";
 
-const NOT_HERE: &str = "No file is at this path, in Lockbook or on this computer.\nCheck the spelling. It may be on another computer.";
+const NOT_HERE: &str =
+    "No file is at this path on this computer.\nCheck the spelling. It may be on another computer.";
 
 /// Why nothing at `path` can be looked for or shown, on a phone or where the
 /// app's sandbox keeps it from the computer's files. A Flatpak could be let
@@ -113,7 +116,7 @@ fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
     });
 
     if !HAS_FILE_MANAGER {
-        return Some("No file is at this path in Lockbook.\nIt may be on a computer.");
+        return Some("This file is on a computer.\nOpen the link there to find it.");
     }
     if *FLATPAK {
         return Some(
@@ -296,11 +299,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_paths_name_files_on_a_computer() {
+    fn file_urls_and_drives_name_files_on_a_computer() {
         for (url, path) in [
-            ("/Users/me/a.txt", "/Users/me/a.txt"),
-            ("/Users/me/my%20shot.png", "/Users/me/my shot.png"),
             ("file:///Users/me/a.txt", "/Users/me/a.txt"),
+            ("file:///Users/me/my%20shot.png", "/Users/me/my shot.png"),
             ("FILE://localhost/Users/me/a.txt", "/Users/me/a.txt"),
             ("file:/Users/me/a.txt", "/Users/me/a.txt"),
             (r"C:\me\a.txt", r"C:\me\a.txt"),
@@ -345,9 +347,17 @@ mod tests {
 
     #[test]
     fn other_links_are_not_local() {
-        for url in
-            ["a.txt", "../a.txt", "~/a.txt", "#a", "", "file:a.txt", "https://a.b/c", "[[/a.png]]"]
-        {
+        for url in [
+            "/Users/me/a.txt",
+            "a.txt",
+            "../a.txt",
+            "~/a.txt",
+            "#a",
+            "",
+            "file:a.txt",
+            "https://a.b/c",
+            "[[/a.png]]",
+        ] {
             assert_eq!(local_path(url), None, "{url}");
             assert!(!on_another_computer(url), "{url}");
         }
@@ -363,7 +373,7 @@ mod tests {
             ("C:/%3A$i30%3A$bitmap", vec![]),
             ("C:/me/a.txt:hidden:42", vec![]),
             ("C:/me/a.txt\" /root,", vec![]),
-            ("/me/a.txt", vec![]),
+            ("file:///me/a.txt", vec![]),
         ] {
             let path = local_path(url).unwrap();
             assert_eq!(names(&path, true).collect::<Vec<_>>(), looked_for, "{url}");
@@ -399,7 +409,7 @@ mod tests {
             ("other/host.rs", None),
         ] {
             assert_eq!(
-                find(&local_path(&at(link)).unwrap()),
+                find(&local_path(&format!("file://{}", at(link))).unwrap()),
                 found.map(|f| at(f).into()),
                 "{link}"
             );

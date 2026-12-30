@@ -16,7 +16,7 @@ use tracing::instrument;
 use urlencoding::decode;
 
 use crate::note_index::NoteIndex;
-use crate::resolvers::local_file::{LocalPath, computer_only, local_path};
+use crate::resolvers::local_file::{LocalPath, local_path, on_a_computer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedLink {
@@ -644,7 +644,7 @@ pub trait FilesExt {
         let folder = self.attachments_folder(note)?;
         let (url, _) = split_fragment(url);
         let elsewhere =
-            url.starts_with('/') || computer_only(url) || link_id(url).is_some() || web_link(url);
+            url.starts_with('/') || on_a_computer(url) || link_id(url).is_some() || web_link(url);
         if url.is_empty() || elsewhere {
             return None;
         }
@@ -693,8 +693,8 @@ pub trait FilesExt {
     }
 
     /// Resolves the destination of a link in `note`: a document by
-    /// [`Self::locate_link`], whatever its reach, else a full path as one on
-    /// a computer, or a web URL. Returns None for an internal destination that
+    /// [`Self::locate_link`], whatever its reach, else a file on this
+    /// computer, or a web URL. Returns None for an internal destination that
     /// doesn't resolve.
     fn resolve_link(&self, url: &str, note: Uuid) -> Option<ResolvedLink> {
         if let Some((id, _)) = self.locate_link(url, note) {
@@ -703,10 +703,7 @@ pub trait FilesExt {
         if web_link(url) {
             return Some(ResolvedLink::External(url.to_string()));
         }
-        let path = local_path(url)?;
-        // a path to a Lockbook folder is still Lockbook's
-        let ours = !computer_only(url) && self.by_path(&path.file).is_some();
-        (!ours).then_some(ResolvedLink::Local(path))
+        local_path(url).map(ResolvedLink::Local)
     }
 
     /// Resolves a wikilink title in `note`: a document in its scope, else one
@@ -1268,7 +1265,7 @@ pub(crate) fn web_link(url: &str) -> bool {
     is_scheme
         && (rest.starts_with("//") || opaque)
         && !scheme.eq_ignore_ascii_case("lb")
-        && !computer_only(url)
+        && !on_a_computer(url)
         && !official
 }
 
@@ -1782,10 +1779,10 @@ pub(crate) mod tests {
         (cache, [note, project, own_budget, finance_budget, project_budget, root])
     }
 
-    /// A full path is Lockbook's where Lockbook has something at it, and a
-    /// computer's where it doesn't. Other links never are.
+    /// A path from `/` is Lockbook's whatever is at it, and a `file:` URL or a
+    /// drive is the computer's.
     #[test]
-    fn full_paths_fall_through_to_the_computer() {
+    fn paths_and_file_urls_each_mean_one_place() {
         use crate::test_utils::files::{at, cache, tree};
         let cache = cache(tree("alice", &["/notes/", "/notes/plan.md", "/notes/todo.md"]));
         let note = at(&cache, "/notes/todo.md");
@@ -1797,8 +1794,8 @@ pub(crate) mod tests {
             ("/notes/plan.md", plan),
             ("file:///notes/plan.md", local("/notes/plan.md", "/notes/plan.md")),
             ("/notes", None),
-            ("/notes#goals", None),
-            ("/Users/me/a%20b.rs:42", local("/Users/me/a b.rs:42", "/Users/me/a b.rs")),
+            ("/Users/me/a.rs", None),
+            ("file:///Users/me/a%20b.rs:42", local("/Users/me/a b.rs:42", "/Users/me/a b.rs")),
             ("C:/me/plan.md", local("C:/me/plan.md", "C:/me/plan.md")),
             ("file://server/share/a.txt", None),
             ("missing.md", None),

@@ -9,7 +9,7 @@ use web_time::Instant;
 
 use crate::file_cache::{FilesExt as _, link_id, opens_another_app, split_fragment};
 use crate::output::Response;
-use crate::resolvers::local_file::computer_only;
+use crate::resolvers::local_file::on_a_computer;
 use crate::search::SearchType;
 use crate::tab::{ExtendedInput as _, ExtendedOutput as _, LinkSheet, SheetOpens, image_viewer};
 use crate::theme::palette_v2::ThemeExt;
@@ -158,7 +158,7 @@ impl Workspace {
                                 let address = url.url.to_ascii_lowercase();
                                 let ours =
                                     address.starts_with("lb:") || address.starts_with("file:");
-                                let refused = ours || computer_only(&address);
+                                let refused = ours || on_a_computer(&address);
                                 let asks = !refused && opens_another_app(&address);
                                 if asks {
                                     apps.push(url.url.clone());
