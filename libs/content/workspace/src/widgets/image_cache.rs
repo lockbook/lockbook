@@ -5,13 +5,14 @@
 //! freed) after one grace frame. Matches the lifecycle pattern used by
 //! [`GlyphonCache`](super::glyphon_cache::GlyphonCache).
 //!
-//! The cache loads lockbook files and http(s) URLs, rasterizes SVG via
-//! resvg, and corrects EXIF orientation. Decoded images are uploaded as
-//! egui textures. Animated gifs, WebPs and PNGs play: a [`Player`] swaps
-//! each frame into the image's one texture as the frame clock reaches it.
+//! The cache loads lockbook files, http(s) URLs and files on this computer,
+//! rasterizes SVG via resvg, and corrects EXIF orientation. Decoded images are
+//! uploaded as egui textures. Animated gifs, WebPs and PNGs play: a [`Player`]
+//! swaps each frame into the image's one texture as the frame clock reaches it.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read as _};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -32,6 +33,8 @@ use resvg::tiny_skia::Pixmap;
 use resvg::usvg::{self, Transform};
 
 use crate::file_cache::FileCache;
+use crate::resolvers::LinkState;
+use crate::resolvers::local_file::{LocalPath, local_link_state, open_to_read};
 use crate::seq::ws_seq;
 use crate::tab::markdown_editor::HttpClient;
 use crate::workspace::WsPersistentStore;
@@ -61,11 +64,12 @@ pub enum ImageState {
 }
 
 /// The image an embed shows: the file it names, however the note names it,
-/// or the URL it fetches.
+/// the URL it fetches, or the file on this computer it reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImageKey {
     File(Uuid),
     Web(String),
+    Local(LocalPath),
 }
 
 impl ImageKey {
@@ -74,6 +78,7 @@ impl ImageKey {
         match self {
             ImageKey::File(id) => format!("lb://{id}"),
             ImageKey::Web(url) => url.clone(),
+            ImageKey::Local(path) => format!("file://{}", path.whole),
         }
     }
 }
@@ -308,6 +313,12 @@ impl ImageCache {
         self.files.clone()
     }
 
+    /// How a link to a file on this computer is drawn, from when it was last
+    /// looked for.
+    pub fn local_link_state(&self, path: &LocalPath) -> LinkState {
+        local_link_state(path, &self.ctx)
+    }
+
     pub fn pixels_per_point(&self) -> f32 {
         self.ctx.pixels_per_point()
     }
@@ -338,6 +349,10 @@ impl ImageCache {
                         let bytes = download_image(&client, url)?;
                         let is_svg = url.ends_with(".svg") || bytes_look_like_svg(&bytes);
                         (bytes, is_svg)
+                    }
+                    ImageKey::Local(path) => {
+                        let file = open_to_read(path, &ctx).map_err(|e| e.to_string())?;
+                        read_local(path, &file)?
                     }
                 };
                 let bytes = if is_svg {
@@ -379,6 +394,14 @@ impl ImageCache {
     pub fn has_state(&self, key: &ImageKey) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.current.contains_key(key) || inner.previous.contains_key(key)
+    }
+
+    /// Test helper: whether `key`'s load failed.
+    #[cfg(test)]
+    pub fn failed(&self, key: &ImageKey) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let state = inner.current.get(key);
+        state.is_some_and(|s| matches!(&*s.lock().unwrap(), ImageState::Failed(_)))
     }
 
     /// Test helper: directly install a `Loaded`/`Failed` state for `key`,
@@ -424,7 +447,7 @@ impl ImageCache {
             // read before the bytes, so a write in between loads again later
             let hmac = match &key {
                 ImageKey::File(id) => core.document_hmac(*id).ok().flatten(),
-                ImageKey::Web(_) => None,
+                ImageKey::Web(_) | ImageKey::Local(_) => None,
             };
             if hmac.is_some() && loader.inner.lock().unwrap().hmacs.get(&key) == hmac.as_ref() {
                 return;
@@ -451,6 +474,10 @@ impl ImageCache {
                         // (placehold.co's default); sniff the bytes too.
                         let is_svg = url.ends_with(".svg") || bytes_look_like_svg(&bytes);
                         (bytes, is_svg)
+                    }
+                    ImageKey::Local(path) => {
+                        let file = open_to_read(path, &loader.ctx).map_err(|e| e.to_string())?;
+                        read_local(path, &file)?
                     }
                 };
 
@@ -828,6 +855,21 @@ pub fn decode_with_orientation(image_bytes: &[u8]) -> Result<DynamicImage, Strin
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     img.apply_orientation(orientation);
     Ok(img)
+}
+
+/// The bytes of `file`, open from `path`, no larger than a web image may be,
+/// and whether they're an SVG.
+fn read_local(path: &LocalPath, file: &File) -> Result<(Vec<u8>, bool), String> {
+    let mut bytes = Vec::new();
+    let max = crate::egress::MAX_IMAGE_BYTES;
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err("image too large".into());
+    }
+    let is_svg = path.file.ends_with(".svg") || bytes_look_like_svg(&bytes);
+    Ok((bytes, is_svg))
 }
 
 // Routed through `crate::egress` so images, favicons, and link previews share
