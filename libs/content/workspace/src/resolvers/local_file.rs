@@ -98,9 +98,44 @@ pub const ELSEWHERE: &str = "This path is on another computer, which Lockbook wo
 const NOT_HERE: &str =
     "No file is at this path on this computer.\nCheck the spelling. It may be on another computer.";
 
-/// Why no file on a computer can be looked for or shown, on a phone.
-fn out_of_reach() -> Option<&'static str> {
-    (!HAS_FILE_MANAGER).then_some("This file is on a computer.\nOpen the link there to find it.")
+/// Why nothing at `path` can be looked for or shown, on a phone or where the
+/// app's sandbox keeps it from the computer's files. A Flatpak could be let
+/// through to the file manager, but that would let it copy and delete any file.
+fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
+    static FLATPAK: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("FLATPAK_ID").is_ok_and(|id| id == "net.lockbook.Lockbook"));
+    /// The home folder, in the Snap
+    static SNAP: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        std::env::var("SNAP_NAME")
+            .is_ok_and(|name| name == "lockbook-desktop")
+            .then(|| {
+                std::env::var_os("SNAP_REAL_HOME")
+                    .unwrap_or_default()
+                    .into()
+            })
+    });
+
+    if !HAS_FILE_MANAGER {
+        return Some("This file is on a computer.\nOpen the link there to find it.");
+    }
+    if *FLATPAK {
+        return Some(
+            "Lockbook's Flatpak can't show files on your computer.\nLook for this one in your file manager.",
+        );
+    }
+    let home = SNAP.as_ref()?;
+    (!snap_reaches(home, &path.file)).then_some(
+        "Lockbook's Snap can only show files in your home folder that aren't hidden.\nLook for this one in your file manager.",
+    )
+}
+
+/// A Snap reaches what's in the home folder, but nothing at its top that's
+/// hidden.
+fn snap_reaches(home: &Path, file: &str) -> bool {
+    Path::new(file).strip_prefix(home).is_ok_and(|rest| {
+        let top = rest.components().next();
+        top.is_none_or(|top| !top.as_os_str().as_encoded_bytes().starts_with(b"."))
+    })
 }
 
 /// Whether each file that links drawn in a context name was missing when last
@@ -152,7 +187,7 @@ pub fn look_for(path: &LocalPath, ctx: &Context) -> Option<PathBuf> {
 /// Looking reads the disk, so it's done on another thread, and until it's done
 /// the file is taken to be there.
 pub fn local_link_state(path: &LocalPath, ctx: &Context) -> LinkState {
-    if let Some(message) = out_of_reach() {
+    if let Some(message) = out_of_reach(path) {
         return LinkState::Warning { message: message.into() };
     }
     let seen = Seen::of(ctx);
@@ -170,7 +205,7 @@ pub fn local_link_state(path: &LocalPath, ctx: &Context) -> LinkState {
 /// Shows the file at `path` in the file manager, or a sheet saying why not.
 /// Off the UI thread, since it reads the disk.
 pub fn show_in_file_manager(path: LocalPath, ctx: &Context) {
-    if let Some(message) = out_of_reach() {
+    if let Some(message) = out_of_reach(&path) {
         return explain(path, message, ctx);
     }
     let ctx = ctx.clone();
@@ -294,6 +329,20 @@ mod tests {
         ] {
             assert_eq!(local_path(url), None, "{url}");
             assert!(on_another_computer(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_snap_reaches_what_is_not_hidden_in_the_home_folder() {
+        for (file, reached) in [
+            ("/home/me/proj/a.txt", true),
+            ("/home/me/proj/.env", true),
+            ("/home/me", true),
+            ("/home/me/.config/a.txt", false),
+            ("/home/me2/a.txt", false),
+            ("/tmp/a.txt", false),
+        ] {
+            assert_eq!(snap_reaches(Path::new("/home/me"), file), reached, "{file}");
         }
     }
 
