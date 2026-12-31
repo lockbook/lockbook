@@ -5,8 +5,10 @@ use egui::{Color32, CornerRadius, Pos2, Rect, Ui, Vec2};
 use epaint::RectShape;
 use lb_rs::Uuid;
 
-use crate::file_cache::{FilesExt as _, Reach, web_link};
-use crate::resolvers::EmbedResolver;
+use crate::file_cache::{FilesExt as _, Reach, ResolvedLink, web_link};
+use crate::resolvers::link::FileCacheLinkResolver;
+use crate::resolvers::local_file::local_link_state;
+use crate::resolvers::{EmbedResolver, LinkResolver as _, LinkState};
 use crate::style::TypeRole;
 use crate::style::chrome::phosphor;
 use crate::theme::palette_v2::ThemeExt as _;
@@ -104,16 +106,30 @@ impl EmbedResolver for ImageEmbedResolver {
     fn show(&self, ui: &mut Ui, url: &str, rect: Rect, rounding: CornerRadius) {
         let theme = ui.ctx().get_lb_theme();
         let Some((key, waits)) = self.locate(url) else {
+            // one on this computer isn't shown, but a click goes to it
+            let links = FileCacheLinkResolver::new(self.images.files(), self.file_id);
+            let state = match links.resolve_link(url) {
+                Some(ResolvedLink::Local(path)) => match local_link_state(&path, ui.ctx()) {
+                    LinkState::Normal => Some(links.link_state(url)),
+                    state => Some(state),
+                },
+                _ => None,
+            };
+            let (icon, dot) = match state {
+                Some(LinkState::Normal) => (phosphor::IMAGE, None),
+                Some(LinkState::Warning { .. }) => (phosphor::IMAGE, Some(theme.fg().yellow)),
+                _ => (phosphor::IMAGE_BROKEN, Some(theme.fg().red)),
+            };
             // what's missing; hover says why
             let url = wiki_embed_title(url).unwrap_or(url);
             let name = url.split(['#', '?']).next().unwrap_or(url);
             let name = name
                 .trim_end_matches('/')
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(name);
             let name = urlencoding::decode(name).map_or(name.into(), |n| n.into_owned());
-            show_placeholder(ui, rect, phosphor::IMAGE_BROKEN, &name, Some(theme.fg().red));
+            show_placeholder(ui, rect, icon, &name, dot);
             return;
         };
         if waits {

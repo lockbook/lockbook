@@ -16,11 +16,13 @@ use tracing::instrument;
 use urlencoding::decode;
 
 use crate::note_index::NoteIndex;
-use crate::resolvers::local_file::on_a_computer;
+use crate::resolvers::local_file::{LocalPath, local_path, on_a_computer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedLink {
     File(Uuid),
+    /// A path on a computer, which may not be this one: nothing has looked.
+    Local(LocalPath),
     External(String),
 }
 
@@ -691,13 +693,17 @@ pub trait FilesExt {
     }
 
     /// Resolves the destination of a link in `note`: a document by
-    /// [`Self::locate_link`], whatever its reach, or a web URL. Returns None
-    /// for an internal destination that doesn't resolve.
+    /// [`Self::locate_link`], whatever its reach, else a file on this
+    /// computer, or a web URL. Returns None for an internal destination that
+    /// doesn't resolve.
     fn resolve_link(&self, url: &str, note: Uuid) -> Option<ResolvedLink> {
-        match self.locate_link(url, note) {
-            Some((id, _)) => Some(ResolvedLink::File(id)),
-            None => web_link(url).then(|| ResolvedLink::External(url.to_string())),
+        if let Some((id, _)) = self.locate_link(url, note) {
+            return Some(ResolvedLink::File(id));
         }
+        if web_link(url) {
+            return Some(ResolvedLink::External(url.to_string()));
+        }
+        local_path(url).map(ResolvedLink::Local)
     }
 
     /// Resolves a wikilink title in `note`: a document in its scope, else one
@@ -1771,6 +1777,31 @@ pub(crate) mod tests {
         });
         let cache = FileCache::from_owned_and_shared(files[0].clone(), files, []);
         (cache, [note, project, own_budget, finance_budget, project_budget, root])
+    }
+
+    /// A path from `/` is Lockbook's whatever is at it, and a `file:` URL or a
+    /// drive is the computer's.
+    #[test]
+    fn paths_and_file_urls_each_mean_one_place() {
+        use crate::test_utils::files::{at, cache, tree};
+        let cache = cache(tree("alice", &["/notes/", "/notes/plan.md", "/notes/todo.md"]));
+        let note = at(&cache, "/notes/todo.md");
+        let local = |whole: &str, file: &str| {
+            Some(ResolvedLink::Local(LocalPath { whole: whole.into(), file: file.into() }))
+        };
+        let plan = Some(ResolvedLink::File(at(&cache, "/notes/plan.md")));
+        for (url, expected) in [
+            ("/notes/plan.md", plan),
+            ("file:///notes/plan.md", local("/notes/plan.md", "/notes/plan.md")),
+            ("/notes", None),
+            ("/Users/me/a.rs", None),
+            ("file:///Users/me/a%20b.rs:42", local("/Users/me/a b.rs:42", "/Users/me/a b.rs")),
+            ("C:/me/plan.md", local("C:/me/plan.md", "C:/me/plan.md")),
+            ("file://server/share/a.txt", None),
+            ("missing.md", None),
+        ] {
+            assert_eq!(cache.resolve_link(url, note), expected, "{url}");
+        }
     }
 
     #[test]

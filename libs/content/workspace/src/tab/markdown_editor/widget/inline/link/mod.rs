@@ -26,6 +26,7 @@ use crate::theme::palette_v2::{ThemeExt as _, readable_on};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use crate::resolvers::LinkState;
+use crate::resolvers::local_file::{local_link_state, show_in_file_manager};
 use crate::resolvers::rich_spans;
 use crate::widgets::GlyphonLabel;
 
@@ -235,9 +236,9 @@ impl<'ast> MdRender {
         }
     }
 
-    /// The hover card explaining a yellow or red link: what's wrong, then the
-    /// fix in quieter ink; for any other link, its preview card: a web
-    /// page's, or the tab a file's. `state` is worked out only under the
+    /// The hover card explaining a yellow or red link: what's
+    /// wrong, then the fix in quieter ink; for any other link, its preview card:
+    /// a web page's, or the tab a file's. `state` is worked out only under the
     /// pointer. `preview` is the link's URL, whether its text is that URL,
     /// and whether it's a wiki title, for links that may preview.
     pub fn show_link_tip(
@@ -492,13 +493,15 @@ impl<'ast> MdRender {
         self.link_resolver.resolve_link(url)
     }
 
-    /// Open `url` in-app for internal file links and in the browser for web
-    /// URLs; an unresolved destination explains itself instead. The workspace asks
-    /// about a URL that opens another app before it leaves. `new_tab` is only for
-    /// an explicit new-tab request (cmd-click / multi-open).
+    /// Open `url` in-app for internal file links, in the browser for web URLs,
+    /// and in the file manager for files on this computer; an unresolved
+    /// destination explains itself instead. The workspace asks about a URL
+    /// that opens another app before it leaves. `new_tab` is only for an explicit
+    /// new-tab request (cmd-click / multi-open).
     pub fn open_resolved_link(&self, url: &str, ctx: &egui::Context, new_tab: bool) {
         match self.resolve_link(url) {
             Some(ResolvedLink::File(file_id)) => self.open_linked_file(url, file_id, ctx, new_tab),
+            Some(ResolvedLink::Local(path)) => show_in_file_manager(path, ctx),
             Some(ResolvedLink::External(target)) => {
                 ctx.open_url(egui::OpenUrl { url: target, new_tab: true })
             }
@@ -565,7 +568,13 @@ impl<'ast> MdRender {
     }
 
     pub fn link_state_for_url(&self, url: &str) -> LinkState {
-        self.link_resolver.link_state(url)
+        match self.resolve_link(url) {
+            Some(ResolvedLink::Local(path)) => match local_link_state(&path, &self.ctx) {
+                LinkState::Normal => self.link_resolver.link_state(url),
+                state => state,
+            },
+            _ => self.link_resolver.link_state(url),
+        }
     }
 
     pub fn link_state_for_wikilink(&self, url: &str) -> LinkState {
@@ -652,6 +661,7 @@ impl<'ast> MdRender {
 
         let mut wikilinks = vec![];
         let mut linked = vec![];
+        let mut local = vec![];
         let mut urls = vec![];
         let mut broken = vec![];
 
@@ -682,6 +692,10 @@ impl<'ast> MdRender {
 
             match self.resolve_link(&url) {
                 Some(ResolvedLink::File(id)) => linked.push((url, id)),
+                Some(ResolvedLink::Local(path)) => match local_link_state(&path, ctx) {
+                    LinkState::Normal => local.push(path),
+                    _ => broken.push((url, false)),
+                },
                 Some(ResolvedLink::External(url)) => {
                     urls.push(egui::OpenUrl { url, new_tab: false });
                 }
@@ -689,7 +703,7 @@ impl<'ast> MdRender {
             }
         }
 
-        let opening = wikilinks.len() + linked.len() + urls.len();
+        let opening = wikilinks.len() + linked.len() + local.len() + urls.len();
         if opening == 0 {
             // nothing opens: say why the first link doesn't
             match broken.first() {
@@ -705,6 +719,9 @@ impl<'ast> MdRender {
         }
         for (url, id) in linked {
             self.open_linked_file(&url, id, ctx, new_tab);
+        }
+        for path in local {
+            show_in_file_manager(path, ctx);
         }
         if new_tab {
             for url in &mut urls {
@@ -824,7 +841,9 @@ impl<'ast> MdRender {
             {
                 url
             }
-            ResolvedLink::External(_) => return LinkMetaLookup::Unavailable,
+            ResolvedLink::Local(_) | ResolvedLink::External(_) => {
+                return LinkMetaLookup::Unavailable;
+            }
         };
 
         match self.previews.get(&resolved_url) {
