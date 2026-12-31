@@ -96,6 +96,7 @@ impl MdLabel {
         self.renderer.text_areas.clear();
         self.renderer.deco_lines.clear();
         self.renderer.clear_row_scroll_frame();
+        self.renderer.tab_embeds.begin_frame(ui.ctx());
 
         // Scoped ui for clipping; the scope's cursor side-effects stay local.
         // Links resolve inside the same scope: `interact_fragments` registers
@@ -111,6 +112,7 @@ impl MdLabel {
             self.renderer.handle_link_interactions(root, ui, false);
             self.renderer.handle_link_interactions(root, ui, true);
         });
+        self.renderer.tab_embeds.end_frame();
 
         for event in std::mem::take(&mut self.renderer.render_events) {
             match event {

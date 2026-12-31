@@ -28,7 +28,7 @@ A path on another computer (`//server/a.txt`, `file://server/a.txt`, `smb://serv
 
 A phone has no file manager to show a file in, so there these links are yellow: they open on the computer. A sandboxed app can only show files it's allowed to open: the Snap those in the home folder, but nothing at its top that's hidden (`~/.config`); the Flatpak none. Links to the rest are yellow.
 
-Hovering a good link to a file shows its path and that it's on this computer. A link to a Lockbook file with no preview card says the same of its path in Lockbook.
+Hovering a good link to a file shows its path and that it's on this computer. A link to a Lockbook file has its preview card, in a note and in a thread; a folder has none, so its link shows its path and that it's in Lockbook.
 
 Where a plain click opens links (threads, read-only notes), right-clicking one offers Open Link and Copy Link.
 

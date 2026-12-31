@@ -21,8 +21,8 @@ use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
     HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
-    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, sense_click,
-    tip_card_placed, tip_text,
+    canvas_overlay_frame, card_shown, context_menu, paint_plate, phosphor, phosphor_font_id,
+    sense_click, tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::tab::markdown_editor::TouchTarget;
@@ -461,6 +461,13 @@ impl Thread {
                 .renderer
                 .touch_targets
                 .insert(0, (self.text_rect, TouchTarget::Popup));
+        }
+        // a hover card over the field takes its own taps
+        if let Some(card) = card_shown(ui.ctx()) {
+            field
+                .renderer
+                .touch_targets
+                .insert(0, (card, TouchTarget::Popup));
         }
         let seqs = (field_id, field.renderer.buffer.current.seq, field.renderer.text_seq);
         let reported = std::mem::replace(&mut self.reported, seqs);
@@ -1375,7 +1382,7 @@ impl Thread {
             rect.min + vec2(BOX_PAD, BOX_PAD),
             vec2(rect.width() - 2.0 * BOX_PAD, text_height),
         );
-        self.composer.show(ui, text_rect, composer_id);
+        show_with_cards(&mut self.composer, ui, text_rect, composer_id);
         self.text_rect = text_rect;
         let agent = self.agent();
         let lockbook = agent == Agent::Lockbook;
@@ -2550,7 +2557,9 @@ impl Turn<'_> {
             let rect = Rect::from_min_size(pos2(lay.left, y), vec2(lay.width, height));
             if focused || ui.is_rect_visible(rect) {
                 let _ = reader.handle_input(ui.ctx(), id);
-                reader.show(ui, rect, id);
+                show_with_cards(reader, ui, rect, id);
+            } else {
+                reader.renderer.tab_embeds.close();
             }
             y = rect.bottom();
             if view.ended.is_some() {
@@ -2675,7 +2684,7 @@ impl Turn<'_> {
                 let (text, _) = rich.paint_at(ui, salt, &view.prompt, at, inner);
                 areas.extend(text);
             }
-            None => {}
+            None => rich.renderer.tab_embeds.close(),
         }
         self.card(ui, &hit, plate, view);
         y = plate.bottom();
@@ -2799,7 +2808,7 @@ impl Turn<'_> {
             egui::StrokeKind::Inside,
         );
         let editor = self.salt.with("edit_prompt");
-        edit.field.show(ui, edit.rect, editor);
+        show_with_cards(&mut edit.field, ui, edit.rect, editor);
         edit.field.show_completions(ui);
 
         plate.bottom() + Space::Sm.pts()
@@ -3001,6 +3010,13 @@ impl Turn<'_> {
                 });
         });
     }
+}
+
+/// Shows `edit`, closing the file its links' hover card held once it's gone.
+fn show_with_cards(edit: &mut MdEdit, ui: &mut Ui, rect: Rect, id: Id) {
+    edit.renderer.tab_embeds.begin_frame(ui.ctx());
+    edit.show(ui, rect, id);
+    edit.renderer.tab_embeds.end_frame();
 }
 
 fn permission_label(mode: Option<&str>) -> String {
