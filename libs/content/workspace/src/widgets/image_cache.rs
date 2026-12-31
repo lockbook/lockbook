@@ -752,7 +752,16 @@ fn bytes_look_like_svg(bytes: &[u8]) -> bool {
 fn rasterize_svg(
     bytes: &[u8], is_lockbook_svg: bool, viewport_width: f32, pixels_per_point: f32,
 ) -> Result<Vec<u8>, String> {
-    let tree = usvg::Tree::from_data(bytes, &Default::default()).map_err(|e| e.to_string())?;
+    // a drawing can name pictures to put in it, by default any file on this
+    // computer or another: only the ones it holds are
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
 
     let (w, h, base_transform) = if is_lockbook_svg {
         // lockbook drawings don't have meaningful dimensions; use bounding box
@@ -996,6 +1005,32 @@ mod tests {
             .decode()
             .unwrap();
         assert_eq!((img.width(), img.height()), (360, 240));
+    }
+
+    /// A shared drawing could otherwise show any file on the reader's computer,
+    /// or have it ask another computer for one.
+    #[test]
+    fn svg_leaves_out_pictures_it_names() {
+        use base64::Engine as _;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        let red = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        red.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let file = std::env::temp_dir().join(format!("{}.png", lb_rs::Uuid::new_v4()));
+        std::fs::write(&file, png.get_ref()).unwrap();
+
+        let held = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        let held = format!("data:image/png;base64,{held}");
+        for (href, drawn) in [(held.as_str(), true), (file.to_str().unwrap(), false)] {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\">\
+                 <image width=\"4\" height=\"4\" href=\"{href}\"/></svg>"
+            );
+            let png = rasterize_svg(svg.as_bytes(), false, 4.0, 1.0).unwrap();
+            let image = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(image.get_pixel(2, 2)[3] > 0, drawn, "{href}");
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
