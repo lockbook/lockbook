@@ -25,6 +25,8 @@ A path from `/` is always Lockbook's: with nothing there it's red on every devic
 
 A link to a computer's file is red where the file isn't, so its color can differ from one computer to the next. In a shared note it's yellow where the file is. The disk is never read on the UI thread: the file is looked for in the background once, when a link to it is first drawn, and again when one is opened. The link shows what was last found, and is taken to be good until something has been. An image at such a path is a box with its name, with the link's dot. No other link reaches the computer.
 
+An SVG shows only what it holds, wherever it comes from: a picture it names by path or address is left out, since reading that could reach any file, or another computer. A web page's preview shows only pictures from the web.
+
 A path on another computer (`//server/a.txt`, `file://server/a.txt`, `smb://server/a.txt`) is refused, not even looked for. On Windows, looking signs in to the server, which gives whoever runs it something to guess the reader's password from; everywhere, it tells them who read the note and when. Drawing the link would be enough. A Windows path with a second `:`, other than for the line it ends with, isn't looked for either: no file's name has one, and Windows has marked disks as damaged on being asked for some.
 
 A phone has no file manager to show a file in, so there these links are unknown. A sandboxed app can only show files it's allowed to open: the Snap those in the home folder, but nothing at its top that's hidden (`~/.config`); the Flatpak none. Links to the rest are unknown.
