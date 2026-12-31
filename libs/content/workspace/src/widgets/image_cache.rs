@@ -749,19 +749,22 @@ fn bytes_look_like_svg(bytes: &[u8]) -> bool {
     s.starts_with(b"<?xml") || s.starts_with(b"<svg")
 }
 
-fn rasterize_svg(
-    bytes: &[u8], is_lockbook_svg: bool, viewport_width: f32, pixels_per_point: f32,
-) -> Result<Vec<u8>, String> {
-    // a drawing can name pictures to put in it, by default any file on this
-    // computer or another: only the ones it holds are
-    let options = usvg::Options {
+/// How an SVG from a note or the web is read. A drawing can name pictures to put in it, by
+/// default any file on this computer or another: only the ones it holds are.
+pub fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_string: Box::new(|_, _| None),
             ..Default::default()
         },
         ..Default::default()
-    };
-    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
+    }
+}
+
+fn rasterize_svg(
+    bytes: &[u8], is_lockbook_svg: bool, viewport_width: f32, pixels_per_point: f32,
+) -> Result<Vec<u8>, String> {
+    let tree = usvg::Tree::from_data(bytes, &svg_options()).map_err(|e| e.to_string())?;
 
     let (w, h, base_transform) = if is_lockbook_svg {
         // lockbook drawings don't have meaningful dimensions; use bounding box
