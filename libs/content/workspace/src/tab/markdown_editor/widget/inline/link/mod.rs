@@ -16,6 +16,7 @@ use crate::style::{TypeRole, file_row_icon, phosphor};
 use crate::tab::markdown_editor::TouchTarget;
 use crate::tab::markdown_editor::fragment::slugify;
 use crate::tab::markdown_editor::input::{Event, Location, Region};
+use crate::tab::markdown_editor::widget::block::leaf::diagram::Picture;
 use crate::tab::markdown_editor::widget::inline::image::image::image_url;
 use crate::tab::markdown_editor::widget::utils::NodeValueExt as _;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::{
@@ -810,6 +811,26 @@ impl<'ast> MdRender {
             let shows_url = !chips && !is_wikilink && self.link_is_auto(node, &url);
             let preview = (!is_image).then_some(shows_url);
             self.show_link_tip(ui.ctx(), response, &url, is_wikilink, preview);
+
+            // a link that opens on a plain click also takes the right-click its
+            // host's menu would open on
+            if self.readonly && !self.touch_mode {
+                let t = ui.ctx().get_lb_theme();
+                let chosen = crate::style::context_menu::show(response, &t, |e| {
+                    fill_link_menu(e, is_image, false, false, |a| a);
+                });
+                match chosen {
+                    Some(LinkMenuAction::Open) => {
+                        self.render_events.push(open);
+                        return;
+                    }
+                    Some(LinkMenuAction::Copy) => {
+                        ui.ctx().copy_text(self.link_to_copy(&url, is_wikilink))
+                    }
+                    Some(LinkMenuAction::CopyImage) => self.copy_picture(Picture::Image(url)),
+                    Some(LinkMenuAction::Refresh | LinkMenuAction::Edit) | None => {}
+                }
+            }
 
             if response.clicked() && (self.readonly || !self.touch_mode) {
                 self.render_events.push(open);

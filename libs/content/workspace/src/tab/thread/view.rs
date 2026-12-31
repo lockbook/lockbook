@@ -214,6 +214,8 @@ impl Thread {
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
         let settings_open = self.settings_open();
+        // Escape puts an open menu away before it means anything here
+        let menu_open = context_menu::is_any_open(ui.ctx());
         if let Some(edit) = &mut self.editing {
             edit.rect = Rect::NOTHING;
             let id = self.salt.with(edit.turn).with("edit_prompt");
@@ -222,7 +224,9 @@ impl Thread {
                 let completing = edit.field.emoji_completions.active
                     || edit.field.link_completions.active
                     || edit.field.language_completions.active;
-                if !composing && ui.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Escape))
+                if !composing
+                    && !menu_open
+                    && ui.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Escape))
                 {
                     self.keep();
                 } else if !composing
@@ -256,7 +260,7 @@ impl Thread {
                     i.consume_key(Modifiers::COMMAND, Key::Enter)
                         || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
                 });
-            if focused && !completing && !composing {
+            if focused && !completing && !composing && !menu_open {
                 let pressed =
                     |key: Key| ui.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
                 let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());

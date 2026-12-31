@@ -405,6 +405,23 @@ fn editing_a_message_replaces_it_and_what_followed() {
     assert!(chat.rows[1].area.contains_rect(edit.rect));
     assert_eq!(chat.text_rect, edit.rect);
     assert_eq!(edit.field.renderer.buffer.current.text, "second");
+    for _ in 0..4 {
+        t.frame();
+    }
+    let pos = thread(&mut t).editing.as_ref().unwrap().rect.center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(pos)]);
+    t.frame_with(vec![button(true)]);
+    t.frame_with(vec![button(false)]);
+    assert!(crate::style::context_menu::is_any_open(&t.ctx));
+    act(&mut t, vec![key(egui::Key::Escape)]);
+    assert!(!crate::style::context_menu::is_any_open(&t.ctx));
+    assert!(thread(&mut t).editing.is_some(), "Escape put only the menu away");
     act(&mut t, vec![key(egui::Key::Escape)]);
     let chat = thread(&mut t);
     assert!(chat.editing.is_none());
@@ -966,6 +983,45 @@ fn a_link_in_an_answer_opens_when_clicked() {
     t.frame_with(vec![button(false)]);
     t.frame();
     assert_eq!(t.opened_urls, ["https://example.com/pull/1"]);
+}
+
+/// The link takes the click that would open the message's menu.
+#[test]
+fn links_in_a_thread_have_a_menu() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let link = "[the pull request](https://example.com/pull/1)";
+    let mut lines = Buffer::default();
+    lines.push(line(now - 2000, "travis", ask(turn, link)));
+    lines.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item: said(link) }));
+    let end = Body::End { turn, outcome: Outcome::Done, detail: None };
+    lines.push(line(now, "travis", end));
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+
+    let row = &thread(&mut t).rows[0];
+    let drawn = [&row.prompt.renderer, &row.answer.renderer].map(|renderer| {
+        let mut rects = renderer.interaction_rects.values().flatten();
+        let rect = rects.next().expect("the message draws its link");
+        let link = renderer.interaction_responses.values().next().unwrap();
+        (rect.center(), link.id)
+    });
+    for (pos, link) in drawn {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        t.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        t.frame_with(vec![button(true)]);
+        t.frame_with(vec![button(false)]);
+        assert_eq!(crate::style::context_menu::open_host(&t.ctx), Some(link));
+        crate::style::context_menu::close(&t.ctx);
+        t.frame();
+    }
+    assert!(t.opened_urls.is_empty());
 }
 
 #[test]

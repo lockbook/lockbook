@@ -30,6 +30,8 @@ A phone has no file manager to show a file in, so there these links are yellow: 
 
 Hovering a good link to a file shows its path and that it's on this computer. A link to a Lockbook file with no preview card says the same of its path in Lockbook.
 
+Where a plain click opens links (threads, read-only notes), right-clicking one offers Open Link and Copy Link.
+
 ## Writing links
 A link can be typed by hand or picked. `[[`, `![[`, `[`, `![`, or `](` opens a picker over the files the note can link to: those in its scope first, ranked by how the name matches what was typed (starts with it, then contains it, then has its letters in order along the path from the note), then by folders from the note, then by name. Within each class nearer files come first, then by name, so typing more can only drop or demote the files below the top one, never move them past it. Files outside the scope follow under a rule with a dot before their crumbs in the color the link will be drawn in: yellow where it reaches the file for this reader past the scope, red where nothing will (a wiki title for a file in another tree). Nothing you can see is hidden; the dot says what linking it gets you. `![` and `![[` offer images only: a drawing shows when written by hand, but isn't offered until drawings follow the theme. The toolbar's link and image buttons write `[]()` or `![]()` with the cursor in the label and the picker open (files, or images); a selection becomes the label and the cursor goes to the destination. Pasted and photographed images are written `![]()`, which other apps read too.
 
