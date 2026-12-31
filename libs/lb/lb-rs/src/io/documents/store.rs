@@ -16,6 +16,10 @@ pub fn read_chunk(dir: &Path, hmac: &DocumentHmac) -> LbResult<EncryptedDocument
     bincode::deserialize(&fs::read(chunk_path(dir, hmac))?).map_unexpected()
 }
 
+pub fn chunk_bytes(dir: &Path, hmac: &DocumentHmac) -> LbResult<u64> {
+    Ok(fs::metadata(chunk_path(dir, hmac))?.len())
+}
+
 pub fn write_chunk(dir: &Path, hmac: &DocumentHmac, chunk: &EncryptedDocument) -> LbResult<()> {
     fs::create_dir_all(dir.join("chunks"))?;
     let path = chunk_path(dir, hmac);

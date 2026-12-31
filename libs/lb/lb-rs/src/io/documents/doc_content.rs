@@ -12,7 +12,9 @@ use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
 use crate::model::clock::get_time;
 use crate::model::crypto::{AESKey, DecryptedDocument, ECSigned};
-use crate::model::doc_entry::{Change, DocEntry, check, from_last_snapshot, head, latest};
+use crate::model::doc_entry::{
+    Change, DocEntry, check, from_last_snapshot, head, latest, new_chunks, stored_bytes,
+};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
 use crate::model::filename::DocumentType;
@@ -24,7 +26,7 @@ use super::diff::DiffOp;
 use super::doc_log::{DocLog, LogOp};
 use super::gap::Gap;
 use super::snapshot::{CHUNK_SIZE, Chunk};
-use super::store::{chunk_path, read_chunk, write_chunk};
+use super::store::{chunk_bytes, chunk_path, read_chunk, write_chunk};
 use super::version::Version;
 
 impl DocLog {
@@ -44,7 +46,7 @@ impl DocLog {
         let mut gap = None;
         for entry in entries {
             match &entry.change {
-                Change::Snapshot(chunks) => content = read_chunks(&self.dir, key, chunks)?,
+                Change::Snapshot { chunks, .. } => content = read_chunks(&self.dir, key, chunks)?,
                 Change::Diff { ops, .. } => gap
                     .get_or_insert_with(|| Gap::new(std::mem::take(&mut content)))
                     .apply(&symkey::decrypt(key, ops)?)?,
@@ -90,10 +92,16 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 Ok(Chunk { hmac, len: plaintext.len() })
             };
             let parts = content.par_chunks(CHUNK_SIZE);
-            let chunks = || parts.map(chunk).collect::<LbResult<_>>();
+            let chunks = || parts.map(chunk).collect::<LbResult<Vec<_>>>();
             let (hmac, chunks) = rayon::join(|| document_hmac(key, content), chunks);
             let version = self.sign_version(latest(&doc.base), hmac?)?;
-            DocEntry { seq: head(&doc.base) + 1, version, change: Change::Snapshot(chunks?) }
+            let chunks = chunks?;
+            let mut total = stored_bytes(&doc.base)?;
+            for hmac in new_chunks(&doc.base, &chunks) {
+                total += chunk_bytes(&doc.dir, &hmac)?;
+            }
+            let change = Change::Snapshot { chunks, total };
+            DocEntry { seq: head(&doc.base) + 1, version, change }
         } else {
             let seq = head(&doc.base).max(head(&doc.local)) + 1;
             self.diff_entry(id, key, seq, doc.latest(), &doc.read(key)?, content)?

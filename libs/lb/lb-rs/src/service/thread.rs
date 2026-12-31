@@ -163,7 +163,9 @@ fn verified_appends(
             return Err(invalid().into());
         }
         let end = match &entry.change {
-            Change::Snapshot(chunks) => chunks.iter().try_fold(0usize, |n, c| n.checked_add(c.len)),
+            Change::Snapshot { chunks, .. } => {
+                chunks.iter().try_fold(0usize, |n, c| n.checked_add(c.len))
+            }
             Change::Diff { doc_id, ops } if *doc_id == id => {
                 symkey::decrypt(key, ops)?.iter().try_fold(len, |n, op| {
                     let (at, deleted, inserted) = op.parts();
@@ -207,7 +209,11 @@ mod tests {
         let version = Version { base: None, hmac: [1; 32] };
         let signed =
             pubkey::sign(&secret, &signer, version, crate::model::clock::get_time).unwrap();
-        let entry = DocEntry { seq: 1, version: signed, change: Change::Snapshot(Vec::new()) };
+        let entry = DocEntry {
+            seq: 1,
+            version: signed,
+            change: Change::Snapshot { chunks: vec![], total: 0 },
+        };
         let (cache, id) = (Signatures::default(), Uuid::new_v4());
         cache.verify(id, std::slice::from_ref(&entry)).unwrap();
         let mut changed = entry.clone();

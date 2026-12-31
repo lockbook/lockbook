@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -6,6 +8,7 @@ use crate::io::documents::snapshot::Chunk;
 use crate::io::documents::version::Version;
 use crate::model::api::DocLogError;
 use crate::model::crypto::{AESEncrypted, ECSigned};
+use crate::model::errors::{LbResult, Unexpected};
 use crate::model::file_metadata::DocumentHmac;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -17,7 +20,7 @@ pub struct DocEntry {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Change {
-    Snapshot(Vec<Chunk>),
+    Snapshot { chunks: Vec<Chunk>, total: u64 },
     Diff { doc_id: Uuid, ops: AESEncrypted<Vec<DiffOp>> },
 }
 
@@ -27,12 +30,12 @@ impl DocEntry {
     }
 
     pub fn is_snapshot(&self) -> bool {
-        matches!(self.change, Change::Snapshot(_))
+        matches!(self.change, Change::Snapshot { .. })
     }
 
     pub fn chunks(&self) -> &[Chunk] {
         match &self.change {
-            Change::Snapshot(chunks) => chunks,
+            Change::Snapshot { chunks, .. } => chunks,
             Change::Diff { .. } => &[],
         }
     }
@@ -54,6 +57,27 @@ pub fn after(entries: &[DocEntry], seq: u64) -> Vec<DocEntry> {
 pub fn from_last_snapshot(entries: &[DocEntry]) -> &[DocEntry] {
     let start = entries.iter().rposition(DocEntry::is_snapshot);
     &entries[start.unwrap_or(0)..]
+}
+
+pub fn stored_bytes(entries: &[DocEntry]) -> LbResult<u64> {
+    let entries = from_last_snapshot(entries);
+    let mut bytes = match entries.first().map(|entry| &entry.change) {
+        Some(Change::Snapshot { total, .. }) => *total,
+        _ => 0,
+    };
+    for entry in entries {
+        bytes += bincode::serialized_size(entry).map_unexpected()?;
+    }
+    Ok(bytes)
+}
+
+pub fn new_chunks(entries: &[DocEntry], chunks: &[Chunk]) -> HashSet<DocumentHmac> {
+    let held = from_last_snapshot(entries)
+        .iter()
+        .flat_map(DocEntry::chunks);
+    let held: HashSet<DocumentHmac> = held.map(|chunk| chunk.hmac).collect();
+    let chunks = chunks.iter().map(|chunk| chunk.hmac);
+    chunks.filter(|hmac| !held.contains(hmac)).collect()
 }
 
 pub fn append(entries: &mut Vec<DocEntry>, entry: DocEntry) {
