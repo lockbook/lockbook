@@ -13,9 +13,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Area, Frame, Id, Order, Sense, vec2};
+use egui::{Align2, Area, Id, Order, Sense, vec2};
 
-use crate::components::{Radius, Space, Theme, TypeRole, overlay_shadow};
+use crate::components::{Radius, Space, Theme, TypeRole, overlay_frame};
 
 const LIFETIME: Duration = Duration::from_secs(4);
 const MAX_VISIBLE: usize = 3;
@@ -161,9 +161,8 @@ impl ToastHost {
                 .sense(Sense::hover())
                 .show(ctx, |ui| {
                     ui.set_opacity(a);
-                    Frame::new()
+                    overlay_frame(t)
                         .fill(fill)
-                        .shadow(overlay_shadow(t))
                         .corner_radius(Radius::Control.corner())
                         .inner_margin(pad)
                         .show(ui, |ui| {

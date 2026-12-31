@@ -18,10 +18,10 @@
 //! ```
 
 use crate::components::{
-    Button, FixedPadContent, NavItem, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
-    TypeRole, control_height, form_group, form_picker, form_row, form_segmented, form_toggle,
-    form_toggle_detail, form_value, icon_button, phosphor, section_label, sheet_dim, theme_family,
-    ui_width, with_h_pad, with_overlay_scroll,
+    ACCENTS, Button, FixedPadContent, NavItem, Radius, STROKE_HAIRLINE, Space, Spacer, Theme,
+    ThemeFamily, TypeRole, control_height, form_group, form_picker, form_row, form_segmented,
+    form_toggle, form_toggle_detail, form_value, icon_button, phosphor, section_label, sheet_dim,
+    theme_family, ui_width, with_h_pad, with_overlay_scroll,
 };
 use egui::{
     Align, Area, CornerRadius, Id, Label, Layout, Order, Pos2, Rect, ScrollArea, Sense, Stroke,
@@ -29,7 +29,6 @@ use egui::{
 };
 
 use workspace_rs::style::swatches::swatches;
-use workspace_rs::theme::palette_v2::Palette;
 
 use super::ShellApp;
 use super::action::Action as A;
@@ -134,13 +133,10 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                 ui.allocate_exact_size(vec2(settings_w, settings_h), Sense::hover());
             readout.plate = plate_rect;
 
-            crate::components::paint_plate_shadow(
-                ui,
-                plate_rect,
-                Radius::Surface.corner(),
-                t.neutral_bg_secondary(),
-                crate::components::overlay_shadow(t),
-            );
+            let plate = crate::components::overlay_frame(t)
+                .fill(t.neutral_bg_secondary())
+                .corner_radius(Radius::Surface.corner());
+            ui.painter().add(plate.paint(plate_rect));
 
             let header_h = header_band_h().min(settings_h * 0.45).max(1.0);
             let header_rect = Rect::from_min_size(plate_rect.min, vec2(settings_w, header_h));
@@ -348,6 +344,11 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             };
             queue.push(A::SetThemeMode(pref));
         }
+        let mut black_background = app.settings.black_background;
+        let detail = "Applies in dark mode.";
+        if form_toggle_detail(ui, t, "Black background", detail, &mut black_background).changed() {
+            queue.push(A::SetBlackBackground(black_background));
+        }
         let names: Vec<&str> = ThemeFamily::ALL.iter().map(|f| f.label()).collect();
         let saved = app.settings.theme_family;
         let mut fam = ThemeFamily::ALL
@@ -363,20 +364,12 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 queue.push(A::PreviewThemeFamily((want != saved).then_some(want)));
             }
         }
-        const HUES: [Palette; 6] = [
-            Palette::Red,
-            Palette::Yellow,
-            Palette::Green,
-            Palette::Cyan,
-            Palette::Blue,
-            Palette::Magenta,
-        ];
-        let colors = HUES.map(|p| t.fg().get_color(p));
-        let mut hue = HUES.iter().position(|&p| p == t.accent_hue);
+        let colors = ACCENTS.map(|p| t.ink(p));
+        let mut hue = ACCENTS.iter().position(|&p| p == t.accent_hue);
         form_row(ui, t, "Accent", |ui| {
             if swatches(ui, t, &colors, &mut hue).changed() {
                 if let Some(i) = hue {
-                    queue.push(A::SetThemeAccent(HUES[i]));
+                    queue.push(A::SetThemeAccent(ACCENTS[i]));
                 }
             }
         });
@@ -691,12 +684,9 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
             // Elevated surface + Outside hairline. Natural height (newlines);
             // horizontal scroll for long lines — outer settings body scrolls
             // vertically (no nested vertical / fixed 320 box that overflowed).
-            crate::components::plate_content_shadow(
-                ui,
-                t.neutral_bg_secondary(),
-                crate::components::pin_shadow(t),
-                Radius::Control.corner(),
-                |ui| {
+            crate::components::own_fill_frame(t, t.neutral_bg_secondary())
+                .corner_radius(Radius::Control.corner())
+                .show(ui, |ui| {
                     ui.set_width(ui_width(ui).max(1.0));
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     crate::components::with_pad_fit(ui, Space::Sm, |ui| {
@@ -712,8 +702,7 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
                                 );
                             });
                     });
-                },
-            );
+                });
         }
     }
 }

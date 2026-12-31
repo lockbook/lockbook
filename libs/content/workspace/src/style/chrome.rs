@@ -143,7 +143,7 @@ fn shadow_ink(t: &Theme) -> Color32 {
 }
 
 /// Soft float under menus, pickers, floating plates (islands).
-pub fn overlay_shadow(t: &Theme) -> Shadow {
+fn overlay_shadow(t: &Theme) -> Shadow {
     Shadow { offset: [0, 4], blur: 12, spread: 0, color: shadow_ink(t) }
 }
 
@@ -167,22 +167,57 @@ pub fn paint_fade(painter: &egui::Painter, rect: Rect, from: Color32, to: Color3
 
 /// Contact shadow for held-in-place chrome (sticky pins).
 /// [`overlay_shadow`]'s blur and ink at half the lift: offset 2, blur 12.
-pub fn pin_shadow(t: &Theme) -> Shadow {
+fn pin_shadow(t: &Theme) -> Shadow {
     Shadow { offset: [0, 2], blur: 12, spread: 0, color: shadow_ink(t) }
 }
 
-/// Canvas plate frame for floating menus / pickers (fill + shadow).
+/// The border of what a shadow lifts, on black, where no shadow shows. It goes
+/// outside, so nothing moves and no content covers it.
 ///
-/// Uses real `inner_margin` so kids are not flush to the edge; Frame’s hardcoded
-/// Inside stroke is acceptable here. For **flush** plates prefer
-/// [`paint_plate`] / [`plate_content`] (Outside stroke).
+/// The shadows are private so that lifting something gives it this border too:
+/// use [`overlay_frame`] or [`pin_frame`], or [`own_fill_frame`] for what shows
+/// on black without one.
+fn lift_border(t: &Theme) -> Stroke {
+    if t.neutral_bg() == Color32::BLACK {
+        Stroke::new(STROKE_HAIRLINE, t.neutral())
+    } else {
+        Stroke::NONE
+    }
+}
+
+fn lifted_frame(t: &Theme, shadow: Shadow) -> Frame {
+    let border = lift_border(t);
+    Frame::new()
+        .shadow(shadow)
+        .stroke(border)
+        .outer_margin(Margin::same(-(border.width as i8)))
+}
+
+/// The frame of anything over the page: sheets, popups, menus, tips, and what
+/// is being dragged.
+pub fn overlay_frame(t: &Theme) -> Frame {
+    lifted_frame(t, overlay_shadow(t))
+}
+
+/// The frame of what sits just off the surface it is part of.
+pub fn pin_frame(t: &Theme) -> Frame {
+    lifted_frame(t, pin_shadow(t))
+}
+
+/// [`pin_frame`] with no border, for what has a color of its own that shows on
+/// a black page: a grey plate, a pinned row, a PDF's paper.
+pub fn own_fill_frame(t: &Theme, fill: Color32) -> Frame {
+    debug_assert_ne!(fill, Color32::BLACK, "nothing would show on a black page");
+    Frame::new().shadow(pin_shadow(t)).fill(fill)
+}
+
+/// Canvas plate frame for floating menus / pickers (fill + shadow).
 pub fn canvas_overlay_frame(t: &Theme, inner_pad: Space) -> Frame {
     let p = inner_pad.pts() as i8;
-    Frame::new()
+    overlay_frame(t)
         .fill(t.neutral_bg())
         .corner_radius(Radius::Control.corner())
         .inner_margin(Margin::same(p))
-        .shadow(overlay_shadow(t))
 }
 
 /// Fill + hairline on a known rect. **`StrokeKind::Outside`** so later child
@@ -228,13 +263,10 @@ pub fn plate_content(
     out.response
 }
 
-/// Fill on a known rect, lifted off what's under it by `shadow`.
-pub fn paint_plate_shadow(
-    ui: &Ui, rect: Rect, radius: impl Into<CornerRadius>, fill: Color32, shadow: Shadow,
-) {
-    let radius = radius.into();
-    ui.painter().add(shadow.as_shape(rect, radius));
-    ui.painter().rect_filled(rect, radius, fill);
+/// A list's box in a sheet: the sheet's own fill, lifted off it.
+pub fn paint_plate_shadow(ui: &Ui, rect: Rect, radius: impl Into<CornerRadius>, t: &Theme) {
+    let frame = pin_frame(t).fill(t.neutral_bg()).corner_radius(radius);
+    ui.painter().add(frame.paint(rect));
 }
 
 /// The hairline around a surface that is part of the note (a code block, a
@@ -242,20 +274,17 @@ pub fn paint_plate_shadow(
 pub fn paint_doc_border(
     painter: &egui::Painter, rect: Rect, radius: impl Into<CornerRadius>, t: &Theme,
 ) {
-    let stroke = egui::Stroke::new(1.0, t.neutral_bg_tertiary());
+    let stroke = egui::Stroke::new(1.0, t.neutral());
     painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
 }
 
-/// [`plate_content`] lifted by `shadow` instead of outlined.
-pub fn plate_content_shadow(
-    ui: &mut Ui, fill: Color32, shadow: Shadow, radius: impl Into<CornerRadius>,
-    add: impl FnOnce(&mut Ui),
+/// [`plate_content`] with no outline.
+pub fn plate_content_plain(
+    ui: &mut Ui, fill: Color32, radius: impl Into<CornerRadius>, add: impl FnOnce(&mut Ui),
 ) -> Response {
     Frame::new()
         .fill(fill)
-        .shadow(shadow)
         .corner_radius(radius)
-        .inner_margin(0.0)
         .show(ui, add)
         .response
 }
@@ -267,15 +296,13 @@ pub const DRAG_OPACITY: f32 = 0.5;
 pub const DROP_LINE_REACH: f32 = 4.0;
 
 /// Where a drag lands between others, from `start` to `end` along the flow
-/// (across a list, down a column or a line of text): a soft capsule, a line
-/// down its middle, and a hollow dot at `start`. One mark for every drop.
+/// (across a list, down a column or a line of text): a line with a hollow dot
+/// at `start`. One mark for every drop.
 pub fn paint_drop_line(painter: &egui::Painter, start: Pos2, end: Pos2, t: &Theme) {
-    let primary = t.accent_bg();
-    let (dot, half, wash) = (DROP_LINE_REACH, 1.25, 3.0);
+    let primary = t.accent();
+    let (dot, half) = (DROP_LINE_REACH, 1.25);
     let along = (end - start).normalized();
     let across = vec2(along.y.abs(), along.x.abs());
-    let capsule = Rect::from_two_pos(start, end).expand2(across * wash);
-    painter.rect_filled(capsule, CornerRadius::same(3), primary.gamma_multiply(0.18));
     let head = start + along * dot;
     let line = Rect::from_two_pos(head, end).expand2(across * half);
     painter.rect_filled(line, CornerRadius::same(1), primary);
@@ -284,7 +311,7 @@ pub fn paint_drop_line(painter: &egui::Painter, start: Pos2, end: Pos2, t: &Them
 }
 
 /// The slot something was lifted out of: shaded in from its edges, most
-/// under the top one, as if pressed into the surface.
+/// under the top one, as if pressed into the surface. On black, outlined.
 pub fn paint_inset_shadow(
     painter: &egui::Painter, rect: Rect, radius: impl Into<CornerRadius>, t: &Theme,
 ) {
@@ -302,6 +329,7 @@ pub fn paint_inset_shadow(
             StrokeKind::Inside,
         );
     }
+    painter.rect_stroke(rect, radius, lift_border(t), StrokeKind::Inside);
 }
 
 /// One chip in a shortcut badge.

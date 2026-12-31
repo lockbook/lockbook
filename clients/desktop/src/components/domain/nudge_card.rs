@@ -12,7 +12,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Id, Pos2, Rect, Stroke, StrokeKind, Ui,
     pos2, vec2,
 };
-use workspace_rs::style::interact::{ControlFills, interact_fill_response};
+use workspace_rs::style::interact::{interact_fill_response, step_fills};
 use workspace_rs::style::layout::PadContent;
 
 use crate::components::{Radius, STROKE_HAIRLINE, Theme, phosphor, phosphor_font_id, sense_click};
@@ -53,7 +53,7 @@ impl PadContent for NudgeCard<'_> {
             rect,
             Radius::Control.corner(),
             bg,
-            Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+            Stroke::new(STROKE_HAIRLINE, t.neutral()),
             StrokeKind::Inside,
         );
 
@@ -82,32 +82,25 @@ impl PadContent for NudgeCard<'_> {
         let bar_y = y0 + HEADER_H + HEADER_TO_BAR;
         let track = Rect::from_min_max(pos2(x0, bar_y), pos2(x1, bar_y + BAR_H));
         ui.painter()
-            .rect_filled(track, CornerRadius::same(2), t.neutral_bg_tertiary());
-        let (frac, bar_color) = if self.has_files {
-            (2.0 / 3.0, accent)
-        } else {
-            (1.0 / 3.0, t.neutral_fg_secondary())
-        };
+            .rect_filled(track, CornerRadius::same(2), t.neutral());
+        let (frac, bar_color) =
+            if self.has_files { (2.0 / 3.0, accent) } else { (1.0 / 3.0, t.neutral_fg()) };
         let filled = Rect::from_min_size(track.min, vec2(track.width() * frac, BAR_H));
         ui.painter()
             .rect_filled(filled, CornerRadius::same(2), bar_color);
 
         // Step 1: Create account (always completed)
         let r1_y = bar_y + BAR_H + BAR_TO_ROWS;
-        paint_done_row(ui, t, bg, green, x0, x1, r1_y, "Create account");
+        paint_done_row(ui, t, green, x0, x1, r1_y, "Create account");
 
         // Step 2: Create or import a file
         let r2_y = r1_y + ROW_H + ROW_GAP;
         if self.has_files {
-            paint_done_row(ui, t, bg, green, x0, x1, r2_y, "Create or import a file");
+            paint_done_row(ui, t, green, x0, x1, r2_y, "Create or import a file");
         } else {
             let r2_rect = Rect::from_min_max(pos2(x0 - 4.0, r2_y), pos2(x1 + 4.0, r2_y + ROW_H));
             let resp = ui.interact(r2_rect, Id::unique("nudge_create_file_row"), sense_click());
-            let fills = ControlFills {
-                rest: t.neutral_bg_secondary(),
-                hover: t.neutral_bg_tertiary(),
-                press: t.neutral_bg_tertiary().lerp_to_gamma(t.neutral_fg(), 0.08),
-            };
+            let fills = step_fills(t, t.neutral_bg_secondary());
             let fill = interact_fill_response(ui.ctx(), &resp, fills);
             ui.painter().rect_filled(r2_rect, Radius::Sm.corner(), fill);
 
@@ -146,11 +139,7 @@ impl PadContent for NudgeCard<'_> {
         let r3_cy = r3_rect.center().y;
 
         if self.has_files {
-            let fills = ControlFills {
-                rest: bg.lerp_to_gamma(accent, 0.10),
-                hover: bg.lerp_to_gamma(accent, 0.18),
-                press: bg.lerp_to_gamma(accent, 0.26),
-            };
+            let fills = step_fills(t, t.selection());
             let fill = interact_fill_response(ui.ctx(), &resp, fills);
             ui.painter().rect_filled(r3_rect, Radius::Sm.corner(), fill);
             ui.painter()
@@ -173,17 +162,13 @@ impl PadContent for NudgeCard<'_> {
                 accent,
             );
         } else {
-            let fills = ControlFills {
-                rest: Color32::TRANSPARENT,
-                hover: t.neutral_bg_secondary(),
-                press: t.neutral_bg_tertiary(),
-            };
+            let fills = step_fills(t, bg);
             let fill = interact_fill_response(ui.ctx(), &resp, fills);
             ui.painter().rect_filled(r3_rect, Radius::Sm.corner(), fill);
             ui.painter().circle_stroke(
                 pos2(x0 + 8.0, r3_cy),
                 6.2,
-                Stroke::new(1.2, t.neutral_bg_tertiary()),
+                Stroke::new(1.2, t.neutral_fg_secondary()),
             );
             paint_clipped_label(
                 ui,
@@ -203,13 +188,11 @@ impl PadContent for NudgeCard<'_> {
     }
 }
 
-fn paint_done_row(
-    ui: &Ui, t: &Theme, bg: Color32, green: Color32, x0: f32, x1: f32, y: f32, label: &str,
-) {
+fn paint_done_row(ui: &Ui, t: &Theme, green: Color32, x0: f32, x1: f32, y: f32, label: &str) {
     let row_rect = Rect::from_min_max(pos2(x0, y), pos2(x1, y + ROW_H));
     let cy = y + ROW_H / 2.0;
     ui.painter()
-        .circle_filled(pos2(x0 + 8.0, cy), 6.5, bg.lerp_to_gamma(green, 0.20));
+        .circle_filled(pos2(x0 + 8.0, cy), 6.5, t.tint(green));
     paint_icon_centered(ui.painter(), pos2(x0 + 8.0, cy), phosphor::CHECK, 9.0, green);
     paint_clipped_label(
         ui,

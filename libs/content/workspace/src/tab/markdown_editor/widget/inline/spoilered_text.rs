@@ -4,14 +4,12 @@ use crate::tab::markdown_editor::MdRender;
 use crate::tab::markdown_editor::TouchTarget;
 use crate::tab::markdown_editor::input::Event;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::{Format, Layout};
-use crate::theme::palette_v2::ThemeExt as _;
 use lb_rs::model::text::offset_types::Grapheme;
 
 impl<'ast> MdRender {
     pub fn text_format_spoilered_text(&self, node: &AstNode<'_>, parent: &AstNode<'_>) -> Format {
         let parent_text_format = self.text_format(parent);
-        let theme = self.ctx.get_lb_theme();
-        let bg = theme.neutral_bg_secondary();
+        let bg = self.code_fill();
         // Reveal when the user tapped this spoiler OR the cursor /
         // selection sits on it (so editing within reveals automatically).
         // `sourcepos_to_range` matches `node_range` for spoilers

@@ -22,7 +22,7 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::{
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::markdown_editor::{Syntax, View};
 use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet};
-use crate::theme::palette_v2::{ThemeExt as _, readable_on};
+use crate::theme::palette_v2::ThemeExt as _;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use crate::resolvers::LinkState;
@@ -45,15 +45,13 @@ impl<'ast> MdRender {
         Format { color, underline: true, ..parent_text_format }
     }
 
-    /// A chip's format: the link colour on a surface washed toward it, read
-    /// against that surface, with no underline (the pill is the affordance).
+    /// A chip's format: the link colour on a tint of it, with no underline (the
+    /// pill is the affordance).
     /// Paired with `StyleInfo { chip: true }`, the wrap layout paints the pill.
     pub fn text_format_link_pill(&self, parent: &AstNode<'_>, state: LinkState) -> Format {
         let link = self.text_format_link(parent, state);
-        let surface = self.ctx.get_lb_theme().neutral_bg_secondary();
-        let background = surface.lerp_to_gamma(link.color, CHIP_WASH);
-        let color = readable_on(link.color, background);
-        Format { background, underline: false, color, ..link }
+        let background = self.ctx.get_lb_theme().tint(link.color);
+        Format { background, underline: false, ..link }
     }
 
     pub(crate) fn link_is_auto(&self, node: &'ast AstNode<'ast>, url: &str) -> bool {
@@ -959,8 +957,6 @@ pub enum LinkMenuAction {
 const ICON_SLOT: &str = "\u{2003}";
 /// Chips wider than this, in points, are cut short, wherever they are.
 const CHIP_MAX: f32 = 300.0;
-/// How far a chip's surface leans toward its link colour.
-const CHIP_WASH: f32 = 0.1;
 /// How far a cut chip's fade reaches back into its text, in ems.
 const CHIP_FADE_EMS: f32 = 1.5;
 

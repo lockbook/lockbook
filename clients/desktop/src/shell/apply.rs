@@ -28,7 +28,9 @@ use super::action::{
 use super::ops::{is_pinned, note_files_changed, refresh_pinned};
 use super::prefs::AccountPanel;
 use super::session::Ready;
-use crate::components::{set_mode_preference, set_theme_accent, set_theme_family};
+use crate::components::{
+    set_black_background, set_mode_preference, set_theme_accent, set_theme_family,
+};
 use tracing::instrument;
 
 #[instrument(level = "trace", skip_all, fields(action = action.name()))]
@@ -782,6 +784,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             app.settings.theme_accent = Some(accent);
             set_theme_accent(ctx, accent);
+            let _ = app.settings.to_file();
+        }
+        A::SetBlackBackground(on) => {
+            app.settings.black_background = on;
+            set_black_background(ctx, on);
             let _ = app.settings.to_file();
         }
         A::PreviewThemeAccent(accent) => {

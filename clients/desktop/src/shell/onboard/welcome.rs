@@ -250,7 +250,7 @@ fn server_caption(
     let resp = ui.interact(rect, Id::unique("onboard_server_caption"), sense_click());
     let over = ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
     let ink = if over { t.neutral_fg() } else { t.neutral_fg_secondary() };
-    let dot_color = if custom { t.accent() } else { t.fg().green.gamma_multiply(0.85) };
+    let dot_color = if custom { t.accent() } else { t.fg().green };
 
     let dot_center = pos2(rect.left() + pad_x + dot_r, rect.center().y);
     ui.painter().circle_filled(dot_center, dot_r, dot_color);

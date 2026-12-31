@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use crate::style::chrome::{Radius, STROKE_HAIRLINE, phosphor, pin_shadow};
+use crate::style::chrome::{Radius, STROKE_HAIRLINE, own_fill_frame, phosphor};
 use crate::style::color::Theme;
 use crate::style::{
     Space, ThemeExt as _, TypeRole, claim, context_menu, control_height, icon_button_glyph, island,
@@ -818,7 +818,7 @@ impl PdfViewer {
                         if page_rect.intersects(viewport) {
                             let paint_location = page_rect.translate(draw_adjustment);
                             ui.painter()
-                                .add(pin_shadow(&t).as_shape(paint_location, 0.));
+                                .add(own_fill_frame(&t, Color32::WHITE).paint(paint_location));
                             let img = self.get_page(idx);
                             img.paint_at(ui, paint_location);
 

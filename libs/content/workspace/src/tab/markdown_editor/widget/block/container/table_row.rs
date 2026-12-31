@@ -1,9 +1,11 @@
 use comrak::nodes::AstNode;
 use egui::{Pos2, Rangef, Rect, Stroke, Ui, Vec2};
 
+use crate::style::context_menu;
 use crate::tab::markdown_editor::MdRender;
 use crate::tab::markdown_editor::selection::Selected;
 use crate::tab::markdown_editor::table::TableCellBox;
+use crate::tab::markdown_editor::table::chrome::column_handle_id;
 use crate::tab::markdown_editor::widget::block::drag::DragUnit;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::Format;
 use crate::theme::palette_v2::ThemeExt as _;
@@ -34,8 +36,7 @@ impl<'ast> MdRender {
         // draw row backgrounds
         let row_rect = Rect::from_min_size(top_left, Vec2::new(width, height));
         if is_header_row {
-            ui.painter()
-                .rect_filled(row_rect, 1., self.ctx.get_lb_theme().neutral_bg_secondary());
+            ui.painter().rect_filled(row_rect, 1., self.code_fill());
         }
 
         // what a scrolled table hides has no box
@@ -66,8 +67,17 @@ impl<'ast> MdRender {
             }
         }
 
+        // a column whose menu is open has no selection to show it by
+        let key = self.table_row_key(node.parent().unwrap().first_child().unwrap());
+        for (_, _, cell_box) in &cells {
+            if context_menu::is_open_id(ui.ctx(), column_handle_id(key, cell_box.column)) {
+                let color = self.ctx.get_lb_theme().selection();
+                ui.painter().rect_filled(cell_box.rect, 0.0, color);
+            }
+        }
+
         // draw interior decorations
-        let stroke = Stroke { width: 1., color: self.ctx.get_lb_theme().neutral_bg_tertiary() };
+        let stroke = Stroke { width: 1., color: self.ctx.get_lb_theme().neutral() };
         if !is_header_row {
             ui.painter()
                 .hline(Rangef::new(top_left.x, top_left.x + width), top_left.y, stroke);

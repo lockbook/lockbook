@@ -22,7 +22,7 @@ use egui::{Align, FontId, Id, Layout, Rect, Response, Stroke, TextFormat, Ui, po
 use crate::components::foundation::chrome::{
     Radius, STROKE_HAIRLINE, TOGGLE_ANIM_SECS, control_height, phosphor, phosphor_ui_font_id,
 };
-use crate::components::foundation::color::{FG_HOVER, Theme};
+use crate::components::foundation::color::{HOVER, Theme};
 use crate::components::foundation::interact::sense_click;
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
 use crate::components::foundation::space::Space;
@@ -132,10 +132,9 @@ pub fn toggle(ui: &mut Ui, t: &Theme, on: &mut bool) -> Response {
 /// PAD_GROUP_Y (Sm)
 /// ```
 pub fn form_group(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui)) -> Response {
-    crate::components::foundation::chrome::plate_content_shadow(
+    crate::components::foundation::chrome::plate_content_plain(
         ui,
         t.neutral_bg(),
-        egui::Shadow::NONE,
         Radius::Control.corner(),
         |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -350,7 +349,7 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
     let fill = if *on {
         t.accent()
     } else if over {
-        t.wash_toward_neutral_fg(ground, FG_HOVER)
+        t.step(ground, HOVER)
     } else {
         ground
     };
@@ -358,7 +357,7 @@ pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
         box_rect,
         Radius::Sm.corner(),
         fill,
-        Stroke::new(STROKE_HAIRLINE, if *on { t.accent() } else { t.neutral() }),
+        Stroke::new(STROKE_HAIRLINE, if *on { t.accent() } else { t.neutral_fg_secondary() }),
         egui::StrokeKind::Inside,
     );
     if *on {

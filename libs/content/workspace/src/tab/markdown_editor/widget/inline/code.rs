@@ -13,7 +13,7 @@ impl<'ast> MdRender {
 
         Format {
             color,
-            background: theme.neutral_bg_secondary(),
+            background: self.code_fill(),
             bold: false, // SF Mono does not have bold variants for numbers (it does have italic)
             ..self.text_format_code_block(parent)
         }

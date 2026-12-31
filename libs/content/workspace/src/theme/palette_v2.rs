@@ -5,7 +5,10 @@ use egui::{
 use epaint::hex_color;
 use serde::{Deserialize, Serialize};
 
-use crate::style::color::{oklch_to_srgb, srgb_to_oklch};
+use crate::style::color::{
+    HOVER, LINE, PRESS, QUIET, SOLID_STEP, STEP, TEXT, TINT, TINT_COLOR, apca, nearest,
+    oklch_to_srgb, score_on, srgb_to_oklch,
+};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Theme {
@@ -16,15 +19,17 @@ pub struct Theme {
     pub bright: ThemeVariant,
 
     /// The hue behind selection, the cursor, links, and checked boxes.
+    /// Black is the theme's own text color.
     pub accent_hue: Palette,
 }
 
+/// Each mode's colors, across two variants: light text and hues are `dim`'s on
+/// the `bright` white page, with `bright` black for body text; dark is the
+/// other way around.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct ThemeVariant {
     #[serde(with = "color32_hex")]
     pub black: Color32,
-    #[serde(with = "color32_hex")]
-    pub grey: Color32,
     #[serde(with = "color32_hex")]
     pub red: Color32,
     #[serde(with = "color32_hex")]
@@ -77,37 +82,32 @@ impl Theme {
         }
     }
 
-    /// Accent ink (selection, folders, links).
-    pub fn accent(&self) -> Color32 {
-        self.fg().get_color(self.accent_hue)
+    /// `hue` as text on the page.
+    pub fn ink(&self, hue: Palette) -> Color32 {
+        match hue {
+            Palette::Black => self.neutral_fg(),
+            hue => self.fg().get_color(hue),
+        }
     }
 
-    /// Accent from the background pole, for washes and tints under content.
-    pub fn accent_bg(&self) -> Color32 {
-        self.bg().get_color(self.accent_hue)
+    /// Accent ink (folders, links).
+    pub fn accent(&self) -> Color32 {
+        self.ink(self.accent_hue)
     }
 
     /// The selection's highlight: one opaque color, whatever it lies over.
     pub fn selection(&self) -> Color32 {
-        self.accent_bg().lerp_to_gamma(self.neutral_bg(), 0.7)
+        self.tint(self.accent())
     }
 
-    /// The highlight for what would hide it, like an image: goes over it, and
-    /// over the page comes to [`Self::selection`].
+    /// The highlight for what would hide it, like an image: goes over it.
     pub fn selection_tint(&self) -> Color32 {
-        self.accent_bg().gamma_multiply(0.3)
+        self.accent().gamma_multiply(0.3)
     }
 
     /// Destructive ink — theme red.
     pub fn danger(&self) -> Color32 {
         self.fg().red
-    }
-
-    pub fn bg(&self) -> ThemeVariant {
-        match self.current {
-            Mode::Light => self.bright,
-            Mode::Dark => self.dim,
-        }
     }
 
     pub fn light(&self) -> bool {
@@ -130,48 +130,63 @@ impl Theme {
         }
     }
 
-    /// Returns the secondary foreground neutral color i.e. off-black in light
-    /// mode, off-white in dark mode. Used for de-emphasized foreground elements
-    /// like markdown list markers and file tree icons.
+    /// Quiet grey text ([`QUIET`]), for de-emphasized foreground elements like
+    /// markdown list markers and file tree icons.
     pub fn neutral_fg_secondary(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.5),
-            Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.5),
-        }
+        let (page, text) = (self.neutral_bg(), self.neutral_fg());
+        let score = QUIET.of(self.current);
+        nearest(|t| page.lerp_to_gamma(text, t), |grey| apca(grey, page) >= score)
     }
 
-    /// Mid neutral (grey) — borders / strokes.
+    /// The grey of borders, dividers, outlines, and tracks ([`LINE`]).
     pub fn neutral(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.3),
-            Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.25),
-        }
+        self.farther(self.neutral_bg(), LINE.of(self.current))
     }
 
-    /// Wash amount: rest → `neutral_fg` on hover.
-    pub const HOVER_WASH: f32 = 0.05;
-    /// Wash amount: rest → `neutral_fg` while pressed.
-    pub const PRESS_WASH: f32 = 0.10;
-
-    /// `rest` blended toward `neutral_fg` by `amount` (clamped 0..=1).
-    pub fn wash_toward_neutral_fg(&self, rest: Color32, amount: f32) -> Color32 {
-        rest.lerp_to_gamma(self.neutral_fg(), amount.clamp(0.0, 1.0))
-    }
-
-    /// Tertiary background — controls / raised plates on secondary bg.
-    pub fn neutral_bg_tertiary(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.15),
-            Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.15),
-        }
-    }
-
-    /// Secondary background — panels / chrome.
+    /// Secondary background — panels / chrome, one step off the page.
     pub fn neutral_bg_secondary(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey,
-            Mode::Dark => self.dim.grey,
+        self.step(self.neutral_bg(), 1.0)
+    }
+
+    /// `ground`, `steps` farther from the page ([`STEP`]).
+    pub fn step(&self, ground: Color32, steps: f32) -> Color32 {
+        if steps <= 0.0 { ground } else { self.farther(ground, steps * STEP.of(self.current)) }
+    }
+
+    /// `ground` moved away from the page until it costs `points` more, which
+    /// is black text's to lose in light mode and white text's in dark.
+    fn farther(&self, ground: Color32, points: f32) -> Color32 {
+        let pole = match self.current {
+            Mode::Light => Color32::BLACK,
+            Mode::Dark => Color32::WHITE,
+        };
+        let left = apca(pole, ground) - points;
+        nearest(|t| ground.lerp_to_gamma(pole, t), |fill| apca(pole, fill) <= left)
+    }
+
+    /// The background behind something `color` marks: off the page by [`TINT`],
+    /// with some of the color's hue in it.
+    pub fn tint(&self, color: Color32) -> Color32 {
+        let grey = self.farther(self.neutral_bg(), TINT.of(self.current));
+        if color == self.neutral_fg() {
+            return grey;
         }
+        let (_, chroma, hue) = srgb_to_oklch(color);
+        let (l, ..) = srgb_to_oklch(grey);
+        oklch_to_srgb(l, chroma.min(TINT_COLOR.of(self.current)), hue)
+    }
+
+    /// The solid fill `color`, `steps` on ([`SOLID_STEP`]). It moves away from
+    /// the page, so the page-colored label on it gets easier to read; the text
+    /// color has no room to, so it moves back.
+    pub fn solid_step(&self, color: Color32, steps: f32) -> Color32 {
+        if steps <= 0.0 {
+            return color;
+        }
+        let (l, c, h) = srgb_to_oklch(color);
+        let lighter = self.dark() != (color == self.neutral_fg());
+        let by = steps * SOLID_STEP;
+        oklch_to_srgb(if lighter { l + by } else { l - by }, c, h)
     }
 
     /// Primary background — editable content / extreme bg.
@@ -181,63 +196,6 @@ impl Theme {
             Mode::Dark => self.dim.black,
         }
     }
-}
-
-/// Accents must reach this APCA lightness contrast (|Lc|) against their
-/// mode's page to read as text.
-pub const MIN_TEXT_LC: f32 = 50.0;
-
-/// APCA (0.0.98G-4g) lightness contrast of `text` on `background`, as
-/// |Lc|, 0 to about 106. Unlike WCAG's ratio it weighs which is text and
-/// which is ground, so light-on-dark and dark-on-light score differently.
-pub fn apca(text: Color32, background: Color32) -> f32 {
-    fn luminance(c: Color32) -> f32 {
-        let channel = |v: u8| (v as f32 / 255.0).powf(2.4);
-        let y = 0.2126729 * channel(c.r()) + 0.7151522 * channel(c.g()) + 0.072175 * channel(c.b());
-        // soft clamp near black
-        if y < 0.022 { y + (0.022 - y).powf(1.414) } else { y }
-    }
-    let (t, b) = (luminance(text), luminance(background));
-    let c = if b > t {
-        (b.powf(0.56) - t.powf(0.57)) * 1.14
-    } else {
-        (b.powf(0.65) - t.powf(0.62)) * 1.14
-    };
-    if c.abs() < 0.1 { 0.0 } else { (c.abs() - 0.027) * 100.0 }
-}
-
-/// Accents keep at most this OKLCH chroma; a tint made for a filled
-/// control is too saturated for text.
-pub const MAX_TEXT_CHROMA: f32 = 0.20;
-
-/// `color` with its OKLCH chroma capped at `max`, hue and lightness kept.
-pub fn capped_chroma(color: Color32, max: f32) -> Color32 {
-    let (l, c, h) = srgb_to_oklch(color);
-    if c <= max { color } else { oklch_to_srgb(l, max, h) }
-}
-
-/// `color`, moved toward black or white (whichever reads better on
-/// `background`) just far enough to read as text on it.
-pub fn readable_on(color: Color32, background: Color32) -> Color32 {
-    let lc = MIN_TEXT_LC;
-    if apca(color, background) >= lc {
-        return color;
-    }
-    let target = if apca(Color32::BLACK, background) >= apca(Color32::WHITE, background) {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..12 {
-        let mid = (lo + hi) / 2.0;
-        if apca(color.lerp_to_gamma(target, mid), background) >= lc {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    color.lerp_to_gamma(target, hi)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -317,20 +275,31 @@ impl Theme {
         Self { current, dim, bright, accent_hue }.readable()
     }
 
-    /// The theme with each accent moved just far enough to read as text on
-    /// its mode's page ([`readable_on`]): `dim` is light mode's ink on
-    /// `bright.white`, `bright` dark mode's on `dim.black`.
+    /// The theme with each hue moved just far enough to read as text on its
+    /// mode's page ([`TEXT`]).
     pub fn readable(mut self) -> Self {
-        let read_on = |v: &mut ThemeVariant, ground: Color32| {
-            for c in
-                [&mut v.red, &mut v.green, &mut v.yellow, &mut v.blue, &mut v.magenta, &mut v.cyan]
-            {
-                *c = readable_on(capped_chroma(*c, MAX_TEXT_CHROMA), ground);
-            }
-        };
         let (light_page, dark_page) = (self.bright.white, self.dim.black);
-        read_on(&mut self.dim, light_page);
-        read_on(&mut self.bright, dark_page);
+        for (hues, page, score) in
+            [(&mut self.dim, light_page, TEXT.light), (&mut self.bright, dark_page, TEXT.dark)]
+        {
+            for hue in [
+                &mut hues.red,
+                &mut hues.green,
+                &mut hues.yellow,
+                &mut hues.blue,
+                &mut hues.magenta,
+                &mut hues.cyan,
+            ] {
+                *hue = score_on(*hue, page, score);
+            }
+        }
+        self
+    }
+
+    /// The theme with black for its dark page. Its hues stay as they are: what
+    /// reads on a dark page reads better on black.
+    pub fn with_black_page(mut self) -> Self {
+        self.dim.black = Color32::BLACK;
         self
     }
 
@@ -344,12 +313,13 @@ impl Theme {
         self
     }
 
-    /// Lockbook's own theme, and the default.
+    /// Lockbook's own theme, and the default. Darker than its dark page and
+    /// tints go dull; lighter and red pales, and the page looks grey, not dark.
     pub fn mnemonic(current: Mode) -> Self {
         Self {
             current,
             dim: ThemeVariant {
-                black: hex_color!("#101010"),
+                black: hex_color!("#171717"),
                 red: hex_color!("#D83246"),
                 green: hex_color!("#00B371"),
                 yellow: hex_color!("#CD9900"),
@@ -357,12 +327,10 @@ impl Theme {
                 magenta: hex_color!("#7855AA"),
                 cyan: hex_color!("#00B1C2"),
                 white: hex_color!("#FFFFFF"),
-                grey: hex_color!("#1D1D1D"),
             },
             accent_hue: Palette::Blue,
             bright: ThemeVariant {
                 black: hex_color!("#101010"),
-                grey: hex_color!("#F6F6F6"),
                 red: hex_color!("#FF6E86"),
                 green: hex_color!("#67E4B6"),
                 yellow: hex_color!("#FFDB70"),
@@ -375,24 +343,23 @@ impl Theme {
         .readable()
     }
 
+    /// Apple's default system colors on its dark grey page. Magenta is purple.
     pub fn apple(current: Mode) -> Self {
         Self {
             current,
             dim: ThemeVariant {
-                black: hex_color!("#000000"),
-                grey: hex_color!("#1D1D1D"),
+                black: hex_color!("#1C1C1E"),
                 white: hex_color!("#FFFFFF"),
                 red: hex_color!("#FF383C"),
                 green: hex_color!("#34C759"),
                 yellow: hex_color!("#FFCC00"),
-                blue: hex_color!("#006BC9"),
+                blue: hex_color!("#0088FF"),
                 magenta: hex_color!("#CB30E0"),
                 cyan: hex_color!("#00C0E8"),
             },
             accent_hue: Palette::Blue,
             bright: ThemeVariant {
                 black: hex_color!("#000000"),
-                grey: hex_color!("#F6F6F6"),
                 white: hex_color!("#FFFFFF"),
                 red: hex_color!("#FF4245"),
                 green: hex_color!("#30D158"),
@@ -405,36 +372,29 @@ impl Theme {
         .readable()
     }
 
-    pub fn apple_macos(current: Mode) -> Self {
-        let mut theme = Self::apple(current);
-        theme.dim.black = hex_color!("#101010");
-        theme.readable()
-    }
-
-    pub fn darcula(current: Mode) -> Self {
+    /// Light is Dracula's own light theme, Alucard.
+    pub fn dracula(current: Mode) -> Self {
         Self {
             current,
             dim: ThemeVariant {
-                black: hex_color!("#1C1B22"),
-                grey: hex_color!("#353745"),
-                white: hex_color!("#FFFFFF"),
+                black: hex_color!("#282A36"),
                 red: hex_color!("#CB3A2A"),
                 green: hex_color!("#14710A"),
-                yellow: hex_color!("#FFB86C"),
+                yellow: hex_color!("#846E15"),
                 blue: hex_color!("#644AC9"),
                 magenta: hex_color!("#A3144D"),
                 cyan: hex_color!("#036A96"),
+                white: hex_color!("#F8F8F2"),
             },
             bright: ThemeVariant {
                 black: hex_color!("#1F1F1F"),
-                white: hex_color!("#FFFBEB"),
-                grey: hex_color!("#CFCFDE"),
                 red: hex_color!("#FF5555"),
                 green: hex_color!("#50FA7B"),
                 yellow: hex_color!("#F1FA8C"),
                 blue: hex_color!("#BD93F9"),
                 magenta: hex_color!("#FF79C6"),
                 cyan: hex_color!("#8BE9FD"),
+                white: hex_color!("#FFFBEB"),
             },
             accent_hue: Palette::Blue,
         }
@@ -446,25 +406,23 @@ impl Theme {
             current,
             dim: ThemeVariant {
                 black: hex_color!("#1E1F22"),
-                grey: hex_color!("#2B2D30"),
-                white: hex_color!("#DFE1E5"),
-                red: hex_color!("#DB5860"),
-                green: hex_color!("#59A869"),
-                yellow: hex_color!("#C56823"),
+                red: hex_color!("#DB3B4B"),
+                green: hex_color!("#208A3C"),
+                yellow: hex_color!("#FFAF0F"),
                 blue: hex_color!("#3574F0"),
-                magenta: hex_color!("#871094"),
-                cyan: hex_color!("#00627A"),
+                magenta: hex_color!("#834DF0"),
+                cyan: hex_color!("#039BA1"),
+                white: hex_color!("#DFE1E5"),
             },
             bright: ThemeVariant {
-                black: hex_color!("#27282E"),
-                grey: hex_color!("#EBECF0"),
+                black: hex_color!("#080808"),
+                red: hex_color!("#DB5C5C"),
+                green: hex_color!("#57965C"),
+                yellow: hex_color!("#F2C55C"),
+                blue: hex_color!("#3574F0"),
+                magenta: hex_color!("#A571E6"),
+                cyan: hex_color!("#24A394"),
                 white: hex_color!("#FFFFFF"),
-                red: hex_color!("#FF6B68"),
-                green: hex_color!("#A5C261"),
-                yellow: hex_color!("#CC7832"),
-                blue: hex_color!("#6897BB"),
-                magenta: hex_color!("#9876AA"),
-                cyan: hex_color!("#A9B7C6"),
             },
             accent_hue: Palette::Blue,
         }
@@ -475,58 +433,55 @@ impl Theme {
         Self {
             current,
             dim: ThemeVariant {
-                black: hex_color!("#1E1E1E"),
-                grey: hex_color!("#333333"),
-                white: hex_color!("#ffffff"),
-                red: hex_color!("#D0372D"),
-                green: hex_color!("#377E22"),
-                yellow: hex_color!("#6F5529"),
-                blue: hex_color!("#0000F5"),
-                magenta: hex_color!("#96261F"),
-                cyan: hex_color!("#3478C6"),
+                black: hex_color!("#1F1F1F"),
+                red: hex_color!("#E51400"),
+                green: hex_color!("#007100"),
+                yellow: hex_color!("#BF8803"),
+                blue: hex_color!("#005FB8"),
+                magenta: hex_color!("#AF00DB"),
+                cyan: hex_color!("#267F99"),
+                white: hex_color!("#CCCCCC"),
             },
             bright: ThemeVariant {
-                black: hex_color!("#000000"),
-                grey: hex_color!("#F3F3F3"),
+                black: hex_color!("#3B3B3B"),
+                red: hex_color!("#F14C4C"),
+                green: hex_color!("#73C991"),
+                yellow: hex_color!("#CCA700"),
+                blue: hex_color!("#0078D4"),
+                magenta: hex_color!("#C586C0"),
+                cyan: hex_color!("#4EC9B0"),
                 white: hex_color!("#FFFFFF"),
-                red: hex_color!("#D0372D"),
-                green: hex_color!("#6BA456"),
-                yellow: hex_color!("#DCDCAF"),
-                blue: hex_color!("#679BD1"),
-                magenta: hex_color!("#C5947C"),
-                cyan: hex_color!("#3478C6"),
             },
-            accent_hue: Palette::Cyan,
+            accent_hue: Palette::Blue,
         }
         .readable()
     }
 
+    /// Latte and Mocha; magenta is mauve.
     pub fn catppuccin(current: Mode) -> Self {
         Self {
             current,
-            bright: ThemeVariant {
-                black: hex_color!("#4c4f69"),
-                grey: hex_color!("#e6e9ef"),
-                white: hex_color!("#eff1f5"),
-                red: hex_color!("#f38ba8"),
-                green: hex_color!("#a6e3a1"),
-                yellow: hex_color!("#f9e2af"),
-                blue: hex_color!("#89b4fa"),
-                magenta: hex_color!("#eba0ac"),
-                cyan: hex_color!("#94e2d5"),
-            },
             dim: ThemeVariant {
-                black: hex_color!("#11111b"),
-                grey: hex_color!("#1e1e2e"),
-                white: hex_color!("#cdd6f4"),
-                red: hex_color!("#d20f39"),
-                green: hex_color!("#40a02b"),
-                yellow: hex_color!("#df8e1d"),
-                blue: hex_color!("#1e66f5"),
-                magenta: hex_color!("#e64553"),
+                black: hex_color!("#1E1E2E"),
+                red: hex_color!("#D20F39"),
+                green: hex_color!("#40A02B"),
+                yellow: hex_color!("#DF8E1D"),
+                blue: hex_color!("#1E66F5"),
+                magenta: hex_color!("#8839EF"),
                 cyan: hex_color!("#179299"),
+                white: hex_color!("#CDD6F4"),
             },
-            accent_hue: Palette::Red,
+            bright: ThemeVariant {
+                black: hex_color!("#4C4F69"),
+                red: hex_color!("#F38BA8"),
+                green: hex_color!("#A6E3A1"),
+                yellow: hex_color!("#F9E2AF"),
+                blue: hex_color!("#89B4FA"),
+                magenta: hex_color!("#CBA6F7"),
+                cyan: hex_color!("#94E2D5"),
+                white: hex_color!("#EFF1F5"),
+            },
+            accent_hue: Palette::Magenta,
         }
         .readable()
     }
@@ -554,18 +509,15 @@ impl Theme {
         let mut base = egui::Visuals {
             dark_mode: self.current == Mode::Dark,
             override_text_color: None,
+            weak_text_color: Some(self.neutral_fg_secondary()),
             window_fill: self.neutral_bg_secondary(),
             extreme_bg_color: self.neutral_bg(),
-            selection: {
-                let accent = self.accent();
-                let paper = self.neutral_bg();
-                style::Selection {
-                    bg_fill: paper.lerp_to_gamma(accent, 0.25),
-                    // In egui, `selection.stroke.color` is painted as the
-                    // selected text color (and TextEdit caret), so it needs
-                    // full foreground contrast over `bg_fill`.
-                    stroke: Stroke::new(1.0_f32, self.neutral_fg()),
-                }
+            selection: style::Selection {
+                bg_fill: self.selection(),
+                // In egui, `selection.stroke.color` is painted as the
+                // selected text color (and TextEdit caret), so it needs
+                // full foreground contrast over `bg_fill`.
+                stroke: Stroke::new(1.0_f32, self.neutral_fg()),
             },
             hyperlink_color: self.accent(),
             faint_bg_color: self.neutral_bg_secondary(),
@@ -576,35 +528,22 @@ impl Theme {
             ..if self.current == Mode::Light { Visuals::light() } else { Visuals::dark() }
         };
 
-        base.widgets.noninteractive.bg_fill = self.neutral_bg_tertiary();
-        base.widgets.noninteractive.weak_bg_fill = self.neutral_bg_tertiary();
-        base.widgets.noninteractive.fg_stroke.color = self.neutral_fg();
-        base.widgets.noninteractive.bg_stroke.color = self.neutral();
-
-        base.widgets.inactive.bg_fill = self.neutral_bg_tertiary();
-        base.widgets.inactive.weak_bg_fill = self.neutral_bg_tertiary();
-        base.widgets.inactive.fg_stroke.color = self.neutral_fg();
-        base.widgets.inactive.bg_stroke.color = self.neutral();
-
-        // Hover/press are programmatic ink washes on the resting control plate
-        // (tertiary), not a jump to `neutral()` hairline grey.
-        let control_rest = self.neutral_bg_tertiary();
-        base.widgets.hovered.bg_fill = self.wash_toward_neutral_fg(control_rest, Self::HOVER_WASH);
-        base.widgets.hovered.weak_bg_fill =
-            self.wash_toward_neutral_fg(control_rest, Self::HOVER_WASH);
-        base.widgets.hovered.fg_stroke.color = self.neutral_fg();
-        base.widgets.hovered.bg_stroke.color = self.neutral();
-
-        base.widgets.active.bg_fill = self.wash_toward_neutral_fg(control_rest, Self::PRESS_WASH);
-        base.widgets.active.weak_bg_fill =
-            self.wash_toward_neutral_fg(control_rest, Self::PRESS_WASH);
-        base.widgets.active.fg_stroke.color = self.neutral_fg();
-        base.widgets.active.bg_stroke.color = self.neutral();
-
-        base.widgets.open.bg_fill = self.neutral_bg_tertiary();
-        base.widgets.open.weak_bg_fill = self.neutral_bg_tertiary();
-        base.widgets.open.fg_stroke.color = self.neutral_fg();
-        base.widgets.open.bg_stroke.color = self.neutral();
+        // Stock widgets are mostly tracks and rails, so they rest at the line's
+        // cost.
+        let rest = self.neutral();
+        let widgets = &mut base.widgets;
+        for (visuals, fill) in [
+            (&mut widgets.noninteractive, rest),
+            (&mut widgets.inactive, rest),
+            (&mut widgets.hovered, self.step(rest, HOVER)),
+            (&mut widgets.active, self.step(rest, PRESS)),
+            (&mut widgets.open, rest),
+        ] {
+            visuals.bg_fill = fill;
+            visuals.weak_bg_fill = fill;
+            visuals.fg_stroke.color = self.neutral_fg();
+            visuals.bg_stroke.color = self.neutral();
+        }
 
         base
     }
@@ -631,99 +570,74 @@ pub fn username_color(name: &str) -> Palette {
 mod tests {
     use super::*;
 
-    #[test]
-    fn theme_accents_read_on_the_page() {
-        let themes: [fn(Mode) -> Theme; 7] = [
-            Theme::default,
+    const HUES: [Palette; 6] = [
+        Palette::Red,
+        Palette::Green,
+        Palette::Yellow,
+        Palette::Blue,
+        Palette::Magenta,
+        Palette::Cyan,
+    ];
+
+    /// Every theme in both modes, and on black.
+    fn themes() -> impl Iterator<Item = Theme> {
+        let make: [fn(Mode) -> Theme; 6] = [
+            Theme::mnemonic,
             Theme::apple,
-            Theme::apple_macos,
-            Theme::darcula,
+            Theme::dracula,
             Theme::intellij,
             Theme::vscode,
             Theme::catppuccin,
         ];
-        for make in themes {
-            for mode in [Mode::Light, Mode::Dark] {
-                let theme = make(mode);
-                let ground = theme.neutral_bg();
-                for palette in [
-                    Palette::Red,
-                    Palette::Green,
-                    Palette::Yellow,
-                    Palette::Blue,
-                    Palette::Magenta,
-                    Palette::Cyan,
-                ] {
-                    assert!(apca(theme.fg().get_color(palette), ground) >= MIN_TEXT_LC);
-                }
-            }
-        }
+        make.into_iter()
+            .flat_map(|make| [make(Mode::Light), make(Mode::Dark)])
+            .flat_map(|theme| [theme, theme.with_black_page()])
     }
 
-    /// Every accent sits under the chroma cap after `readable()`, and a
-    /// second pass leaves the theme as it is.
+    /// What `fill` costs text on the page.
+    fn cost(theme: &Theme, fill: Color32) -> f32 {
+        let pole = if theme.light() { Color32::BLACK } else { Color32::WHITE };
+        apca(pole, theme.neutral_bg()) - apca(pole, fill)
+    }
+
     #[test]
-    fn theme_accents_stay_under_the_chroma_cap() {
-        let themes: [fn(Mode) -> Theme; 7] = [
-            Theme::default,
-            Theme::apple,
-            Theme::apple_macos,
-            Theme::darcula,
-            Theme::intellij,
-            Theme::vscode,
-            Theme::catppuccin,
-        ];
-        for make in themes {
-            for mode in [Mode::Light, Mode::Dark] {
-                let theme = make(mode);
-                let again = theme.readable();
-                for v in [theme.dim, theme.bright] {
-                    for c in [v.red, v.green, v.yellow, v.blue, v.magenta, v.cyan] {
-                        assert!(srgb_to_oklch(c).1 <= MAX_TEXT_CHROMA + 0.002);
-                    }
-                }
-                for (a, b) in [(theme.dim, again.dim), (theme.bright, again.bright)] {
-                    assert_eq!(
-                        [a.red, a.green, a.yellow, a.blue, a.magenta, a.cyan],
-                        [b.red, b.green, b.yellow, b.blue, b.magenta, b.cyan]
-                    );
-                }
+    fn text_scores_what_the_rules_say() {
+        for theme in themes() {
+            let page = theme.neutral_bg();
+            for hue in HUES {
+                let score = apca(theme.ink(hue), page);
+                assert!(score >= TEXT.of(theme.current), "{hue:?} scores {score}");
             }
+            let score = apca(theme.neutral_fg_secondary(), page);
+            let want = QUIET.of(theme.current);
+            assert!((want..want + 1.5).contains(&score), "quiet grey scores {score}");
         }
     }
 
     #[test]
-    fn system_accents_adjust_to_read_as_text() {
-        let light_accents = [
-            hex_color!("#FF383C"),
-            hex_color!("#FF8D28"),
-            hex_color!("#FFCC00"),
-            hex_color!("#34C759"),
-            hex_color!("#0088FF"),
-            hex_color!("#CB30E0"),
-            hex_color!("#FF2D55"),
-            hex_color!("#8E8E93"),
-        ];
-        let dark_accents = [
-            hex_color!("#FF4245"),
-            hex_color!("#FF9230"),
-            hex_color!("#FFD600"),
-            hex_color!("#30D158"),
-            hex_color!("#0091FF"),
-            hex_color!("#DB34F2"),
-            hex_color!("#FF375F"),
-            hex_color!("#8E8E93"),
-        ];
-
-        let theme = Theme::apple(Mode::Light);
-        for (accents, ground) in
-            [(light_accents, theme.bright.grey), (dark_accents, theme.dim.grey)]
-        {
-            for accent in accents {
-                assert!(apca(readable_on(accent, ground), ground) >= MIN_TEXT_LC);
+    fn surfaces_lines_and_tints_cost_what_the_rules_say() {
+        for theme in themes() {
+            let near = |fill, want: f32| {
+                let cost = cost(&theme, fill);
+                assert!((cost - want).abs() < 1.5, "costs {cost}, not {want}");
+            };
+            near(theme.neutral_bg_secondary(), STEP.of(theme.current));
+            near(theme.neutral(), LINE.of(theme.current));
+            for hue in HUES.into_iter().chain([Palette::Black]) {
+                near(theme.tint(theme.ink(hue)), TINT.of(theme.current));
             }
         }
-        // one that already reads is left alone
-        assert_eq!(readable_on(theme.dim.blue, theme.bright.grey), theme.dim.blue);
+    }
+
+    /// A theme's own colors stay as published once they read.
+    #[test]
+    fn a_readable_theme_is_left_alone() {
+        for theme in themes() {
+            let again = theme.readable();
+            for hue in HUES {
+                assert_eq!(theme.dim.get_color(hue), again.dim.get_color(hue));
+                assert_eq!(theme.bright.get_color(hue), again.bright.get_color(hue));
+            }
+        }
     }
 }

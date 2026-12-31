@@ -12,6 +12,7 @@ pub struct Settings {
     pub theme_family: ThemeFamily,
     /// Overrides the theme's accent; cleared when the theme changes.
     pub theme_accent: Option<Palette>,
+    pub black_background: bool,
     pub sidebar_usage: bool,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
     /// installed family names; unset draws in the platform's
@@ -81,6 +82,7 @@ impl Default for Settings {
             theme_mode: ModePreference::System,
             theme_family: ThemeFamily::default(),
             theme_accent: None,
+            black_background: false,
             sidebar_usage: true,
             path: "".to_string(),
             zen_mode: false,
@@ -109,5 +111,8 @@ mod tests {
         assert_eq!(old.theme_family, ThemeFamily::default());
         let resaved = serde_json::to_string(&old).unwrap();
         assert!(resaved.contains(r#""theme_name":"mnemonic""#), "{resaved}");
+
+        let renamed: Settings = serde_json::from_str(r#"{"theme_name":"darcula"}"#).unwrap();
+        assert_eq!(renamed.theme_family, ThemeFamily::Dracula);
     }
 }

@@ -13,8 +13,8 @@ use egui::{
 };
 
 use crate::components::foundation::chrome::{Radius, control_height, phosphor_ui_font_id};
-use crate::components::foundation::color::{QUIET_PLATE_HOVER, QUIET_PLATE_PRESS, Theme};
-use crate::components::foundation::interact::ControlFills;
+use crate::components::foundation::color::{PRESS, Theme};
+use crate::components::foundation::interact::{ControlFills, step_fills};
 use crate::components::foundation::layout::{inset, paint_control_pads};
 use crate::components::foundation::space::control as control_space;
 use crate::components::foundation::typography::TypeRole;
@@ -102,15 +102,11 @@ impl<'a> NavItem<'a> {
     fn fills(&self) -> ControlFills {
         let t = self.tokens;
         let rest = t.neutral_bg_secondary();
-        // Selected uses hover-level wash (not press) so the settled state stays
-        // calm on surface — press is only while the pointer is down.
-        let hover = t.wash_toward_neutral_fg(rest, QUIET_PLATE_HOVER);
-        let press = t.wash_toward_neutral_fg(rest, QUIET_PLATE_PRESS);
-
         if self.selected {
-            ControlFills { rest: hover, hover, press }
+            let fill = t.step(rest, PRESS);
+            ControlFills { rest: fill, hover: fill, press: fill }
         } else {
-            ControlFills { rest, hover, press }
+            step_fills(t, rest)
         }
     }
 }

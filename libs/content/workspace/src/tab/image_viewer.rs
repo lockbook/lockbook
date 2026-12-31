@@ -335,6 +335,7 @@ impl ImageViewer {
             }
 
             let pct = Button::secondary(&t, label)
+                .on(island::fill(&t))
                 .min_width(pct_w)
                 .max_width(pct_w)
                 .show(ui);
@@ -384,7 +385,12 @@ impl ImageViewer {
             return;
         }
         self.islands.push(back_rect);
-        if island::island(ui, back_rect, |ui| Button::secondary(&t, back_label).show(ui)).clicked()
+        if island::island(ui, back_rect, |ui| {
+            Button::secondary(&t, back_label)
+                .on(island::fill(&t))
+                .show(ui)
+        })
+        .clicked()
         {
             self.reset_viewport();
         }

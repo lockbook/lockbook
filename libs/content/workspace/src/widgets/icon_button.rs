@@ -101,9 +101,7 @@ impl IconButton {
 
         let icon_color = if self.colored || resp.is_pointer_button_down_on() {
             theme.accent()
-        } else if self.disabled {
-            theme.neutral()
-        } else if self.subdued {
+        } else if self.disabled || self.subdued {
             theme.neutral_fg_secondary()
         } else {
             theme.neutral_fg()

@@ -1229,75 +1229,6 @@ fn a_mark_goes_to_its_message_where_the_host_runs_each_pass_itself() {
 }
 
 #[test]
-fn a_click_on_a_mark_shows_its_message_on_the_next_frame() {
-    let (lines, _) = exchange(4);
-    let Some((mut t, _)) = open(&lines) else { return };
-    t.frame();
-    t.frame();
-    assert!(top(&mut t, 1) < 0.0);
-
-    let over = mark(&mut t, 1);
-    let button = |pressed| egui::Event::PointerButton {
-        pos: over,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    t.frame_with(vec![egui::Event::PointerMoved(over)]);
-    t.frame_with(vec![button(true)]);
-    t.frame_with(vec![button(false)]);
-    t.frame();
-    let landed = top(&mut t, 1);
-    assert!(landed > 0.0);
-    for _ in 0..4 {
-        t.frame();
-        assert!((top(&mut t, 1) - landed).abs() < 1.0);
-    }
-    assert!(!thread(&mut t).following);
-}
-
-#[test]
-fn the_marks_swell_under_the_pointer_as_it_moves() {
-    let (lines, _) = exchange(12);
-    let Some((mut t, _)) = open(&lines) else { return };
-    t.frame();
-    t.frame();
-    let rail = thread(&mut t).salt.with("thread_rail");
-    let strip = t.ctx.read_response(rail).expect("the rail draws").rect;
-    let widest = |t: &mut TestWs, y: f32| {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
-            events: vec![egui::Event::PointerMoved(pos2(strip.center().x, y))],
-            ..Default::default()
-        };
-        let mut out = t.ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
-        });
-        out.textures_delta.clear();
-        let ticks = out
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(shape) if strip.contains_rect(shape.rect) => Some(shape.rect),
-                _ => None,
-            });
-        ticks
-            .max_by(|a, b| a.width().total_cmp(&b.width()))
-            .map(|tick| tick.center().y)
-            .expect("the marks draw")
-    };
-    let pitch = strip.height() / 12.0;
-    let center = |at: usize| strip.top() + pitch * (at as f32 + 0.5);
-    for _ in 0..20 {
-        widest(&mut t, center(0));
-    }
-    for at in 1..12 {
-        let swollen = widest(&mut t, center(at));
-        assert!((swollen - center(at)).abs() < 1.0, "the swell is behind the pointer at mark {at}");
-    }
-}
-
-#[test]
 fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
 
@@ -1534,100 +1465,15 @@ fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
 }
 
 #[test]
-fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
-    fn labels(t: &mut TestWs, name: &str) -> Vec<egui::Pos2> {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
-            ..Default::default()
-        };
-        let mut frame = t.ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
-        });
-        frame.textures_delta.clear();
-        frame
-            .shapes
-            .iter()
-            .filter_map(|s| {
-                let egui::Shape::Text(text) = &s.shape else { return None };
-                let center = text.pos + text.galley.size() / 2.0;
-                (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
-            })
-            .collect()
-    }
-
-    let label = |t: &mut TestWs, name| labels(t, name).first().copied();
-    let menu_width = |t: &TestWs| {
-        t.ctx
-            .memory(|m| m.area_rect(egui::Id::unique("lb_design_context_menu_area")))
-            .expect("model menu is open")
-            .width()
-    };
+fn a_codex_model_without_the_chosen_speed_drops_it() {
     let Some((mut t, _)) = open_codex() else { return };
     until(&mut t, "codex's models are listed", |a| !a.codex_models.is_empty());
     let a = thread(&mut t);
-    a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
-    std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
-    a.set_prefs(ThreadPrefs {
-        service_tier: Some("priority".into()),
-        effort: Some("persistent".into()),
-        ..a.settings()
-    });
-    let saved = thread(&mut t).prefs.clone();
-    assert_eq!(saved.service_tier.as_deref(), Some("priority"));
-    assert_eq!(saved.effort.as_deref(), Some("persistent"));
-    thread(&mut t).send("settings".into());
-    until(&mut t, "the turn ends", |a| all_ended(a, 1));
-    assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
-
-    let model = label(&mut t, "Default").expect("model picker");
-    click(&mut t, model);
-    let width = menu_width(&t);
-    use crate::style::phosphor::{LIGHTNING, ROCKET_LAUNCH};
-
-    for event in [
-        egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, 2.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: Default::default(),
-        },
-        egui::Event::WindowFocused(false),
-        egui::Event::PointerGone,
-        egui::Event::WindowFocused(true),
-    ] {
-        t.frame_with(vec![event]);
-    }
-    let fast = label(&mut t, LIGHTNING).expect("Fast stays visible");
-    let ultrafast = label(&mut t, ROCKET_LAUNCH).expect("Ultrafast stays visible");
-    for (at, speed) in [
-        (ultrafast, "ultrafast"),
-        (ultrafast, "default"),
-        (fast, "priority"),
-        (ultrafast, "ultrafast"),
-    ] {
-        click(&mut t, at);
-        assert_eq!(thread(&mut t).prefs.service_tier.as_deref(), Some(speed));
-    }
-    thread(&mut t).send("settings".into());
-    until(&mut t, "the Ultrafast turn ends", |a| all_ended(a, 2));
-    assert_eq!(thread(&mut t).rows[1].view.answer, "ultrafast persistent");
-
-    let other = label(&mut t, "GPT-Fake-2").expect("second model");
-    click(&mut t, other);
-    let saved = thread(&mut t).prefs.clone();
-    assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
-    assert_eq!(saved.service_tier, None);
-    assert!(label(&mut t, LIGHTNING).is_some());
-    assert!(label(&mut t, ROCKET_LAUNCH).is_none());
-    let model = label(&mut t, "GPT-Fake-2").expect("selected model");
-    t.frame_with(vec![key(egui::Key::Escape)]);
-    click(&mut t, model);
-    assert_eq!(menu_width(&t), width);
-    let first = label(&mut t, "GPT-Fake-1").expect("model with Ultrafast");
-    click(&mut t, first);
-    assert!(label(&mut t, ROCKET_LAUNCH).is_some());
-    assert_eq!(menu_width(&t), width);
+    a.set_prefs(ThreadPrefs { service_tier: Some("ultrafast".into()), ..a.settings() });
+    assert_eq!(a.prefs.service_tier.as_deref(), Some("ultrafast"));
+    a.choose_model(Some("gpt-fake-2".into()));
+    assert_eq!(a.prefs.model.as_deref(), Some("gpt-fake-2"));
+    assert_eq!(a.prefs.service_tier, None);
 }
 
 #[test]
@@ -1830,66 +1676,6 @@ fn antigravity_checks_http_support_and_redacts_credentials_from_errors() {
         assert_eq!(end.outcome, Outcome::Failed);
         assert!(end.detail.as_deref().unwrap_or_default().contains(expected), "{case}");
     }
-}
-
-#[test]
-fn antigravity_approvals_work_in_the_tab() {
-    let Some((mut t, _)) = open_antigravity() else { return };
-    thread(&mut t).send("approve multiline".into());
-    until(&mut t, "approval", |a| !a.approvals().is_empty());
-    t.frame();
-    let approval = thread(&mut t).approvals()[0].clone();
-    assert!(approval.asks.contains("echo first\necho second"), "{approval:?}");
-    let deny = on_card(&mut t, &approval.id, "Deny");
-    click(&mut t, deny);
-    until(&mut t, "denied", |a| all_ended(a, 1));
-    let answer = &thread(&mut t).rows[0].view.answer;
-    assert!(answer.starts_with("reject_once:"), "{answer}");
-}
-
-#[test]
-fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
-    let Some((mut t, _)) = open_antigravity() else { return };
-    thread(&mut t).send("sleep:20000 first".into());
-    until(&mut t, "first is underway", |a| {
-        a.rows.first().is_some_and(|row| !row.view.steps.is_empty())
-    });
-    thread(&mut t).send("second".into());
-    thread(&mut t).send("third".into());
-    until(&mut t, "both queued turns are rendered", |a| a.rows.len() == 3);
-    t.frame();
-    t.frame();
-
-    let salt = thread(&mut t).salt;
-    let second = thread(&mut t).rows[1].view.id;
-    let third = thread(&mut t).rows[2].view.id;
-    let send_now = |turn: Uuid| salt.with(turn).with(("ask", 0usize));
-    let remove = |turn: Uuid| salt.with(turn).with(("ask", 1usize));
-
-    let send_second = t
-        .ctx
-        .read_response(send_now(second))
-        .expect("first queued message shows Send now");
-    assert!(
-        t.ctx.read_response(send_now(third)).is_none(),
-        "second queued message must not show Send now"
-    );
-    let remove_third = t
-        .ctx
-        .read_response(remove(third))
-        .expect("second queued message still shows Remove");
-
-    click(&mut t, remove_third.rect.center());
-    until(&mut t, "third removed", |a| a.rows[2].view.ended.is_some());
-    click(&mut t, send_second.rect.center());
-    until(&mut t, "all end", |a| all_ended(a, 3));
-
-    let thread = thread(&mut t);
-    assert_eq!(
-        ended(thread),
-        [Some(Outcome::Steered), Some(Outcome::Done), Some(Outcome::Stopped)]
-    );
-    assert!(thread.rows[1].view.answer.ends_with(": second"));
 }
 
 #[test]

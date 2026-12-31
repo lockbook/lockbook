@@ -834,8 +834,8 @@ impl MdEdit {
         let card = card_rect.translate(offset);
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(crate::style::DRAG_OPACITY);
-        painter.add(crate::style::overlay_shadow(&theme).as_shape(card, card_corner));
-        painter.rect_filled(card, card_corner, fill);
+        let frame = crate::style::overlay_frame(&theme).fill(fill);
+        painter.add(frame.corner_radius(card_corner).paint(card));
 
         // Re-draw the span translated.
         let section = drag.section_range;
@@ -1397,13 +1397,7 @@ impl MdEdit {
             {
                 self.cursor_last_interact = Some(now);
             }
-            // Android Material You: `fg()` is colorPrimary in both modes.
-            // `bright` is the washed primaryContainer in light.
-            let caret = if ui.ctx().os() == OperatingSystem::Android {
-                theme.accent()
-            } else {
-                theme.bright.get_color(theme.accent_hue)
-            };
+            let caret = theme.accent();
             if focused && !self.renderer.readonly {
                 let blink = now - self.cursor_last_interact.unwrap_or(now);
                 self.show_offset(ui, selection.1, caret, blink);

@@ -628,7 +628,7 @@ fn an_empty_note_paints_its_placeholder_at_the_caret() {
 
     let mut r = test_renderer("");
     r.placeholder = Some("hint");
-    let muted = r.ctx.get_lb_theme().neutral();
+    let muted = r.ctx.get_lb_theme().neutral_fg_secondary();
     let ppi = r.ctx.pixels_per_point();
     render_frame(&mut r, 800.0, None, |r| {
         let [area] = &r.text_areas[..] else { panic!("{} text areas", r.text_areas.len()) };

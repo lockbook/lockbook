@@ -255,7 +255,6 @@ fn theme_object_field<'local>(
 fn theme_variant_to_lb(env: &mut JNIEnv, variant: &JObject) -> Option<ThemeVariant> {
     Some(ThemeVariant {
         black: color32_from_argb(int_field(env, variant, "black")?),
-        grey: color32_from_argb(int_field(env, variant, "grey")?),
         red: color32_from_argb(int_field(env, variant, "red")?),
         green: color32_from_argb(int_field(env, variant, "green")?),
         yellow: color32_from_argb(int_field(env, variant, "yellow")?),
@@ -318,10 +317,9 @@ fn theme_variant_to_java<'local>(
         .expect("find WorkspaceThemeVariant class");
     env.new_object(
         cls,
-        "(IIIIIIIII)V",
+        "(IIIIIIII)V",
         &[
             JValue::Int(color32_to_argb(variant.black)),
-            JValue::Int(color32_to_argb(variant.grey)),
             JValue::Int(color32_to_argb(variant.red)),
             JValue::Int(color32_to_argb(variant.green)),
             JValue::Int(color32_to_argb(variant.yellow)),

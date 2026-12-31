@@ -1,8 +1,8 @@
 //! Step 3 (Create-only experiment) — Choose a look (Layout 4c).
 //!
 //! Centered column on `t.neutral_bg()`:
-//! - Live Markdown preview rendered via `MdLabel` inside `plate_content_shadow`
-//!   using true `t.neutral_bg()` (never a raised surface) and `overlay_shadow(t)`.
+//! - Live Markdown preview rendered via `MdLabel` inside `overlay_frame(t)`
+//!   filled with true `t.neutral_bg()` (never a raised surface).
 //! - Two focusable rows (`Accent` swatches and `Font` pills): `Tab`/`⇧Tab` and
 //!   `↑`/`↓` switch rows; `←`/`→` cycle the active row.
 //! - `Back (Esc)` + `Continue (↩)` with no loading spinner.
@@ -16,13 +16,12 @@ use egui::{
 use workspace_rs::font::slot::Slot;
 use workspace_rs::style::swatches::swatches_with_hover;
 use workspace_rs::tab::markdown_editor::MdLabel;
-use workspace_rs::theme::palette_v2::Palette;
 use workspace_rs::widgets::GlyphonLabel;
 
 use crate::components::{
-    FG_HOVER, FG_PRESS, Radius, STROKE_HAIRLINE, SheetFooterOpts, Space, Spacer, Theme, TypeRole,
-    control_height, overlay_shadow, plate_content_shadow, sense_click, sheet_footer,
-    shortcut_enter, ui_width, with_pad_fit,
+    ACCENTS, HOVER, PRESS, Radius, STROKE_HAIRLINE, SheetFooterOpts, Space, Spacer, Theme,
+    TypeRole, control_height, overlay_frame, sense_click, sheet_footer, shortcut_enter, ui_width,
+    with_pad_fit,
 };
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardStep};
@@ -34,9 +33,6 @@ const LABEL_W: f32 = 64.0;
 const TITLE: &str = "Choose a look";
 const SUBTITLE: &str =
     "Pick an accent color and font for your notes. You can change both anytime in Settings.";
-
-const HUES: [Palette; 6] =
-    [Palette::Red, Palette::Yellow, Palette::Green, Palette::Cyan, Palette::Blue, Palette::Magenta];
 
 const SPECIMEN_MD: &str = "\
 ---
@@ -69,7 +65,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         .settings
         .theme_accent
         .unwrap_or_else(|| app.settings.theme_family.build(t.current).accent_hue);
-    let mut hue = HUES.iter().position(|&p| p == saved_accent);
+    let mut hue = ACCENTS.iter().position(|&p| p == saved_accent);
     let font_idx = slots.iter().position(|&s| Some(s) == chosen_slot);
 
     let (toggle_row, up, down, lr_step) = ui.input_mut(|i| {
@@ -93,7 +89,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     let mut font_committed = false;
     if lr_step != 0 {
         if focus_row == 0 {
-            queue.push(A::SetThemeAccent(HUES[cycle(hue, lr_step, HUES.len())]));
+            queue.push(A::SetThemeAccent(ACCENTS[cycle(hue, lr_step, ACCENTS.len())]));
             accent_committed = true;
         } else if !slots.is_empty() {
             let slot = slots[cycle(font_idx, lr_step, slots.len())];
@@ -162,22 +158,19 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         );
         ui.add(Spacer::new(Space::Lg));
 
-        // Live Markdown specimen card: true neutral_bg() on neutral_bg() with overlay_shadow.
+        // Live Markdown specimen card: true neutral_bg() on neutral_bg(), lifted by overlay_frame.
         let card_w = ui_width(ui).max(1.0);
-        plate_content_shadow(
-            ui,
-            t.neutral_bg(),
-            overlay_shadow(t),
-            Radius::Surface.corner(),
-            |ui| {
+        overlay_frame(t)
+            .fill(t.neutral_bg())
+            .corner_radius(Radius::Surface.corner())
+            .show(ui, |ui| {
                 ui.set_width(card_w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 with_pad_fit(ui, Space::Lg, |ui| {
                     ui.set_min_height(specimen_slot_h);
                     paint_specimen(app, ui);
                 });
-            },
-        );
+            });
 
         ui.add(Spacer::new(Space::Lg));
 
@@ -186,13 +179,13 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
             ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             paint_row_label(ui, t, "Accent", row_h, focus_row == 0);
-            let colors = HUES.map(|p| t.fg().get_color(p));
+            let colors = ACCENTS.map(|p| t.ink(p));
             let (resp, hovered) = swatches_with_hover(ui, t, &colors, &mut hue);
             hovered_swatch = hovered;
             if resp.changed() {
                 focus_row = 0;
                 if let Some(i) = hue {
-                    queue.push(A::SetThemeAccent(HUES[i]));
+                    queue.push(A::SetThemeAccent(ACCENTS[i]));
                     accent_committed = true;
                 }
             }
@@ -274,7 +267,7 @@ pub(super) fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     if !busy {
         if !accent_committed {
             let want = hovered_swatch
-                .map(|i| HUES[i])
+                .map(|i| ACCENTS[i])
                 .filter(|&h| h != saved_accent);
             if want != cur_preview_accent {
                 queue.push(A::PreviewThemeAccent(want));
@@ -422,13 +415,14 @@ fn paint_font_pill_at(
         ui.interact(rect, ui.scope_id().with(("onboard_font_pill", pill.name)), sense_click());
 
     let over = resp.hovered() || ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
-    let base_fill = if selected { t.neutral_bg_secondary() } else { t.neutral_bg() };
-    let fill = if over {
-        let wash = if resp.is_pointer_button_down_on() { FG_PRESS } else { FG_HOVER };
-        t.wash_toward_neutral_fg(base_fill, wash)
+    let steps = if selected || resp.is_pointer_button_down_on() {
+        PRESS
+    } else if over {
+        HOVER
     } else {
-        base_fill
+        0.0
     };
+    let fill = t.step(t.neutral_bg(), steps);
     let (stroke_color, stroke_w) =
         if selected { (t.accent(), 1.5) } else { (t.neutral(), STROKE_HAIRLINE) };
 

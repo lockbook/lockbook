@@ -493,8 +493,7 @@ fn folder_picker_sheet(
                     ui,
                     slot,
                     crate::components::Radius::Control.corner(),
-                    t.neutral_bg(),
-                    crate::components::pin_shadow(t),
+                    t,
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;

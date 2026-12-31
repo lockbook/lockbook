@@ -234,8 +234,8 @@ fn paint_drag_ghost(ui: &Ui, t: &Theme, files: &FileCache, ids: &[Uuid], pointer
     let fill = t.neutral_bg_secondary();
     let fill = Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 230);
     let r = Radius::Control.pts() as f32;
-    painter.add(crate::components::overlay_shadow(t).as_shape(rect, r));
-    painter.rect_filled(rect, r, fill);
+    let frame = crate::components::overlay_frame(t).fill(fill);
+    painter.add(frame.corner_radius(r).paint(rect));
     painter.galley(rect.min + vec2(pad_x, pad_y), galley, color);
 }
 

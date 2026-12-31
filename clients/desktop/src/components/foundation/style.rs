@@ -10,6 +10,7 @@ use super::typography;
 const MODE_PREF_ID: &str = "design_mode_preference";
 const THEME_FAMILY_ID: &str = "design_theme_family";
 const THEME_ACCENT_ID: &str = "design_theme_accent";
+const BLACK_BACKGROUND_ID: &str = "design_black_background";
 const DETECTED_MODE_ID: &str = "design_detected_system_mode";
 const OS_PROBE_TTL_SECS: f64 = 1.0;
 
@@ -21,13 +22,24 @@ pub enum ModePreference {
     Dark,
 }
 
+/// The accents to pick from, text's own color first.
+pub const ACCENTS: [Palette; 7] = [
+    Palette::Black,
+    Palette::Red,
+    Palette::Yellow,
+    Palette::Green,
+    Palette::Cyan,
+    Palette::Blue,
+    Palette::Magenta,
+];
+
 /// Built-in palette poles. Light/dark mode is separate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum ThemeFamily {
     #[default]
     Mnemonic,
     Apple,
-    Darcula,
+    Dracula,
     IntelliJ,
     VsCode,
     Catppuccin,
@@ -37,7 +49,7 @@ impl ThemeFamily {
     pub const ALL: [ThemeFamily; 6] = [
         Self::Mnemonic,
         Self::Apple,
-        Self::Darcula,
+        Self::Dracula,
         Self::IntelliJ,
         Self::VsCode,
         Self::Catppuccin,
@@ -45,6 +57,10 @@ impl ThemeFamily {
 
     /// The family saved under `name`; the default for a name no family has.
     pub fn from_name(name: &str) -> Self {
+        // what Dracula was saved as until it was renamed
+        if name == "darcula" {
+            return Self::Dracula;
+        }
         Self::ALL
             .into_iter()
             .find(|f| f.name() == name)
@@ -56,7 +72,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => "mnemonic",
             Self::Apple => "apple",
-            Self::Darcula => "darcula",
+            Self::Dracula => "dracula",
             Self::IntelliJ => "intellij",
             Self::VsCode => "vscode",
             Self::Catppuccin => "catppuccin",
@@ -68,7 +84,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => "Mnemonic",
             Self::Apple => "Apple",
-            Self::Darcula => "Darcula",
+            Self::Dracula => "Dracula",
             Self::IntelliJ => "IntelliJ",
             Self::VsCode => "VS Code",
             Self::Catppuccin => "Catppuccin",
@@ -79,7 +95,7 @@ impl ThemeFamily {
         match self {
             Self::Mnemonic => Theme::mnemonic(mode),
             Self::Apple => Theme::apple(mode),
-            Self::Darcula => Theme::darcula(mode),
+            Self::Dracula => Theme::dracula(mode),
             Self::IntelliJ => Theme::intellij(mode),
             Self::VsCode => Theme::vscode(mode),
             Self::Catppuccin => Theme::catppuccin(mode),
@@ -192,8 +208,16 @@ pub fn set_theme_accent(ctx: &Context, accent: Palette) {
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
 }
 
+pub fn set_black_background(ctx: &Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(BLACK_BACKGROUND_ID), on));
+    ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
-    let theme = theme_family(ctx).build(mode);
+    let mut theme = theme_family(ctx).build(mode);
+    if ctx.data(|d| d.get_temp(Id::unique(BLACK_BACKGROUND_ID)) == Some(true)) {
+        theme = theme.with_black_page();
+    }
     match ctx
         .data(|d| d.get_temp::<Option<Palette>>(Id::unique(THEME_ACCENT_ID)))
         .flatten()

@@ -91,7 +91,7 @@ impl<'ast> MdRender {
             Format {
                 family: FontFamily::Mono,
                 color: t.accent(),
-                background: t.accent().gamma_multiply(0.14),
+                background: t.tint(t.accent()),
                 ..self.text_format_document()
             }
         } else {

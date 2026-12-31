@@ -1,6 +1,6 @@
 //! Unified `Back up your secret key` modal sheet (`Modal::BackupKey`).
 //!
-//! - 500px centered sheet (`plate_content_shadow` + `sheet_dim`).
+//! - 500px centered sheet (`plate_content_plain` + `sheet_dim`).
 //! - `×` and `Later (esc)` close without retiring the sidebar nudge.
 //! - Plain-language 2-rule inset plate from `docs/account.md`.
 //! - Segmented tabs: `QR code` (default) | `24 words`.
@@ -16,7 +16,7 @@ use workspace_rs::widgets::GlyphonLabel;
 
 use crate::components::{
     Button, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, TypeRole, control_height, phosphor,
-    plate_content_shadow, segmented, sense_click, sheet_band_centered, sheet_dim, sheet_panel_fit,
+    plate_content_plain, segmented, sense_click, sheet_band_centered, sheet_dim, sheet_panel_fit,
     sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
 };
 
@@ -94,19 +94,14 @@ pub fn show_backup_key(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue
 
 fn show_rules_plate(ui: &mut Ui, t: &Theme) {
     let w = ui_width(ui).max(1.0);
-    plate_content_shadow(
-        ui,
-        t.neutral_bg_secondary(),
-        egui::Shadow::NONE,
-        Radius::Control.corner(),
-        |ui| {
-            ui.set_width(w);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            with_pad_fit(ui, Space::Md, |ui| {
-                let max_w = ui_width(ui).max(1.0);
-                let fs = TypeRole::Body.size();
-                let lh = TypeRole::Body.line_height();
-                ui.add(
+    plate_content_plain(ui, t.neutral_bg_secondary(), Radius::Control.corner(), |ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        with_pad_fit(ui, Space::Md, |ui| {
+            let max_w = ui_width(ui).max(1.0);
+            let fs = TypeRole::Body.size();
+            let lh = TypeRole::Body.line_height();
+            ui.add(
                     GlyphonLabel::new_rich(
                         vec![
                             ("1. Keep it secret. ", true),
@@ -121,8 +116,8 @@ fn show_rules_plate(ui: &mut Ui, t: &Theme) {
                     .line_height(lh)
                     .max_width(max_w),
                 );
-                ui.add(Spacer::new(Space::Sm));
-                ui.add(
+            ui.add(Spacer::new(Space::Sm));
+            ui.add(
                     GlyphonLabel::new_rich(
                         vec![
                             ("2. Don’t lose it. ", true),
@@ -137,9 +132,8 @@ fn show_rules_plate(ui: &mut Ui, t: &Theme) {
                     .line_height(lh)
                     .max_width(max_w),
                 );
-            });
-        },
-    );
+        });
+    });
 }
 
 fn show_qr_tab(
@@ -253,7 +247,7 @@ fn paint_qr_placeholder(ui: &mut Ui, t: &Theme, side: f32) -> bool {
     let grid_rect = rect.shrink(22.0);
     let n = 11usize;
     let step = grid_rect.width() / n as f32;
-    let dot_ink = t.neutral_fg_secondary().gamma_multiply(0.18);
+    let dot_ink = t.neutral();
     let is_finder = |r: usize, c: usize| -> bool {
         (r < 3 && c < 3) || (r < 3 && c >= n - 3) || (r >= n - 3 && c < 3)
     };

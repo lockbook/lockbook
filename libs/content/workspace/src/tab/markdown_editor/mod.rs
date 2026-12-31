@@ -326,7 +326,8 @@ pub struct MdRender {
 
     pub viewport_height: f32,
     pub image_cap: Option<f32>,
-    pub code_block_fill: Option<egui::Color32>,
+    /// Drawn on a surface, like a chat message, instead of on the page.
+    pub on_surface: bool,
 
     // debug
     pub debug: bool,
@@ -838,6 +839,14 @@ impl MdRender {
         true
     }
 
+    /// What's behind code, spoilers, and table headers: a step off what the
+    /// text is on.
+    pub(crate) fn code_fill(&self) -> egui::Color32 {
+        let theme = self.ctx.get_lb_theme();
+        let steps = if self.on_surface { 2.0 } else { 1.0 };
+        theme.step(theme.neutral_bg(), steps)
+    }
+
     /// Minimal renderer with no resolvers, empty file cache, and `md`
     /// extension. Used by [`MdLabel`] and tests. Touch-mode and layout are
     /// derived from `ctx`.
@@ -940,7 +949,7 @@ impl MdRender {
             width_seq: 0,
             viewport_height: Default::default(),
             image_cap: None,
-            code_block_fill: None,
+            on_surface: false,
             debug: false,
             frame_times: [Instant::now(); 100],
             frame_times_idx: 0,
@@ -1067,7 +1076,7 @@ impl MdRender {
             width_seq: 0,
             viewport_height: Default::default(),
             image_cap: None,
-            code_block_fill: None,
+            on_surface: false,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
@@ -1341,7 +1350,7 @@ impl Editor {
             width_seq: 0,
             viewport_height: Default::default(),
             image_cap: None,
-            code_block_fill: None,
+            on_surface: false,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
@@ -2626,28 +2635,34 @@ impl Editor {
                         // but before text callback runs
                         if !self.find.matches.is_empty() {
                             let theme = self.edit.renderer.ctx.get_lb_theme();
-                            let highlight_color = theme.neutral_bg_tertiary();
-                            let current_color =
-                                theme.fg().yellow.lerp_to_gamma(theme.neutral_bg(), 0.5);
+                            let yellow = theme.fg().yellow;
+                            let tint = theme.tint(yellow);
                             for (i, &match_range) in self.find.matches.iter().enumerate() {
-                                let color = if self.find.current_match == Some(i) {
-                                    current_color
-                                } else {
-                                    highlight_color
-                                };
-                                self.edit.show_range(ui, match_range, color);
+                                self.edit.show_range(ui, match_range, tint);
+                                if self.find.current_match == Some(i) {
+                                    for rect in self.edit.range_rects(match_range) {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            2.,
+                                            egui::Stroke::new(1.0, yellow),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                }
                             }
                         }
 
                         // read-only search-preview snippet highlight
                         if let Some(range) = self.edit.renderer.preview_match {
                             let theme = self.edit.renderer.ctx.get_lb_theme();
-                            let color = theme.fg().yellow.lerp_to_gamma(theme.neutral_bg(), 0.5);
+                            let color = theme.tint(theme.fg().yellow);
                             self.edit.show_range(ui, range, color);
                         }
 
                         if let Some(pair) = self.edit.bracket_pair(root) {
-                            let color = self.edit.renderer.ctx.get_lb_theme().neutral_bg_tertiary();
+                            let theme = self.edit.renderer.ctx.get_lb_theme();
+                            let color =
+                                theme.step(self.edit.renderer.code_fill(), crate::style::PRESS);
                             for bracket in pair {
                                 self.edit.show_range(ui, bracket, color);
                             }
@@ -2657,7 +2672,7 @@ impl Editor {
                             let t = at.elapsed().as_secs_f32() / HEADING_FLASH_SECS;
                             if t < 1.0 {
                                 let theme = self.edit.renderer.ctx.get_lb_theme();
-                                let color = theme.accent().gamma_multiply(0.3 * (1.0 - t));
+                                let color = theme.selection().gamma_multiply(1.0 - t);
                                 self.edit.show_range(ui, range, color);
                                 ui.ctx().request_repaint();
                             } else {
@@ -2667,7 +2682,7 @@ impl Editor {
 
                         if let Some(range) = self.edit.renderer.platform_marked {
                             let theme = self.edit.renderer.ctx.get_lb_theme();
-                            let color = theme.accent().lerp_to_gamma(theme.neutral_bg(), 0.75);
+                            let color = theme.selection();
                             self.edit.show_range(ui, range, color);
                         }
 

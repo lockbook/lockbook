@@ -20,7 +20,7 @@ use super::file_name;
 use crate::style::chrome::{
     HOVER_ANIM_SECS, Radius, display_file_name, phosphor, phosphor_ui_font_id, row_wash_inset,
 };
-use crate::style::color::{FG_HOVER, FG_PRESS, Theme};
+use crate::style::color::{HOVER, PRESS, Theme};
 use crate::style::interact::sense_click;
 use crate::style::space::Space;
 use crate::style::tree_metrics::{ICON_SLOT, INDENT_BASE, INDENT_STEP, ROW_H};
@@ -289,13 +289,10 @@ impl<'a> FileRow<'a> {
             .animate_bool_with_time(resp.id.with("hov"), over, HOVER_ANIM_SECS);
 
         let ground = t.neutral_bg_secondary();
-        let (h_amt, p_amt) = (FG_HOVER, FG_PRESS);
-
         let fill = if self.selected {
-            t.wash_toward_neutral_fg(ground, p_amt)
+            t.step(ground, PRESS)
         } else if self.interactive && hover_t > 0.0 {
-            let hover_c = t.wash_toward_neutral_fg(ground, h_amt);
-            ground.lerp_to_gamma(hover_c, hover_t)
+            t.step(ground, HOVER * hover_t)
         } else {
             Color32::TRANSPARENT
         };

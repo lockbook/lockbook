@@ -3,7 +3,7 @@ use egui::{
     Align2, Id, LayerId, MouseWheelSource, MouseWheelUnit, Order, Rect, TouchPhase, Vec2, pos2,
 };
 
-use crate::style::chrome::{overlay_shadow, phosphor, phosphor_font_id};
+use crate::style::chrome::{overlay_frame, phosphor, phosphor_font_id};
 use crate::tab::{ContentState, TabContent};
 use crate::theme::palette_v2::ThemeExt as _;
 use crate::workspace::Workspace;
@@ -315,26 +315,23 @@ impl Workspace {
         let ink = t
             .neutral_fg_secondary()
             .lerp_to_gamma(t.neutral_bg(), armed);
-        let mut shadow = overlay_shadow(&t);
-        shadow.color = shadow.color.gamma_multiply(alpha);
         let glyph = match pull.dir {
             SwipeDir::Back => phosphor::ARROW_LEFT,
             SwipeDir::Forward => phosphor::ARROW_RIGHT,
         };
 
-        let painter = self
+        let mut painter = self
             .ctx
             .layer_painter(LayerId::new(Order::Foreground, Id::unique("history_swipe")))
             .with_clip_rect(rect);
-        painter.add(shadow.as_shape(bubble, radius));
-        painter.rect_filled(bubble, radius, fill.gamma_multiply(alpha));
-        painter.text(
-            bubble.center(),
-            Align2::CENTER_CENTER,
-            glyph,
-            phosphor_font_id(GLYPH),
-            ink.gamma_multiply(alpha),
+        painter.multiply_opacity(alpha);
+        painter.add(
+            overlay_frame(&t)
+                .fill(fill)
+                .corner_radius(radius)
+                .paint(bubble),
         );
+        painter.text(bubble.center(), Align2::CENTER_CENTER, glyph, phosphor_font_id(GLYPH), ink);
     }
 }
 

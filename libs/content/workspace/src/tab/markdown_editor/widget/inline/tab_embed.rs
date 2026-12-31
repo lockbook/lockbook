@@ -17,7 +17,7 @@ use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
 use lb_rs::model::text::operation_types::Operation;
 
 use super::link::LinkMenuAction;
-use super::link::hover::{CARD_PAD, CARD_RADIUS, FILE_CARD, ink_secondary};
+use super::link::hover::{CARD_PAD, CARD_RADIUS, FILE_CARD};
 use crate::file_cache::{FilesExt as _, ResolvedLink, split_fragment, wiki_fragment};
 use crate::resolvers::image_embed::wiki_embed_key;
 use crate::resolvers::link::rich_spans;
@@ -651,7 +651,7 @@ impl<'ast> MdRender {
         let folder = self.card_folder(&place);
         let heading = Self::named_heading(&place, wiki_fragment(name).1);
         self.card_header(header_ui, &place, heading, folder, header.width());
-        let rule = egui::Stroke::new(1.0, t.neutral_bg_tertiary());
+        let rule = egui::Stroke::new(1.0, t.neutral());
         ui.painter().hline(rect.x_range(), title.bottom(), rule);
         self.tab_embeds.paint(ui, key, place.clone(), rect, band);
         // a mouse lifts the embed by its band, beneath the Open button
@@ -795,7 +795,7 @@ impl<'ast> MdRender {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let spans = edited.iter().map(|(s, b)| (s.as_str(), *b)).collect();
                     ui.add(
-                        GlyphonLabel::new_rich(spans, ink_secondary(&t))
+                        GlyphonLabel::new_rich(spans, t.neutral_fg_secondary())
                             .role(TypeRole::Mono)
                             .max_width(ui.available_width())
                             .text_overflow(TextOverflow::EndEllipsis),
@@ -836,7 +836,7 @@ fn row_pad() -> f32 {
 fn open_button(ui: &mut egui::Ui, title: Rect, place: &Place) {
     let Some(id) = place.dest.backing_file() else { return };
     let t = ui.ctx().get_lb_theme();
-    // the hover card's Open, quiet: its plate is the page's, on the tinted title
+    // the hover card's Open, on the title
     let side = crate::style::control_height();
     let area = Rect::from_x_y_ranges(
         title.left()..=title.right() - CARD_PAD.pts(),
@@ -844,7 +844,9 @@ fn open_button(ui: &mut egui::Ui, title: Rect, place: &Place) {
     );
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     let ui = &mut ui.new_child(UiBuilder::new().max_rect(area).layout(layout));
-    let resp = Button::quiet(&t, "Open").show(ui);
+    let resp = Button::secondary(&t, "Open")
+        .on(t.neutral_bg_secondary())
+        .show(ui);
     crate::style::control_cursor(ui, resp.rect);
     if resp.clicked() {
         let new_tab = ui.input(|i| i.modifiers.command);
@@ -866,7 +868,8 @@ fn failed_label(msg: &str, width: f32, ink: egui::Color32) -> GlyphonLabel<'_> {
 
 /// Faint bars standing in for the content while the tab loads.
 fn paint_skeleton(ui: &egui::Ui, rect: Rect) {
-    let color = ui.style().visuals.text_color().gamma_multiply(0.12);
+    let t = ui.ctx().get_lb_theme();
+    let color = t.step(t.neutral_bg_secondary(), 1.0);
     let cr = CornerRadius::same(3);
     let bar = |y: f32, w: f32, h: f32| {
         let min = pos2(rect.min.x, rect.min.y + y);

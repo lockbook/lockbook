@@ -9,14 +9,15 @@
 
 use std::ops::Range;
 
-use egui::{Align2, Area, Color32, Id, Order, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Area, Color32, Frame, Id, Order, Rect, Sense, Ui, pos2, vec2};
 use lb_rs::Uuid;
 use lb_rs::model::text::offset_types::Grapheme;
 
 use crate::style::sheet::sheet_dim;
 use crate::style::{
-    CHROME_BAND_GLYPH, EDGE_FADE, FG_HOVER, Radius, Space, ThemeExt as _, TypeRole, context_menu,
-    control_height, icon_button_glyph, overlay_scroll, paint_fade, phosphor, pin_shadow, tip_text,
+    CHROME_BAND_GLYPH, EDGE_FADE, HOVER, PRESS, Radius, Space, ThemeExt as _, TypeRole,
+    context_menu, control_height, icon_button_glyph, overlay_scroll, paint_fade, phosphor,
+    pin_frame, tip_text,
 };
 use crate::theme::palette_v2::Theme;
 use crate::widgets::{GlyphonLabel, ShapedLabel, TextOverflow};
@@ -304,10 +305,9 @@ impl Outline {
 
                 // over the text it lifts off it
                 let radius = Radius::Surface.corner();
-                if floating {
-                    ui.painter().add(pin_shadow(&t).as_shape(card, radius));
-                }
-                ui.painter().rect_filled(card, radius, ground);
+                let frame = if floating { pin_frame(&t) } else { Frame::new() };
+                ui.painter()
+                    .add(frame.fill(ground).corner_radius(radius).paint(card));
                 let (left, mut top) = (card.left() + pad, card.top() + pad);
                 paint_title(ui, "Outline", left, top);
                 let title = Rect::from_min_size(pos2(left, top), vec2(inner_w, header));
@@ -440,8 +440,8 @@ impl Scroll {
                 crate::style::chrome::HOVER_ANIM_SECS,
             );
             if on || hover > 0.0 {
-                let amount = if on { FG_HOVER } else { FG_HOVER * hover };
-                let wash = t.wash_toward_neutral_fg(ground, amount);
+                let steps = if on { PRESS } else { HOVER * hover };
+                let wash = t.step(ground, steps);
                 painter.rect_filled(rect, Radius::Sm.corner(), wash);
             }
             let text_rect = Rect::from_min_max(
@@ -533,7 +533,7 @@ fn fold_toggle(
     if resp.hovered() {
         let pad = vec2(Space::Xxs.pts(), Space::Xxs.pts());
         let well = Rect::from_center_size(caret.center(), g.size() + 2.0 * pad);
-        let wash = t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER);
+        let wash = t.step(t.neutral_bg(), HOVER);
         painter.rect_filled(well, Radius::Sm.corner(), wash);
     }
     painter.galley(at, g, color);

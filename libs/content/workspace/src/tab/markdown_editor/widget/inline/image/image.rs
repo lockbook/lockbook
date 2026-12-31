@@ -795,9 +795,8 @@ impl<'ast> MdEdit {
         let card = egui::Rect::from_min_size(drag.pointer - drag.grab_offset, drag.size);
         let float_ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(card));
         float_ui.multiply_opacity(crate::style::DRAG_OPACITY);
-        float_ui
-            .painter()
-            .add(crate::style::overlay_shadow(&theme).as_shape(card, corner));
+        let frame = crate::style::overlay_frame(&theme).corner_radius(corner);
+        float_ui.painter().add(frame.paint(card));
         match kind {
             EmbedKind::Tab => {
                 float_ui

@@ -2,10 +2,10 @@ use egui::{Align, Area, Id, Layout, Order, Stroke, StrokeKind};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 
-use crate::components::interact::{ControlFills, interact_fill, sense_click};
+use crate::components::interact::{ControlFills, interact_fill, sense_click, step_fills};
 use crate::components::{
-    Button, EqualCells, FG_HOVER, FG_PRESS, Field, Radius, SheetFooterOpts, Space, Spacer, Theme,
-    TypeRole, display_file_name, measure_file_name, paint_file_name, phosphor, phosphor_ui_font_id,
+    Button, EqualCells, Field, PRESS, Radius, SheetFooterOpts, Space, Spacer, Theme, TypeRole,
+    display_file_name, measure_file_name, paint_file_name, phosphor, phosphor_ui_font_id,
     segmented, sheet_band, sheet_band_centered, sheet_dim, sheet_equal_row, sheet_footer,
     sheet_panel_fixed, sheet_title_muted, shortcut_enter,
 };
@@ -432,18 +432,9 @@ const LOC_PLATE_H: f32 = 30.0;
 fn create_loc_plate_fills(t: &Theme, selected: bool) -> ControlFills {
     if selected {
         let canvas = t.neutral_bg();
-        ControlFills {
-            rest: canvas,
-            hover: canvas,
-            press: t.wash_toward_neutral_fg(canvas, FG_HOVER),
-        }
+        ControlFills { rest: canvas, hover: canvas, press: t.step(canvas, PRESS) }
     } else {
-        let ground = t.neutral_bg_secondary();
-        ControlFills {
-            rest: ground,
-            hover: t.wash_toward_neutral_fg(ground, FG_HOVER),
-            press: t.wash_toward_neutral_fg(ground, FG_PRESS),
-        }
+        step_fills(t, t.neutral_bg_secondary())
     }
 }
 
@@ -612,13 +603,7 @@ fn create_location_body(
         ui.set_width(w);
         ui.set_height(tree_h);
         let (slot, _) = ui.allocate_exact_size(egui::vec2(w, tree_h), egui::Sense::hover());
-        crate::components::paint_plate_shadow(
-            ui,
-            slot,
-            radius,
-            t.neutral_bg(),
-            crate::components::pin_shadow(t),
-        );
+        crate::components::paint_plate_shadow(ui, slot, radius, t);
         ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_clip_rect(slot.intersect(ui.clip_rect()));

@@ -17,7 +17,6 @@ data class WorkspaceTheme(
 
 data class WorkspaceThemeVariant(
     val black: Int,
-    val grey: Int,
     val red: Int,
     val green: Int,
     val yellow: Int,
@@ -71,18 +70,8 @@ object WorkspaceThemeHelper {
                 com.google.android.material.R.attr.colorSurfaceContainerLowest,
                 R.color.md_theme_surface,
             )
-        val materialSurfaceContainerHigh =
-            context.getMaterialColorOrFallback(
-                com.google.android.material.R.attr.colorSurfaceContainerHigh,
-                R.color.md_theme_surfaceVariant,
-            )
         val materialOnSurface =
             context.getMaterialColorOrFallback(com.google.android.material.R.attr.colorOnSurface, R.color.md_theme_onSurface)
-        val materialOnSurfaceVariant =
-            context.getMaterialColorOrFallback(
-                com.google.android.material.R.attr.colorOnSurfaceVariant,
-                R.color.md_theme_onSurfaceVariant,
-            )
 
         val harmonizedDim =
             defaultTheme.dim.withAccentColors(
@@ -123,7 +112,6 @@ object WorkspaceThemeHelper {
             harmonizedDim
                 .copy(
                     black = if (darkMode) materialSurfaceContainerLowest else materialOnSurface,
-                    grey = if (darkMode) materialSurfaceContainerHigh else materialOnSurfaceVariant,
                     white = if (darkMode) materialOnSurface else materialSurface,
                 ).withPaletteColors(if (darkMode) bgAccentColors else fgAccentColors)
 
@@ -131,7 +119,6 @@ object WorkspaceThemeHelper {
             harmonizedBright
                 .copy(
                     black = materialOnSurface,
-                    grey = if (darkMode) materialOnSurfaceVariant else materialSurfaceContainerHigh,
                     white = materialSurfaceContainerLowest,
                 ).withPaletteColors(if (darkMode) fgAccentColors else bgAccentColors)
 

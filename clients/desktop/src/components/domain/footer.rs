@@ -13,7 +13,7 @@ use lb::model::api::FREE_TIER_USAGE_SIZE;
 use lb::subscribers::status::Status;
 
 use crate::components::{
-    FG_HOVER, Radius, Space, Spacer, TIP_MARGIN, Theme, ThemeExt, TypeRole, control_height,
+    HOVER, Radius, Space, Spacer, TIP_MARGIN, Theme, ThemeExt, TypeRole, control_height,
     icon_button, phosphor, phosphor_ui_font_id, tip_card_placed, tip_text,
 };
 
@@ -212,7 +212,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             vec2((br.width() - 2.0 * px).max(0.0), BAR_H),
         );
         let r = BAR_H / 2.0; // full capsule
-        ui.painter().rect_filled(track, r, t.neutral_bg_tertiary());
+        ui.painter().rect_filled(track, r, t.neutral());
         // Clip fill so partial progress keeps capsule ends (no square corners).
         let fill_w = (track.width() * frac).max(0.0);
         let fill = egui::Rect::from_min_size(track.min, vec2(fill_w, track.height()));
@@ -298,7 +298,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
         ui.painter().rect_filled(
             sync_rect,
             Radius::Control.corner(),
-            t.wash_toward_neutral_fg(ground, FG_HOVER * sync_hover),
+            t.step(ground, HOVER * sync_hover),
         );
     }
     let ink = t
