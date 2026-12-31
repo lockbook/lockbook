@@ -10,6 +10,8 @@ use crate::file_cache::{
 use lb_rs::model::file::File;
 use lb_rs::model::file::ShareMode;
 
+use crate::resolvers::local_file::{ELSEWHERE, on_another_computer};
+
 pub use crate::file_cache::ResolvedLink;
 
 /// Visual state for a link, used to color the link text and potentially show
@@ -36,7 +38,8 @@ pub trait LinkResolver {
     /// Resolve a wikilink target (e.g. `[[Notes]]`) to a file id.
     fn resolve_wikilink(&self, title: &str) -> Option<Uuid>;
 
-    /// State of the given markdown link URL for display and hover tooltips.
+    /// State of the given markdown link URL for display and hover tooltips. One
+    /// to a file on a computer is taken to be there: `local_link_state` knows.
     fn link_state(&self, url: &str) -> LinkState;
 
     /// State of the given wikilink target for display and hover tooltips.
@@ -117,7 +120,18 @@ impl LinkResolver for FileCacheLinkResolver {
             Some(_) => LinkState::Warning {
                 message: tooltip(&*files, note, yellow(&*files, note, Form::of(url))),
             },
-            None if files.resolve_link(url, note).is_some() => LinkState::Normal,
+            None if web_link(url) => LinkState::Normal,
+            None if matches!(files.resolve_link(url, note), Some(ResolvedLink::Local(_))) => {
+                if files.scope_top(note) == files.root().id {
+                    return LinkState::Normal;
+                }
+                let why = Why::new(
+                    "This file is on your computer, so other readers may not be able to open it.",
+                    "To share the file, import it into Lockbook and link to it here.",
+                );
+                LinkState::Warning { message: tooltip(&*files, note, why) }
+            }
+            None if on_another_computer(url) => LinkState::Broken { message: ELSEWHERE.into() },
             None => {
                 let why = if link_id(url).is_some() {
                     Why::new(
@@ -397,6 +411,32 @@ mod tests {
                 ),
                 false,
             ),
+            (
+                "file:///Users/alice/a.txt",
+                format!(
+                    "warning: {}",
+                    line2(
+                        "This file is on your computer, so other readers may not be able to open it.",
+                        "To share the file, import it into Lockbook and link to it here."
+                    )
+                ),
+                false,
+            ),
+            ("zotero://select/items/1", "normal".into(), false),
+            ("mailto:a@b.c", "normal".into(), false),
+            (
+                "/Users/alice/a.txt",
+                format!(
+                    "broken: {}",
+                    line2(
+                        "No file you can see is at **/Users/alice/a.txt**.",
+                        "Check the spelling or create the file."
+                    )
+                ),
+                false,
+            ),
+            ("smb://server/a.txt", format!("broken: {ELSEWHERE}"), false),
+            ("//server/a.txt", format!("broken: {ELSEWHERE}"), false),
             (
                 "missing.md",
                 format!(

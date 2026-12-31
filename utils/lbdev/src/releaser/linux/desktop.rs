@@ -518,7 +518,8 @@ pub fn overwrite_flatpak_manifest(
        "--device=dri",
        "--share=network",
        "--share=ipc",
-       "--persist=.lockbook"
+       "--persist=.lockbook",
+       "--env=BROWSER=xdg-open"
     ],
     "modules": [
         {{

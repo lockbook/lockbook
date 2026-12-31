@@ -218,6 +218,17 @@ fn should_show_tip(ctx: &Context, resp: &Response) -> bool {
     let time_at_rest = time_at_rest(ctx, pointer, now);
     let pointer_still = time_at_rest > 0.0;
 
+    // a tip already up this frame belongs to something in this host, or to a
+    // card this host is on
+    let (last_shown, open_host) = ctx.data_mut(|d| {
+        let last = *d.get_temp_mut_or_insert_with(Id::unique(LAST_TIP_TIME), || f64::NEG_INFINITY);
+        let host = d.get_temp::<Id>(Id::unique(OPEN_TIP_HOST));
+        (last, host)
+    });
+    if last_shown == now && open_host.is_some_and(|host| host != resp.id) {
+        return false;
+    }
+
     if any_click || resp.clicked() || resp.secondary_clicked() || resp.middle_clicked() {
         chill_tip_session(ctx);
         return false;
@@ -228,12 +239,6 @@ fn should_show_tip(ctx: &Context, resp: &Response) -> bool {
         chill_tip_session(ctx);
         return false;
     }
-
-    let (last_shown, open_host) = ctx.data_mut(|d| {
-        let last = *d.get_temp_mut_or_insert_with(Id::unique(LAST_TIP_TIME), || f64::NEG_INFINITY);
-        let host = d.get_temp::<Id>(Id::unique(OPEN_TIP_HOST));
-        (last, host)
-    });
 
     // an open tip rides out a scroll that leaves its host under the pointer
     if open_host == Some(resp.id) {

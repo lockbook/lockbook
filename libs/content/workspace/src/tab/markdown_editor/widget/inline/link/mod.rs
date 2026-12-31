@@ -7,13 +7,16 @@ use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
 
 use lb_rs::model::text::operation_types::Operation;
 
-use crate::file_cache::{FilesExt as _, ResolvedLink, split_fragment, wiki_fragment};
+use crate::file_cache::{
+    FilesExt as _, ResolvedLink, opens_another_app, split_fragment, wiki_fragment,
+};
 use crate::link_preview::{self, LinkMeta, Preview, Status};
 use crate::show::DocType;
 use crate::style::{TypeRole, file_row_icon, phosphor};
 use crate::tab::markdown_editor::TouchTarget;
 use crate::tab::markdown_editor::fragment::slugify;
 use crate::tab::markdown_editor::input::{Event, Location, Region};
+use crate::tab::markdown_editor::widget::block::leaf::diagram::Picture;
 use crate::tab::markdown_editor::widget::inline::image::image::image_url;
 use crate::tab::markdown_editor::widget::utils::NodeValueExt as _;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::{
@@ -21,12 +24,14 @@ use crate::tab::markdown_editor::widget::utils::wrap_layout::{
 };
 use crate::tab::markdown_editor::{Arena, MdEdit, MdRender};
 use crate::tab::markdown_editor::{Syntax, View};
-use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet};
+use crate::tab::{ContextMenuTarget, ExtendedOutput as _, LinkSheet, SheetOpens};
 use crate::theme::palette_v2::{ThemeExt as _, readable_on};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use crate::resolvers::LinkState;
+use crate::resolvers::local_file::{local_link_state, show_in_file_manager};
 use crate::resolvers::rich_spans;
+use crate::show::{OPENS_ANOTHER_APP, address_label};
 use crate::widgets::GlyphonLabel;
 
 /// Width cap of a link's hover card.
@@ -235,67 +240,90 @@ impl<'ast> MdRender {
         }
     }
 
-    /// The hover card explaining a yellow or red link: what's wrong, then the
-    /// fix in quieter ink; for any other link, its preview card: a web
-    /// page's, or the tab a file's. `state` is worked out only under the
-    /// pointer. `preview` is the link's URL, whether its text is that URL,
-    /// and whether it's a wiki title, for links that may preview.
+    /// The hover card for a link to `dest`, a wiki title when `wikilink`: for a
+    /// yellow or red link, what's wrong, then the fix in quieter ink;
+    /// for one to another app, its address first, and that it opens one; for any
+    /// other, its preview card (a web page's, or the tab a file's), else where
+    /// it goes. `preview` is whether the link's text is its URL, for links
+    /// that may preview.
     pub fn show_link_tip(
-        &self, ctx: &egui::Context, response: &egui::Response, state: impl FnOnce() -> LinkState,
-        preview: Option<(&str, bool, bool)>,
+        &self, ctx: &egui::Context, response: &egui::Response, dest: &str, wikilink: bool,
+        preview: Option<bool>,
     ) {
+        let previews = || {
+            preview.is_some_and(|shows_url| {
+                self.show_link_preview(ctx, response, dest, shows_url, wikilink)
+            })
+        };
+        let tip = |add: &dyn Fn(&mut egui::Ui)| {
+            let margin = crate::style::TIP_MARGIN;
+            crate::style::tip_card_placed(ctx, response, response.rect, LINK_TIP_W, margin, add);
+        };
+        let line = |ui: &mut egui::Ui, text: Vec<(&str, bool)>, ink| {
+            ui.add(
+                GlyphonLabel::new_rich(text, ink)
+                    .font_size(TypeRole::Body.size())
+                    .line_height(TypeRole::Body.line_height())
+                    .max_width(LINK_TIP_W),
+            );
+        };
+        let t = ctx.get_lb_theme();
         if !response.contains_pointer() {
             // the pointer may be on its way to the preview's buttons
-            if let Some((url, shows_url, wikilink)) = preview {
-                if self.show_link_preview(ctx, response, url, shows_url, wikilink) {
-                    return;
-                }
+            if !previews() {
+                // still called, so the tip's dwell timing sees the pointer leave
+                tip(&|_| {});
             }
-            // still called, so the tip's dwell timing sees the pointer leave
-            crate::style::tip_card_placed(
-                ctx,
-                response,
-                response.rect,
-                LINK_TIP_W,
-                crate::style::TIP_MARGIN,
-                |_| {},
-            );
             return;
         }
-        let (LinkState::Warning { message }
-        | LinkState::Broken { message }
-        | LinkState::Placeholder { message }) = state()
-        else {
-            if let Some((url, shows_url, wikilink)) = preview {
-                self.show_link_preview(ctx, response, url, shows_url, wikilink);
-            }
-            return;
+        let state = match wikilink {
+            true => self.link_state_for_wikilink(dest),
+            false => self.link_state_for_url(dest),
         };
-        let mut lines = message.lines();
-        let Some(what) = lines.next() else { return };
-        let fixes: Vec<&str> = lines.collect();
-        crate::style::tip_card_placed(
-            ctx,
-            response,
-            response.rect,
-            LINK_TIP_W,
-            crate::style::TIP_MARGIN,
-            |ui| {
-                let t = ui.ctx().get_lb_theme();
-                let line = |ui: &mut egui::Ui, text: &str, ink| {
-                    ui.add(
-                        GlyphonLabel::new_rich(rich_spans(text), ink)
-                            .font_size(TypeRole::Body.size())
-                            .line_height(TypeRole::Body.line_height())
-                            .max_width(LINK_TIP_W),
-                    );
-                };
-                line(ui, what, t.neutral_fg());
-                for fix in fixes {
-                    line(ui, fix, t.neutral_fg_secondary());
+        let app = match self.resolve_link(dest) {
+            Some(ResolvedLink::External(url)) if !wikilink && opens_another_app(&url) => Some(url),
+            _ => None,
+        };
+        let message = match state {
+            LinkState::Warning { message }
+            | LinkState::Broken { message }
+            | LinkState::Placeholder { message } => Some(message),
+            LinkState::Normal => app.is_some().then(|| OPENS_ANOTHER_APP.into()),
+        };
+        if let Some(message) = message {
+            return tip(&|ui| {
+                if let Some(address) = &app {
+                    ui.add(address_label(address, t.neutral_fg(), LINK_TIP_W));
                 }
-            },
-        );
+                for (i, text) in message.lines().enumerate() {
+                    let ink = if i == 0 && app.is_none() {
+                        t.neutral_fg()
+                    } else {
+                        t.neutral_fg_secondary()
+                    };
+                    line(ui, rich_spans(text), ink);
+                }
+            });
+        }
+        if previews() {
+            return;
+        }
+        let resolved = match wikilink {
+            true => self.resolve_wikilink(dest).map(ResolvedLink::File),
+            false => self.resolve_link(dest),
+        };
+        let (path, place) = match resolved {
+            Some(ResolvedLink::Local(path)) => (path.whole, "On this computer"),
+            // not a heading of the note it's in
+            Some(ResolvedLink::File(id)) if preview.is_some() && !dest.starts_with('#') => {
+                (self.files.read().unwrap().path(id), "In Lockbook")
+            }
+            _ => return,
+        };
+        tip(&|ui| {
+            line(ui, vec![(&path, false)], t.neutral_fg());
+            line(ui, vec![(place, false)], t.neutral_fg_secondary());
+        });
     }
 
     /// A chip's title cut to fit on one row; `true` when cut short. `lead`
@@ -492,12 +520,15 @@ impl<'ast> MdRender {
         self.link_resolver.resolve_link(url)
     }
 
-    /// Open `url` in-app for internal file links and in the browser for web
-    /// URLs; an unresolved destination explains itself instead. `new_tab` is
-    /// only for an explicit new-tab request (cmd-click / multi-open).
+    /// Open `url` in-app for internal file links, in the browser for web URLs,
+    /// and in the file manager for files on this computer; an unresolved
+    /// destination explains itself instead. The workspace asks about a URL
+    /// that opens another app before it leaves. `new_tab` is only for an explicit
+    /// new-tab request (cmd-click / multi-open).
     pub fn open_resolved_link(&self, url: &str, ctx: &egui::Context, new_tab: bool) {
         match self.resolve_link(url) {
             Some(ResolvedLink::File(file_id)) => self.open_linked_file(url, file_id, ctx, new_tab),
+            Some(ResolvedLink::Local(path)) => show_in_file_manager(path, ctx),
             Some(ResolvedLink::External(target)) => {
                 ctx.open_url(egui::OpenUrl { url: target, new_tab: true })
             }
@@ -549,8 +580,7 @@ impl<'ast> MdRender {
         let shown = self.files.read().unwrap().path(file_id);
         let heading = heading.map(String::from);
         ctx.show_link_sheet(LinkSheet {
-            open: Some((file_id, new_tab)),
-            heading,
+            open: Some(SheetOpens::File { id: file_id, heading, new_tab }),
             shown,
             message: reason,
         });
@@ -559,13 +589,19 @@ impl<'ast> MdRender {
     /// Says why a link that names nothing the reader can see doesn't open.
     fn explain_unopenable(&self, shown: &str, state: LinkState, ctx: &egui::Context) {
         if let LinkState::Broken { message } = state {
-            let sheet = LinkSheet { open: None, heading: None, shown: shown.into(), message };
+            let sheet = LinkSheet { open: None, shown: shown.into(), message };
             ctx.show_link_sheet(sheet);
         }
     }
 
     pub fn link_state_for_url(&self, url: &str) -> LinkState {
-        self.link_resolver.link_state(url)
+        match self.resolve_link(url) {
+            Some(ResolvedLink::Local(path)) => match local_link_state(&path, &self.ctx) {
+                LinkState::Normal => self.link_resolver.link_state(url),
+                state => state,
+            },
+            _ => self.link_resolver.link_state(url),
+        }
     }
 
     pub fn link_state_for_wikilink(&self, url: &str) -> LinkState {
@@ -652,6 +688,7 @@ impl<'ast> MdRender {
 
         let mut wikilinks = vec![];
         let mut linked = vec![];
+        let mut local = vec![];
         let mut urls = vec![];
         let mut broken = vec![];
 
@@ -682,6 +719,10 @@ impl<'ast> MdRender {
 
             match self.resolve_link(&url) {
                 Some(ResolvedLink::File(id)) => linked.push((url, id)),
+                Some(ResolvedLink::Local(path)) => match local_link_state(&path, ctx) {
+                    LinkState::Normal => local.push(path),
+                    _ => broken.push((url, false)),
+                },
                 Some(ResolvedLink::External(url)) => {
                     urls.push(egui::OpenUrl { url, new_tab: false });
                 }
@@ -689,7 +730,7 @@ impl<'ast> MdRender {
             }
         }
 
-        let opening = wikilinks.len() + linked.len() + urls.len();
+        let opening = wikilinks.len() + linked.len() + local.len() + urls.len();
         if opening == 0 {
             // nothing opens: say why the first link doesn't
             match broken.first() {
@@ -705,6 +746,9 @@ impl<'ast> MdRender {
         }
         for (url, id) in linked {
             self.open_linked_file(&url, id, ctx, new_tab);
+        }
+        for path in local {
+            show_in_file_manager(path, ctx);
         }
         if new_tab {
             for url in &mut urls {
@@ -765,19 +809,35 @@ impl<'ast> MdRender {
                 crate::style::link_cursor(ui.ctx());
             }
             let shows_url = !chips && !is_wikilink && self.link_is_auto(node, &url);
-            let preview = (!is_image).then_some((url.as_str(), shows_url, is_wikilink));
-            self.show_link_tip(
-                ui.ctx(),
-                response,
-                || {
-                    if is_wikilink {
-                        self.link_state_for_wikilink(&url)
-                    } else {
-                        self.link_state_for_url(&url)
+            let preview = (!is_image).then_some(shows_url);
+            self.show_link_tip(ui.ctx(), response, &url, is_wikilink, preview);
+
+            if self.readonly {
+                let mut card = self.card_action.borrow_mut();
+                let mut chosen = card.take_if(|(of, _)| *of == url).map(|(_, chose)| chose);
+                drop(card);
+                // a link that opens on a plain click also takes the
+                // right-click its host's menu would open on
+                if !self.touch_mode {
+                    let t = ui.ctx().get_lb_theme();
+                    let menu = crate::style::context_menu::show(response, &t, |e| {
+                        fill_link_menu(e, is_image, false, false, |a| a);
+                    });
+                    chosen = chosen.or(menu);
+                }
+                match chosen {
+                    Some(LinkMenuAction::Open) => {
+                        self.render_events.push(open);
+                        return;
                     }
-                },
-                preview,
-            );
+                    Some(LinkMenuAction::Copy) => {
+                        ui.ctx().copy_text(self.link_to_copy(&url, is_wikilink))
+                    }
+                    Some(LinkMenuAction::CopyImage) => self.copy_picture(Picture::Image(url)),
+                    Some(LinkMenuAction::Refresh) => self.refresh_link_meta(&url),
+                    Some(LinkMenuAction::Edit) | None => {}
+                }
+            }
 
             if response.clicked() && (self.readonly || !self.touch_mode) {
                 self.render_events.push(open);
@@ -824,7 +884,9 @@ impl<'ast> MdRender {
             {
                 url
             }
-            ResolvedLink::External(_) => return LinkMetaLookup::Unavailable,
+            ResolvedLink::Local(_) | ResolvedLink::External(_) => {
+                return LinkMetaLookup::Unavailable;
+            }
         };
 
         match self.previews.get(&resolved_url) {

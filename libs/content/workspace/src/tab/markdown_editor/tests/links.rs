@@ -227,6 +227,82 @@ fn read_only_pill_opens_on_click() {
     assert_eq!(opened.first().map(|o| o.0), Some(plan));
 }
 
+/// Clicking a link to a file that isn't on this computer says so, and hands
+/// the operating system nothing.
+#[test]
+fn missing_local_files_explain_themselves() {
+    use crate::tab::ExtendedOutput as _;
+    use web_time::{Duration, Instant};
+
+    let files = shared_project();
+    let note = at(&files, "/project/notes.md");
+    let ws = TestEditor::in_files(files, note, "");
+    let renderer = &ws.editor.edit.renderer;
+    renderer.open_resolved_link("file:///no-such-folder/a.txt", &renderer.ctx, false);
+    let start = Instant::now();
+    let sheet = loop {
+        if let Some(sheet) = renderer.ctx.pop_link_sheets().pop() {
+            break sheet;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "never explained");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(sheet.shown, "/no-such-folder/a.txt");
+    assert!(sheet.open.is_none());
+    assert!(renderer.ctx.output(|o| o.commands.is_empty()));
+}
+
+/// A path from `/` is Lockbook's even where this computer has a file at it: red
+/// at once, with nothing looked for.
+#[test]
+fn paths_never_reach_the_computer() {
+    use crate::resolvers::LinkState;
+    use crate::tab::ExtendedOutput as _;
+
+    let files = shared_project();
+    let note = at(&files, "/project/notes.md");
+    let ws = TestEditor::in_files(files, note, "");
+    let renderer = &ws.editor.edit.renderer;
+    let file = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    std::fs::write(&file, "").unwrap();
+    // on Windows, from the root of the drive: `C:\a\b` is `/a/b`
+    let link = file.to_str().unwrap().replace('\\', "/");
+    let link = &link[link.find('/').unwrap()..];
+    assert!(std::path::Path::new(link).exists());
+    assert_eq!(renderer.resolve_link(link), None);
+    assert!(matches!(renderer.link_state_for_url(link), LinkState::Broken { .. }));
+    renderer.open_resolved_link(link, &renderer.ctx, false);
+    std::fs::remove_file(&file).unwrap();
+    assert!(renderer.ctx.pop_link_sheets().pop().unwrap().open.is_none());
+}
+
+/// A link to a file on this computer turns red with no click if the file isn't
+/// there, and back once it's looked for again and found.
+#[test]
+fn local_links_are_red_where_their_file_is_missing() {
+    use crate::resolvers::LinkState;
+    use crate::resolvers::local_file::{local_path, look_for};
+    use web_time::{Duration, Instant};
+
+    let files = shared_project();
+    let note = at(&files, "/project/notes.md");
+    let ws = TestEditor::in_files(files, note, "");
+    let renderer = &ws.editor.edit.renderer;
+    let file = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let link = format!("file://{}:42", file.display());
+    let is_red = || matches!(renderer.link_state_for_url(&link), LinkState::Broken { .. });
+
+    let start = Instant::now();
+    while !is_red() {
+        assert!(start.elapsed() < Duration::from_secs(10), "never turned red");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::fs::write(&file, "").unwrap();
+    look_for(&local_path(&link).unwrap(), &renderer.ctx);
+    std::fs::remove_file(&file).unwrap();
+    assert!(!is_red());
+}
+
 /// #5109
 #[test]
 fn toggle_link_twice_restores_text() {

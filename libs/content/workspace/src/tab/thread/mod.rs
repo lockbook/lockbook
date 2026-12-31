@@ -74,6 +74,9 @@ pub struct Thread {
     core: Lb,
     files: Arc<RwLock<FileCache>>,
     images: ImageCache,
+    /// What links build their hover cards from; none inside a
+    /// card or an embed, which nest none.
+    cards: Option<TabResources>,
     persistence: WsPersistentStore,
     /// Who and where this is, as the thread's lines name them.
     me: String,
@@ -350,13 +353,15 @@ fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
 }
 
 fn wire(
-    renderer: &mut MdRender, files: &Arc<RwLock<FileCache>>, images: &ImageCache, id: Uuid,
-    cap: f32,
+    renderer: &mut MdRender, files: &Arc<RwLock<FileCache>>, images: &ImageCache,
+    cards: &Option<TabResources>, id: Uuid, cap: f32,
 ) {
     renderer.files = Arc::clone(files);
     renderer.link_resolver = Box::new(FileCacheLinkResolver::new(Arc::clone(files), id));
     renderer.embeds = Box::new(ImageEmbedResolver::new(images.clone(), id));
     renderer.image_cap = Some(cap);
+    renderer.tab_embeds.res = cards.clone();
+    renderer.tab_embeds.cards_only = true;
 }
 
 const INHERIT_WAIT: Duration = Duration::from_secs(1);
@@ -373,7 +378,8 @@ impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
         let mut composer = MdEdit::empty(res.ctx.clone());
         composer.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        wire(&mut composer.renderer, &res.files, &res.images, id, COMPOSER_IMAGE);
+        let cards = (!embedded).then(|| res.clone());
+        wire(&mut composer.renderer, &res.files, &res.images, &cards, id, COMPOSER_IMAGE);
         composer.file_id = id;
 
         let threads = Supervisor::of(&res.ctx);
@@ -390,6 +396,7 @@ impl Thread {
             core: res.core.clone(),
             files: Arc::clone(&res.files),
             images: res.images.clone(),
+            cards,
             persistence: res.persistence.clone(),
             me: res.account.username.clone(),
             device: match cfg!(any(target_os = "ios", target_os = "android")) {
@@ -563,14 +570,14 @@ impl Thread {
 
     fn label(&self, image: f32) -> MdLabel {
         let mut label = MdLabel::new(self.ctx.clone());
-        wire(&mut label.renderer, &self.files, &self.images, self.id, image);
+        wire(&mut label.renderer, &self.files, &self.images, &self.cards, self.id, image);
         label
     }
 
     fn reader(&self) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
-        wire(&mut reader.renderer, &self.files, &self.images, self.id, ANSWER_IMAGE);
+        wire(&mut reader.renderer, &self.files, &self.images, &self.cards, self.id, ANSWER_IMAGE);
         reader.file_id = self.id;
         reader
     }
@@ -711,7 +718,7 @@ impl Thread {
         let mut field = MdEdit::empty(self.ctx.clone());
         field.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
         field.renderer.spell_check = self.composer.renderer.spell_check;
-        wire(&mut field.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE);
+        wire(&mut field.renderer, &self.files, &self.images, &self.cards, self.id, PROMPT_IMAGE);
         field.file_id = self.id;
         field.set_text(&row.view.prompt);
         let end = field.renderer.buffer.current.segs.last_cursor_position();

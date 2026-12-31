@@ -7,14 +7,15 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 use web_time::Instant;
 
-use crate::file_cache::{FilesExt as _, link_id, split_fragment};
+use crate::file_cache::{FilesExt as _, link_id, opens_another_app, split_fragment};
 use crate::output::Response;
+use crate::resolvers::local_file::on_a_computer;
 use crate::search::SearchType;
-use crate::tab::{ExtendedInput as _, ExtendedOutput as _, image_viewer};
+use crate::tab::{ExtendedInput as _, ExtendedOutput as _, LinkSheet, SheetOpens, image_viewer};
 use crate::theme::palette_v2::ThemeExt;
 use crate::theme::visuals;
-use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_cache::GlyphonCache;
+use crate::widgets::{GlyphonLabel, TextOverflow};
 use crate::workspace::Workspace;
 use lb_rs::Uuid;
 
@@ -136,10 +137,13 @@ impl Workspace {
             ui.centered_and_justified(|ui| {
                 self.show_current_tab_content(ui);
 
-                // Links in notes open through their resolver; this catches the
-                // rest. An id link to a file here opens in the app, and `lb:`
-                // never reaches the OS.
+                // Every URL opened in a tab passes here on its way to the OS.
+                // An id link to a file here opens in the app, `lb:` and a
+                // computer's files go nowhere, and one that opens another app
+                // waits for the reader to confirm it, here or in the browser.
                 let mut open_ids: Vec<(Uuid, Option<String>, bool)> = Vec::new();
+                let mut apps: Vec<String> = Vec::new();
+                let browser_asks = self.browser_asks;
                 let files = Arc::clone(&self.files);
                 let files = files.read().unwrap();
                 ui.ctx().output_mut(|w| {
@@ -151,11 +155,28 @@ impl Workspace {
                                 open_ids.push((id, heading, url.new_tab));
                                 false
                             }
-                            _ => !url.url.to_ascii_lowercase().starts_with("lb:"),
+                            _ => {
+                                let address = url.url.to_ascii_lowercase();
+                                let ours =
+                                    address.starts_with("lb:") || address.starts_with("file:");
+                                let refused = ours || on_a_computer(&address);
+                                let asks = !refused && !browser_asks && opens_another_app(&address);
+                                if asks {
+                                    apps.push(url.url.clone());
+                                }
+                                !refused && !asks
+                            }
                         }
                     });
                 });
                 drop(files);
+                for address in apps {
+                    ui.ctx().show_link_sheet(LinkSheet {
+                        open: Some(SheetOpens::App),
+                        shown: address,
+                        message: OPENS_ANOTHER_APP.into(),
+                    });
+                }
                 for (id, heading, new_tab) in open_ids {
                     self.open_link(id, heading, new_tab);
                 }
@@ -214,13 +235,16 @@ impl Workspace {
         });
     }
 
-    /// Explains a link the reader tried to open, opening its file if they
-    /// confirm.
+    /// Explains a link the reader tried to open, opening it if they confirm.
     fn show_link_sheet(&mut self, ctx: &egui::Context) {
         let Some(sheet) = self.link_sheets.front().cloned() else { return };
         let (open, close) = link_sheet_modal(ctx, &sheet, self.link_sheet_keys);
-        if let Some((id, new_tab)) = sheet.open.filter(|_| open) {
-            self.open_link(id, sheet.heading.clone(), new_tab);
+        match sheet.open.filter(|_| open) {
+            Some(SheetOpens::File { id, heading, new_tab }) => {
+                self.open_link(id, heading, new_tab);
+            }
+            Some(SheetOpens::App) => ctx.open_url(egui::OpenUrl::new_tab(sheet.shown)),
+            None => {}
         }
         if close {
             self.link_sheets.pop_front();
@@ -699,13 +723,25 @@ impl DocType {
     }
 }
 
+pub(crate) const OPENS_ANOTHER_APP: &str = "This opens another app.";
+
+/// The address of a link to another app, where the reader decides on it: its
+/// start, which names the app, and as much of the rest as a few lines hold.
+pub(crate) fn address_label(address: &str, ink: egui::Color32, width: f32) -> GlyphonLabel<'_> {
+    GlyphonLabel::new(address, ink)
+        .role(crate::style::TypeRole::Mono)
+        .max_width(width)
+        .text_overflow(TextOverflow::EndEllipsis)
+        .max_lines(4)
+}
+
 /// The sheet explaining a link: whether the reader chose to open it, and
 /// whether the sheet closes. Design-system sheet chrome: dim, canvas plate,
 /// quiet dismiss, primary Open. Centered, clear of native bars and the
 /// keyboard; near-full width on touch or narrow screens, where touch gets
 /// taller buttons and no key badges.
 pub(crate) fn link_sheet_modal(
-    ctx: &egui::Context, sheet: &crate::tab::LinkSheet, (open_key, cancel_key): (bool, bool),
+    ctx: &egui::Context, sheet: &LinkSheet, (open_key, cancel_key): (bool, bool),
 ) -> (bool, bool) {
     use crate::style::chrome::{
         Radius, control_height, file_row_icon, shortcut_esc, shortcut_return,
@@ -770,7 +806,9 @@ pub(crate) fn link_sheet_modal(
                                     .max_width(width),
                             );
                         };
-                        if sheet.open.is_some() {
+                        if let Some(SheetOpens::App) = sheet.open {
+                            ui.add(address_label(&sheet.shown, t.neutral_fg(), width));
+                        } else if sheet.open.is_some() {
                             // the file it would open, as the file tree shows one
                             let path = &sheet.shown;
                             let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path);
@@ -820,4 +858,59 @@ pub(crate) fn link_sheet_modal(
             );
         });
     (open, open || cancel || dismissed)
+}
+
+#[cfg(test)]
+mod link_tests {
+    use egui::{Event, Key, Modifiers};
+
+    use crate::tab::ExtendedInput as _;
+    use crate::tab::markdown_editor::input::{Event as Edit, Region};
+    use crate::test_utils::ws::TestWs;
+
+    /// However many links open at once, one to another app leaves only once
+    /// it's confirmed.
+    #[test]
+    fn links_to_other_apps_ask_first() {
+        if ::test_utils::without_server() {
+            return;
+        }
+        let mut t = TestWs::new();
+        let text = "[a](zotero://a) [b](https://b.c) [c](SSH://c) [d](mailto:d@e.f) ![e](vnc://e)";
+        let id = t.doc("a.md", text);
+        t.ws.open_file(id, true, true);
+        t.settle();
+        t.ctx.push_markdown_event(Edit::Select {
+            region: Region::Bound {
+                bound: crate::tab::markdown_editor::input::Bound::Doc,
+                backwards: false,
+            },
+        });
+        t.settle();
+        let press = |t: &mut TestWs, key, modifiers| {
+            t.frame_with(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            t.frame();
+        };
+
+        press(&mut t, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(t.opened_urls, ["https://b.c", "mailto:d@e.f"]);
+        assert_eq!(t.ws.link_sheets.len(), 3);
+        press(&mut t, Key::Enter, Modifiers::COMMAND);
+        press(&mut t, Key::Escape, Modifiers::NONE);
+        press(&mut t, Key::Escape, Modifiers::NONE);
+        assert_eq!(t.opened_urls, ["https://b.c", "mailto:d@e.f", "zotero://a"]);
+        assert!(!t.ws.link_sheet_open());
+
+        t.opened_urls.clear();
+        t.ws.browser_asks = true;
+        press(&mut t, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(t.opened_urls.len(), 5);
+        assert!(!t.ws.link_sheet_open());
+    }
 }

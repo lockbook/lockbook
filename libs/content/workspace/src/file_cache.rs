@@ -16,10 +16,13 @@ use tracing::instrument;
 use urlencoding::decode;
 
 use crate::note_index::NoteIndex;
+use crate::resolvers::local_file::{LocalPath, local_path, on_a_computer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedLink {
     File(Uuid),
+    /// A path on a computer, which may not be this one: nothing has looked.
+    Local(LocalPath),
     External(String),
 }
 
@@ -643,7 +646,9 @@ pub trait FilesExt {
     fn locate_in_attachments(&self, url: &str, note: Uuid) -> Option<Uuid> {
         let folder = self.attachments_folder(note)?;
         let (url, _) = split_fragment(url);
-        if url.is_empty() || url.starts_with('/') || link_id(url).is_some() || web_link(url) {
+        let elsewhere =
+            url.starts_with('/') || on_a_computer(url) || link_id(url).is_some() || web_link(url);
+        if url.is_empty() || elsewhere {
             return None;
         }
         let decoded = decode(url)
@@ -691,13 +696,17 @@ pub trait FilesExt {
     }
 
     /// Resolves the destination of a link in `note`: a document by
-    /// [`Self::locate_link`], whatever its reach, or a web URL. Returns None
-    /// for an internal destination that doesn't resolve.
+    /// [`Self::locate_link`], whatever its reach, else a file on this
+    /// computer, or a web URL. Returns None for an internal destination that
+    /// doesn't resolve.
     fn resolve_link(&self, url: &str, note: Uuid) -> Option<ResolvedLink> {
-        match self.locate_link(url, note) {
-            Some((id, _)) => Some(ResolvedLink::File(id)),
-            None => web_link(url).then(|| ResolvedLink::External(url.to_string())),
+        if let Some((id, _)) = self.locate_link(url, note) {
+            return Some(ResolvedLink::File(id));
         }
+        if web_link(url) {
+            return Some(ResolvedLink::External(url.to_string()));
+        }
+        local_path(url).map(ResolvedLink::Local)
     }
 
     /// Resolves a wikilink title in `note`: a document in its scope, else one
@@ -1245,7 +1254,7 @@ pub fn link_id(url: &str) -> Option<Uuid> {
 /// `scheme://` URL other than Lockbook's own, or `mailto:`, `tel:`, or
 /// `sms:`. A bare `word:` is a file name (`Q3:plan.md`). An
 /// external URL from `app.lockbook.net` names a file you can't see, so it
-/// isn't one.
+/// isn't one, and nor is a file on a computer, which the host could run.
 pub(crate) fn web_link(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else { return false };
     let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -1259,7 +1268,18 @@ pub(crate) fn web_link(url: &str) -> bool {
     is_scheme
         && (rest.starts_with("//") || opaque)
         && !scheme.eq_ignore_ascii_case("lb")
+        && !on_a_computer(url)
         && !official
+}
+
+/// Whether opening `url` could start an app of its author's choosing, which
+/// the reader is asked about first: any URL but a web page's or one that
+/// begins an email, a call, or a text.
+pub fn opens_another_app(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or(url, |(scheme, _)| scheme);
+    !["http", "https", "mailto", "tel", "sms"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
 /// A link destination's file part and its heading fragment. A web URL's
@@ -1762,6 +1782,31 @@ pub(crate) mod tests {
         (cache, [note, project, own_budget, finance_budget, project_budget, root])
     }
 
+    /// A path from `/` is Lockbook's whatever is at it, and a `file:` URL or a
+    /// drive is the computer's.
+    #[test]
+    fn paths_and_file_urls_each_mean_one_place() {
+        use crate::test_utils::files::{at, cache, tree};
+        let cache = cache(tree("alice", &["/notes/", "/notes/plan.md", "/notes/todo.md"]));
+        let note = at(&cache, "/notes/todo.md");
+        let local = |whole: &str, file: &str| {
+            Some(ResolvedLink::Local(LocalPath { whole: whole.into(), file: file.into() }))
+        };
+        let plan = Some(ResolvedLink::File(at(&cache, "/notes/plan.md")));
+        for (url, expected) in [
+            ("/notes/plan.md", plan),
+            ("file:///notes/plan.md", local("/notes/plan.md", "/notes/plan.md")),
+            ("/notes", None),
+            ("/Users/me/a.rs", None),
+            ("file:///Users/me/a%20b.rs:42", local("/Users/me/a b.rs:42", "/Users/me/a b.rs")),
+            ("C:/me/plan.md", local("C:/me/plan.md", "C:/me/plan.md")),
+            ("file://server/share/a.txt", None),
+            ("missing.md", None),
+        ] {
+            assert_eq!(cache.resolve_link(url, note), expected, "{url}");
+        }
+    }
+
     #[test]
     fn shared_note_resolves_in_its_scope() {
         let (cache, [note, project, own_budget, finance_budget, project_budget, root]) = alice();
@@ -1840,7 +1885,9 @@ pub(crate) mod tests {
         assert!(web_link("https://example.com"));
         assert!(web_link("mailto:a@b.c"));
         assert!(web_link("tel:123"));
-        assert!(web_link("file:///Users/me/a.txt"));
+        assert!(!web_link("file:///Users/me/a.txt"));
+        assert!(!web_link("file://server/a.txt"));
+        assert!(!web_link("smb://server/a.txt"));
         assert!(!web_link("Q3:plan.md"));
         assert!(!web_link("#heading"));
         assert!(web_link(&format!("http://localhost:8000/open/{id}")));

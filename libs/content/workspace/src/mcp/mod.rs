@@ -256,6 +256,10 @@ impl Mcp {
         if let Some(whereabouts) = self.whereabouts() {
             out.push_str(&format!(" {whereabouts}"));
         }
+        out.push_str(
+            "\n\nTo link a file on this computer, use its full `file:///` address, with spaces \
+             written as `%20`. A link starting with `/` is a Lockbook path.",
+        );
         for (path, text) in self.tools.instructions() {
             out.push_str(&format!("\n\n{path}:\n{text}"));
         }
