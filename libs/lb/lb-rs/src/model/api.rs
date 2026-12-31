@@ -158,6 +158,7 @@ pub enum DocLogError {
     ChunkNotFound,
     ChunkTooLarge,
     BadSignature,
+    WrongTotal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

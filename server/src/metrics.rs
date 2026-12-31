@@ -153,7 +153,7 @@ where
                     let mut guard = self.index_db.lock().await;
                     let mut tx = ServerTx::begin(&mut guard)?;
                     let db = &mut *tx;
-                    let maybe_user_info = Self::get_user_info(db, owner)?;
+                    let maybe_user_info = self.get_user_info(db, owner)?;
 
                     let user_info = match maybe_user_info {
                         None => {
@@ -275,7 +275,7 @@ where
     }
 
     pub fn get_user_info(
-        db: &mut ServerV6, owner: Owner,
+        &self, db: &mut ServerV6, owner: Owner,
     ) -> Result<Option<UserInfo>, ServerError<MetricsError>> {
         if db.owned_files.get(&owner).is_none() {
             return Ok(None);
@@ -333,7 +333,9 @@ where
         let time_one_hour_ago = get_time().0 as u64 - TWO_HOURS_IN_MILLIS as u64;
         let is_user_active_v2 = not_the_welcome_doc && last_seen > time_one_hour_ago;
 
-        let total_bytes = tree.calculate_usage(owner).unwrap_or_default();
+        let total_bytes = tree
+            .calculate_usage(owner, |id| self.document_service.stored_bytes(id))
+            .unwrap_or_default();
 
         let total_documents = if let Some(owned_files) = db.owned_files.get(&owner) {
             owned_files.len() as i64

@@ -16,7 +16,7 @@ use lb_rs::model::api::{
     AdminGetAccountInfoResponse, AdminListUsersError, AdminListUsersRequest,
     AdminListUsersResponse, DeleteAccountError, DeleteAccountRequest, FileUsage, GetPublicKeyError,
     GetPublicKeyRequest, GetPublicKeyResponse, GetUsageError, GetUsageRequest, GetUsageResponse,
-    GetUsernameError, GetUsernameRequest, GetUsernameResponse, METADATA_FEE, NewAccountError,
+    GetUsernameError, GetUsernameRequest, GetUsernameResponse, NewAccountError,
     NewAccountRequestV2, NewAccountResponse, PaymentPlatformV2,
 };
 use lb_rs::model::file_like::FileLike;
@@ -171,19 +171,9 @@ where
         .to_lazy();
 
         let usages = tree
-            .ids()
+            .usage_by_file(owner, |id| self.document_service.stored_bytes(id))?
             .into_iter()
-            .filter_map(|file_id| {
-                if tree.calculate_deleted(&file_id).unwrap_or(true) {
-                    return None;
-                }
-                let file = tree.find(&file_id).ok()?;
-                if file.owner() != owner {
-                    return None;
-                }
-                let file_size = file.doc_size().unwrap_or(0) as u64;
-                Some(FileUsage { file_id, size_bytes: file_size + METADATA_FEE })
-            })
+            .map(|(file_id, size_bytes)| FileUsage { file_id, size_bytes })
             .collect();
 
         Ok(GetUsageResponse { usages, cap })
@@ -374,7 +364,7 @@ where
                 &mut db.metas,
             )?
             .to_lazy()
-            .calculate_usage(owner)?
+            .calculate_usage(owner, |id| self.document_service.stored_bytes(id))?
         };
 
         Ok(AdminGetAccountInfoResponse {

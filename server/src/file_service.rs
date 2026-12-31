@@ -102,9 +102,11 @@ where
             )?
             .to_lazy();
 
-            let old_usage = tree.calculate_usage(owner)?;
+            let old_usage =
+                tree.calculate_usage(owner, |id| self.document_service.stored_bytes(id))?;
             let mut tree = tree.stage_unvalidated(updates.clone(), self.clock.now().0 as u64);
-            let new_usage = tree.calculate_usage(owner)?;
+            let new_usage =
+                tree.calculate_usage(owner, |id| self.document_service.stored_bytes(id))?;
 
             usages.insert(owner, (old_usage, new_usage));
         }
@@ -122,7 +124,7 @@ where
                 let (old, new) = match usages.get(&member) {
                     Some(usage) => *usage,
                     None => {
-                        let usage = Self::usage(db, member)?;
+                        let usage = self.usage(db, member)?;
                         (usage, usage)
                     }
                 };
@@ -243,7 +245,7 @@ where
         let tree_owner = og_meta.owner();
 
         let usage_cap = Self::get_cap(db, &tree_owner.0).map_err(|err| internal!("{:?}", err))?;
-        let other_usage = Self::other_family_usage(db, tree_owner)?;
+        let other_usage = self.other_family_usage(db, tree_owner)?;
 
         let tree = ServerTree::new(
             requester,
@@ -281,9 +283,11 @@ where
         )?
         .to_lazy();
 
-        let old_usage = tree.calculate_usage(tree_owner)?;
+        let old_usage =
+            tree.calculate_usage(tree_owner, |id| self.document_service.stored_bytes(id))?;
         let mut tree = tree.stage(vec![new_meta.clone()]); // todo check if this used to be stage
-        let new_usage = tree.calculate_usage(tree_owner)?;
+        let new_usage =
+            tree.calculate_usage(tree_owner, |id| self.document_service.stored_bytes(id))?;
         debug!(?old_usage, ?new_usage, ?usage_cap, "usage caps on change doc");
 
         if new_usage + other_usage > usage_cap && new_usage >= old_usage {
@@ -335,9 +339,11 @@ where
 
             // every pull answered before this promote has an as_of at or below this version
             let new_meta = new_meta.file.add_time(get_time().0 as u64);
-            let old_usage = tree.calculate_usage(tree_owner)?;
+            let old_usage =
+                tree.calculate_usage(tree_owner, |id| self.document_service.stored_bytes(id))?;
             let mut tree = tree.stage(vec![new_meta]);
-            let new_usage = tree.calculate_usage(tree_owner)?;
+            let new_usage =
+                tree.calculate_usage(tree_owner, |id| self.document_service.stored_bytes(id))?;
             tree.validate(requester)?;
             if new_usage + other_usage > usage_cap && new_usage >= old_usage {
                 warn!("user over cap");

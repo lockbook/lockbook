@@ -61,7 +61,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let id = tree.path_to_id(path, root, &self.keychain)?;
 
         let mut ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
-        self.date_v3_docs(&tree, &db.pub_key_lookup, std::slice::from_mut(&mut ui_file))?;
+        self.fill_v3_docs(&tree, &db.pub_key_lookup, std::slice::from_mut(&mut ui_file))?;
 
         Ok(ui_file)
     }

@@ -256,7 +256,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let mut files =
             tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)?;
-        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        self.fill_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
         Ok(files)
     }
 
@@ -271,7 +271,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let mut files =
             tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)?;
-        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        self.fill_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
         Ok(files)
     }
 
@@ -291,7 +291,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let mut files =
             tree.decrypt_all(&self.keychain, ids.into_iter(), &db.pub_key_lookup, true)?;
-        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        self.fill_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
         Ok(files)
     }
 
@@ -331,7 +331,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             &db.pub_key_lookup,
             true,
         )?;
-        self.date_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
+        self.fill_v3_docs(&tree, &db.pub_key_lookup, &mut files)?;
         Ok(files)
     }
 
@@ -350,7 +350,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
 
         let mut file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
-        self.date_v3_docs(&tree, &db.pub_key_lookup, std::slice::from_mut(&mut file))?;
+        self.fill_v3_docs(&tree, &db.pub_key_lookup, std::slice::from_mut(&mut file))?;
 
         Ok(file)
     }

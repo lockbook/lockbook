@@ -7,7 +7,7 @@ use db_rs::errors::{Error, Result as DbResult};
 use db_rs::log::Log;
 use serde::{Deserialize, Serialize};
 
-use crate::model::doc_entry::{DocEntry, append, latest};
+use crate::model::doc_entry::{DocEntry, append, latest, stored_bytes};
 use crate::model::errors::{LbErr, LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
 
@@ -104,6 +104,12 @@ impl DocLog {
 
     pub fn latest(&self) -> Option<DocumentHmac> {
         latest(&self.local).or(latest(&self.base))
+    }
+
+    pub fn stored_bytes(&self) -> LbResult<(u64, u64)> {
+        let (base, local) = (stored_bytes(&self.base)?, stored_bytes(&self.local)?);
+        let snapshot = self.local.first().is_some_and(DocEntry::is_snapshot);
+        Ok((base, if snapshot { local } else { base + local }))
     }
 
     pub fn push(&mut self, ops: impl IntoIterator<Item = LogOp>) {

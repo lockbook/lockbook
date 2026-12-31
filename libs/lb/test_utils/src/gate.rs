@@ -134,6 +134,10 @@ impl<D: DocumentService> DocumentService for GatedDocuments<D> {
     fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
         self.docs.entries(id)
     }
+
+    fn stored_bytes(&self, id: Uuid) -> u64 {
+        self.docs.stored_bytes(id)
+    }
 }
 
 impl<D: LocalDocuments> LocalDocuments for GatedDocuments<D> {

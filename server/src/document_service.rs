@@ -6,16 +6,20 @@ use db_rs::View;
 use lb_rs::io::docs::DocumentStore;
 use lb_rs::io::documents::doc_journal::DocJournal;
 use lb_rs::io::documents::doc_log::{DocLog, LogOp};
-use lb_rs::io::documents::store::{chunk_path, read_chunk, write_chunk};
+use lb_rs::io::documents::store::{chunk_bytes, chunk_path, read_chunk, write_chunk};
+use lb_rs::model::api::DocLogError;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, check};
+use lb_rs::model::doc_entry::{DocEntry, check, stored_bytes, totals_match};
 use lb_rs::model::errors::{LbErr, LbErrKind, LbResult};
 use lb_rs::model::file_metadata::DocumentHmac;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::fs::{File, remove_file};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::warn;
 use uuid::Uuid;
 
 /// The server's [DocumentStore], whose documents have paths the garbage worker reports.
@@ -29,6 +33,8 @@ pub trait DocumentService: DocumentStore {
     fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> DocResult<()>;
 
     fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>>;
+
+    fn stored_bytes(&self, id: Uuid) -> u64;
 }
 
 /// A store failure as an endpoint's internal error.
@@ -39,11 +45,12 @@ pub fn stored<T: Debug>(err: LbErr) -> ServerError<T> {
 #[derive(Clone)]
 pub struct OnDiskDocuments {
     config: Config,
+    sizes: Arc<Mutex<HashMap<Uuid, u64>>>,
 }
 
 impl From<&Config> for OnDiskDocuments {
     fn from(value: &Config) -> Self {
-        Self { config: value.clone() }
+        Self { config: value.clone(), sizes: Default::default() }
     }
 }
 
@@ -126,12 +133,28 @@ impl DocumentService for OnDiskDocuments {
         let tx = log.write_tx()?;
         let has_chunk = |hmac: &DocumentHmac| chunk_path(&log.dir, hmac).exists();
         check(&log.base, id, &entries, has_chunk).map_err(ClientError)?;
+        if !totals_match(&log.base, &entries, |hmac| chunk_bytes(&log.dir, hmac))? {
+            return Err(ClientError(DocLogError::WrongTotal));
+        }
         log.push(entries.into_iter().map(LogOp::Base));
         tx.end_tx(&mut log)?;
+        self.sizes.lock().unwrap().remove(&id);
         Ok(())
     }
 
     fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
         Ok(DocJournal::open(&self.v3_dir(id))?.pushed())
+    }
+
+    fn stored_bytes(&self, id: Uuid) -> u64 {
+        let measure = || {
+            let log = DocLog::init(self.v3_dir(id), Default::default(), false);
+            log.and_then(|log| stored_bytes(&log.base))
+                .unwrap_or_else(|err| {
+                    warn!("could not measure v3 document {id}: {err:?}");
+                    0
+                })
+        };
+        *self.sizes.lock().unwrap().entry(id).or_insert_with(measure)
     }
 }

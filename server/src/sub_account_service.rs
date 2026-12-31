@@ -140,7 +140,7 @@ where
                 continue;
             };
             let (username, counter) = (account.username.clone(), sub_account.counter);
-            let usage = Self::usage(db, owner)?;
+            let usage = self.usage(db, owner)?;
             sub_accounts.push(SubAccountInfo { username, public_key: owner.0, counter, usage });
         }
         sub_accounts.sort_by_key(|sub_account| sub_account.counter);
@@ -213,7 +213,7 @@ where
             .unwrap_or_default()
     }
 
-    pub fn usage<E: Debug>(db: &mut ServerV6, owner: Owner) -> Result<u64, ServerError<E>> {
+    pub fn usage<E: Debug>(&self, db: &mut ServerV6, owner: Owner) -> Result<u64, ServerError<E>> {
         ServerTree::new(
             owner,
             &mut db.owned_files,
@@ -222,17 +222,20 @@ where
             &mut db.file_attachments,
             &mut db.metas,
         )
-        .and_then(|tree| tree.to_lazy().calculate_usage(owner))
+        .and_then(|tree| {
+            tree.to_lazy()
+                .calculate_usage(owner, |id| self.document_service.stored_bytes(id))
+        })
         .map_err(|err| internal!("{:?}", err))
     }
 
     pub fn other_family_usage<E: Debug>(
-        db: &mut ServerV6, owner: Owner,
+        &self, db: &mut ServerV6, owner: Owner,
     ) -> Result<u64, ServerError<E>> {
         let mut usage = 0;
         for member in Self::family(db, owner) {
             if member != owner {
-                usage += Self::usage(db, member)?;
+                usage += self.usage(db, member)?;
             }
         }
         Ok(usage)
