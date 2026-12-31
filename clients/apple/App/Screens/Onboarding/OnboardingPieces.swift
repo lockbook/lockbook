@@ -1,91 +1,83 @@
 import SwiftUI
 
-enum OnboardingLogoPlacement {
-    case above
-    case beside
+struct OnboardingPoint: Identifiable {
+    let id: Int
+    let icon: String
+    let title: String
+    let detail: String
+
+    static let all = [
+        OnboardingPoint(
+            id: 0, icon: "lock.shield", title: "Private by design",
+            detail: "Everything is end-to-end encrypted. Only you, and people you share with, can read it."
+        ),
+        OnboardingPoint(
+            id: 1, icon: "square.and.pencil", title: "Notes, drawings and files",
+            detail: "Write in Markdown, sketch, and keep PDFs and photos in real folders."
+        ),
+        OnboardingPoint(
+            id: 2, icon: "person.2", title: "Share by username",
+            detail: "Invite someone to one note or a whole folder. No email needed."
+        ),
+    ]
 }
 
 struct OnboardingPitch: View {
-    let logo: OnboardingLogoPlacement
-
-    private var iconWidth: CGFloat {
-        logo == .beside ? 48 : 32
-    }
-
-    private var roomy: Bool {
-        logo == .beside
-    }
+    private static let iconWidth: CGFloat = 48
+    private static let gap: CGFloat = 16
 
     var body: some View {
-        VStack(alignment: .leading, spacing: roomy ? 32 : 28) {
-            header
+        VStack(alignment: .leading, spacing: 32) {
+            OnboardingTitle(logoWidth: Self.iconWidth, gap: Self.gap)
 
-            VStack(alignment: .leading, spacing: roomy ? 24 : 20) {
-                feature(
-                    "lock.shield", "Private by design",
-                    "Everything is end-to-end encrypted. Only you, and people you share with, can read it."
-                )
-                feature(
-                    "square.and.pencil", "Notes, drawings and files",
-                    "Write in Markdown, sketch, and keep PDFs and photos in real folders."
-                )
-                feature(
-                    "person.2", "Share by username",
-                    "Invite someone to one note or a whole folder. No email needed."
-                )
+            VStack(alignment: .leading, spacing: 24) {
+                ForEach(OnboardingPoint.all) { feature($0) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private var header: some View {
-        switch logo {
-        case .above:
-            VStack(alignment: .leading, spacing: 8) {
-                OnboardingLogo(width: 60)
-                    .padding(.bottom, 8)
-                titles
-            }
-        case .beside:
-            HStack(alignment: .top, spacing: 16) {
-                OnboardingLogo(width: iconWidth)
-                titles
-            }
-        }
-    }
-
-    private var titles: some View {
-        VStack(alignment: .leading, spacing: logo == .beside ? 4 : 8) {
-            Text("Lockbook")
-                .font(.largeTitle)
-                .fontWeight(.bold)
-                .accessibilityAddTraits(.isHeader)
-
-            Text("A private home for your notes, drawings and files.")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func feature(_ icon: String, _ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 16) {
-            Image(systemName: icon)
+    private func feature(_ point: OnboardingPoint) -> some View {
+        HStack(alignment: .top, spacing: Self.gap) {
+            Image(systemName: point.icon)
                 .font(.title2)
                 .foregroundStyle(Color.accentColor)
-                .frame(width: iconWidth)
+                .frame(width: Self.iconWidth)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(point.title)
                     .font(.headline)
 
-                Text(detail)
+                DecryptingText(point.detail, order: point.id)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+struct OnboardingTitle: View {
+    let logoWidth: CGFloat
+    let gap: CGFloat
+
+    var body: some View {
+        HStack(alignment: .top, spacing: gap) {
+            OnboardingLogo(width: logoWidth)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Lockbook")
+                    .font(.largeTitle)
+                    .fontWeight(.bold)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text("A private home for your notes, drawings and files.")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -145,34 +137,53 @@ struct OnboardingError: View {
     let message: String?
 
     var body: some View {
-        if let message {
-            Label(message, systemImage: "exclamationmark.circle")
-                .font(.callout)
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
+        ZStack(alignment: .leading) {
+            if let message {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            }
         }
+        .animation(.snappy(duration: 0.25), value: message)
     }
 }
 
 struct OnboardingButtonLabel: View {
+    @Environment(\.isEnabled) private var isEnabled
+
     let title: String
     let working: Bool
+    let done: Bool
 
-    init(_ title: String, working: Bool = false) {
+    init(_ title: String, working: Bool = false, done: Bool = false) {
         self.title = title
         self.working = working
+        self.done = done
     }
 
     var body: some View {
         Text(title)
             .fontWeight(.semibold)
-            .opacity(working ? 0 : 1)
+            .contentTransition(.numericText())
+            .opacity(working || done ? 0 : 1)
             .overlay {
-                if working {
+                if done {
+                    Image(systemName: "checkmark")
+                        .fontWeight(.bold)
+                        .transition(.scale(scale: 0.3).combined(with: .opacity))
+                        .accessibilityLabel("Done")
+                } else if working {
                     ProgressView()
                         .controlSize(.small)
+                        .tint(isEnabled ? .white : nil)
+                        .transition(.opacity)
                 }
             }
+            .animation(.snappy, value: title)
+            .animation(.snappy(duration: 0.2), value: working)
+            .animation(.bouncy(duration: 0.35), value: done)
             .frame(maxWidth: .infinity)
         #if os(iOS)
             .frame(minHeight: 30)
@@ -233,16 +244,8 @@ extension EnvironmentValues {
 }
 
 extension View {
-    @ViewBuilder func onboardingButton(prominent: Bool = true) -> some View {
-        if prominent {
-            buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-        } else {
-            buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-        }
+    func onboardingButton(prominent: Bool = true) -> some View {
+        buttonStyle(OnboardingDipStyle(prominent: prominent))
     }
 
     func onboardingField() -> some View {

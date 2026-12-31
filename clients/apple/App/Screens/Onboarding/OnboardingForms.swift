@@ -6,6 +6,7 @@ import SwiftUI
 struct CreateAccountForm: View {
     @Environment(OnboardingModel.self) private var model
     @FocusState private var focused: Bool
+    @State private var createButtonCenter = CGPoint.zero
 
     var body: some View {
         @Bindable var model = model
@@ -19,6 +20,7 @@ struct CreateAccountForm: View {
                     .focused($focused)
                     .onSubmit(model.createAccount)
                     .onChange(of: model.username) { model.clearError() }
+                    .shakes(on: model.failures)
 
                 OnboardingError(message: model.usernameProblem ?? model.error)
             }
@@ -30,12 +32,23 @@ struct CreateAccountForm: View {
                     model.createAccount()
                 }
             } label: {
-                OnboardingButtonLabel("Create Account", working: model.working)
+                OnboardingButtonLabel("Create Account", working: model.working, done: model.created)
             }
             .onboardingButton()
             .keyboardShortcut(.defaultAction)
-            .disabled(model.usernameProblem != nil || model.working)
+            .disabled(model.usernameProblem != nil)
+            .allowsHitTesting(!model.working && !model.created)
+            .onGeometryChange(for: CGPoint.self) { proxy in
+                let frame = proxy.frame(in: .global)
+                return CGPoint(x: frame.midX, y: frame.midY)
+            } action: { createButtonCenter = $0 }
+            .onChange(of: model.created) {
+                guard model.created else { return }
+                focused = false
+                model.celebrate(from: createButtonCenter)
+            }
         }
+        .animation(.snappy(duration: 0.25), value: model.error)
         #if os(macOS)
             .onAppear { focused = true }
         #endif
@@ -63,6 +76,7 @@ struct SignInForm: View {
                     .focused($focused)
                     .onSubmit { model.signIn() }
                     .onChange(of: model.accountKey) { model.keyChanged() }
+                    .shakes(on: model.failures)
 
                 OnboardingError(message: model.error)
             }
@@ -78,7 +92,7 @@ struct SignInForm: View {
             }
             .onboardingButton()
             .keyboardShortcut(.defaultAction)
-            .disabled(model.working)
+            .allowsHitTesting(!model.working)
 
             Button {
                 showScanner = true
@@ -94,6 +108,7 @@ struct SignInForm: View {
             .disabled(model.working)
             .sheet(isPresented: $showScanner) { scanner }
         }
+        .animation(.snappy(duration: 0.25), value: model.error)
         #if os(macOS)
             .onAppear { focused = true }
         #endif

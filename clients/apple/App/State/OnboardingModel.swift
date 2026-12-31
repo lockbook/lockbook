@@ -27,7 +27,13 @@ enum BackupMethod: CaseIterable, Hashable {
     private(set) var phrase: [String] = []
     private(set) var compactKey = ""
     private(set) var backups: Set<BackupMethod> = []
+    private(set) var shownBackups: Set<BackupMethod> = []
     private(set) var working = false
+    private(set) var created = false
+    private(set) var failures = 0
+    private(set) var introStarted: Date?
+    private(set) var introFinished = false
+    private(set) var burst: (origin: CGPoint, started: Date)?
     private(set) var error: String?
 
     private static let maxUsernameLength = 32
@@ -42,6 +48,10 @@ enum BackupMethod: CaseIterable, Hashable {
 
     private var server: String {
         apiURL.isEmpty ? AppState.defaultApiUrl : apiURL
+    }
+
+    private var backupPath: [OnboardingStep] {
+        path.filter { $0 == .create } + [.backup]
     }
 
     private static func looksComplete(_ key: String) -> Bool {
@@ -59,7 +69,7 @@ enum BackupMethod: CaseIterable, Hashable {
     }
 
     func createAccount() {
-        guard !working, !username.isEmpty, usernameProblem == nil else { return }
+        guard !working, !created, !username.isEmpty, usernameProblem == nil else { return }
         let username = username, server = server
 
         run {
@@ -76,6 +86,7 @@ enum BackupMethod: CaseIterable, Hashable {
 
     private func accountCreated() {
         error = nil
+        created = true
         AppState.shared.accountCreatedThisSession = true
         if case let .success(text) = AppState.lb.exportAccountPhrase() {
             phrase = text.split(separator: " ").map(String.init)
@@ -83,7 +94,10 @@ enum BackupMethod: CaseIterable, Hashable {
         if case let .success(text) = AppState.lb.exportAccountPrivateKey() {
             compactKey = text
         }
-        path = [.backup]
+        Task {
+            try? await Task.sleep(for: .milliseconds(550))
+            path = backupPath
+        }
     }
 
     func keyChanged() {
@@ -100,7 +114,7 @@ enum BackupMethod: CaseIterable, Hashable {
         run(reportsFailure: reportsFailure) {
             AppState.lb.importAccount(key: key, apiUrl: server)
         } onSuccess: { [self] _ in
-            path = [.syncing]
+            path = path.filter { $0 == .signIn } + [.syncing]
             sync()
         } onFailure: { [self] in
             if accountKey != key {
@@ -112,6 +126,7 @@ enum BackupMethod: CaseIterable, Hashable {
     func scanned(_ text: String) {
         guard Self.looksComplete(text) else {
             error = "That QR code isn’t a Lockbook key"
+            failures += 1
             return
         }
         accountKey = text
@@ -133,16 +148,35 @@ enum BackupMethod: CaseIterable, Hashable {
     }
 
     func showBackup(_ method: BackupMethod) {
-        path = [.backup, .backupMethod(method)]
+        path = backupPath + [.backupMethod(method)]
     }
 
     func showBackupOptions() {
-        path = [.backup]
+        path = backupPath
     }
 
     func backedUp(_ method: BackupMethod) {
         backups.insert(method)
-        path = [.backup]
+        path = backupPath
+    }
+
+    func playIntro() async {
+        guard introStarted == nil else { return }
+        introStarted = .now
+        try? await Task.sleep(for: .seconds(DecryptTiming.total))
+        introFinished = true
+    }
+
+    func celebrate(from origin: CGPoint) {
+        burst = (origin, .now)
+    }
+
+    func endCelebration() {
+        burst = nil
+    }
+
+    func revealBackups() {
+        shownBackups = backups
     }
 
     func finish() {
@@ -177,6 +211,7 @@ enum BackupMethod: CaseIterable, Hashable {
                 case let .failure(err):
                     if reportsFailure {
                         error = Self.message(for: err)
+                        failures += 1
                     }
                     onFailure()
                 }

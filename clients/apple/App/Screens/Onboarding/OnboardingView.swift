@@ -3,6 +3,7 @@ import SwiftUI
 struct OnboardingView: View {
     @State private var model = OnboardingModel()
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let wideWidth: CGFloat = 700
 
@@ -15,6 +16,23 @@ struct OnboardingView: View {
             }
         }
         .environment(model)
+        .overlay {
+            GeometryReader { geometry in
+                if let burst = model.burst, !reduceMotion {
+                    let space = geometry.frame(in: .global).origin
+                    Confetti(
+                        origin: CGPoint(x: burst.origin.x - space.x, y: burst.origin.y - space.y),
+                        started: burst.started
+                    )
+                }
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+        .task(id: model.burst?.started) {
+            guard model.burst != nil, (try? await Task.sleep(for: .seconds(Confetti.duration))) != nil else { return }
+            model.endCelebration()
+        }
         #if os(macOS)
             .frame(minWidth: 820, minHeight: 580)
             .toolbar(removing: .title)
@@ -50,7 +68,7 @@ private struct OnboardingWideView: View {
     var body: some View {
         HStack(spacing: 0) {
             pane {
-                OnboardingPitch(logo: .beside)
+                DecryptIntro { OnboardingPitch() }
                     .frame(maxWidth: Self.pitchWidth)
             }
             .background {
@@ -61,8 +79,9 @@ private struct OnboardingWideView: View {
             Divider().ignoresSafeArea()
 
             pane {
-                form
+                ZStack { form }
                     .frame(maxWidth: usesKeyWidth ? Self.keyWidth : Self.formWidth)
+                    .animation(.smooth(duration: 0.4), value: step)
             }
             .safeAreaInset(edge: .bottom) {
                 if step == .create || step == .signIn {
@@ -93,17 +112,22 @@ private struct OnboardingWideView: View {
                 CreateAccountForm()
                 alternative("Already have an account?", "Sign In") { model.show(.signIn) }
             }
+            .onboardingStepTransition()
         case .signIn:
             VStack(spacing: 20) {
                 SignInForm()
                 alternative("New to Lockbook?", "Create Account") { model.show(nil) }
             }
+            .onboardingStepTransition()
         case .backup:
             BackupOptions()
+                .onboardingStepTransition()
         case let .backupMethod(method):
             BackupMethodForm(method: method)
+                .onboardingStepTransition()
         case .syncing:
             SyncingStatus()
+                .onboardingStepTransition()
         }
     }
 
@@ -138,6 +162,69 @@ private struct OnboardingWideView: View {
     }
 }
 
+private struct OnboardingWelcome: View {
+    @Environment(OnboardingModel.self) private var model
+
+    private static let maxWidth: CGFloat = 540
+
+    var body: some View {
+        GeometryReader { geometry in
+            let margin = max(0, geometry.size.width - Self.maxWidth) / 2 + 28
+            let tall = geometry.size.height > 700
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if tall {
+                        Spacer(minLength: 0)
+                    }
+
+                    OnboardingTitle(logoWidth: 44, gap: 12)
+                        .padding(.horizontal, margin)
+
+                    Spacer(minLength: 20)
+                        .frame(maxHeight: tall ? 28 : .infinity)
+
+                    DecryptIntro {
+                        OnboardingCarousel(width: geometry.size.width, margin: margin)
+                    }
+
+                    if tall {
+                        Spacer(minLength: 0)
+                    }
+
+                    actions
+                        .padding(.top, 20)
+                        .padding(.horizontal, margin)
+                }
+                .padding(.top, 24)
+                .padding(.bottom, 16)
+                .frame(minHeight: geometry.size.height, alignment: .top)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var actions: some View {
+        VStack(spacing: 12) {
+            Button {
+                model.show(.create)
+            } label: {
+                OnboardingButtonLabel("Create Account")
+            }
+            .onboardingButton()
+
+            Button {
+                model.show(.signIn)
+            } label: {
+                OnboardingButtonLabel("I Have an Account")
+            }
+            .onboardingButton(prominent: false)
+
+            OnboardingLegal()
+        }
+    }
+}
+
 private struct OnboardingCompactView: View {
     @Environment(OnboardingModel.self) private var model
 
@@ -145,30 +232,7 @@ private struct OnboardingCompactView: View {
         @Bindable var model = model
 
         NavigationStack(path: $model.path) {
-            page {
-                OnboardingPitch(logo: .above)
-
-                Spacer(minLength: 32)
-
-                VStack(spacing: 12) {
-                    Button {
-                        model.show(.create)
-                    } label: {
-                        OnboardingButtonLabel("Create Account")
-                    }
-                    .onboardingButton()
-
-                    Button {
-                        model.show(.signIn)
-                    } label: {
-                        OnboardingButtonLabel("I Have an Account")
-                    }
-                    .onboardingButton(prominent: false)
-
-                    OnboardingLegal()
-                        .padding(.top, 8)
-                }
-            }
+            OnboardingWelcome()
             .navigationDestination(for: OnboardingStep.self) { step in
                 page {
                     switch step {
@@ -187,7 +251,7 @@ private struct OnboardingCompactView: View {
                         }
                     }
                 }
-                .navigationBarBackButtonHidden(step == .backup || step == .syncing || model.working)
+                .navigationBarBackButtonHidden(step == .backup || step == .syncing || model.working || (step == .create && model.created))
             }
         }
     }

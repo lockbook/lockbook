@@ -16,24 +16,34 @@ struct BackupOptions: View {
             VStack(spacing: 0) {
                 ForEach(BackupMethod.allCases, id: \.self) { method in
                     if method != BackupMethod.allCases.first {
-                        Divider().padding(.leading, 56)
+                        Divider().padding(.leading, 56).padding(.trailing, 14)
                     }
                     row(method)
                 }
             }
-            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+            .background(.quaternary.opacity(0.5))
+            .clipShape(.rect(cornerRadius: 12))
 
             Button(action: model.finish) {
-                OnboardingButtonLabel(model.backups.isEmpty ? "Continue" : "Start Writing")
+                OnboardingButtonLabel(model.shownBackups.isEmpty ? "Continue" : "Start Writing")
             }
             .onboardingButton()
             .keyboardShortcut(.defaultAction)
             .disabled(model.backups.isEmpty)
         }
+        .task(id: model.backups) {
+            guard model.shownBackups != model.backups,
+                  (try? await Task.sleep(for: .milliseconds(350))) != nil
+            else { return }
+            withAnimation(.bouncy) { model.revealBackups() }
+        }
+        #if os(iOS)
+        .sensoryFeedback(.success, trigger: model.shownBackups)
+        #endif
     }
 
     private func row(_ method: BackupMethod) -> some View {
-        let done = model.backups.contains(method)
+        let done = model.shownBackups.contains(method)
 
         return Button {
             model.showBackup(method)
@@ -60,6 +70,8 @@ struct BackupOptions: View {
                 Image(systemName: done ? "checkmark.circle.fill" : "chevron.right")
                     .font(done ? .title3 : .callout.weight(.semibold))
                     .foregroundStyle(done ? AnyShapeStyle(.green) : AnyShapeStyle(.tertiary))
+                    .contentTransition(.symbolEffect(.replace))
+                    .symbolEffect(.bounce, value: done)
                     .accessibilityLabel(done ? "Done" : "")
                     .accessibilityHidden(!done)
             }
@@ -67,7 +79,7 @@ struct BackupOptions: View {
             .padding(14)
             .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OnboardingRowStyle())
     }
 }
 
@@ -141,7 +153,7 @@ struct BackupMethodForm: View {
     private var credentials: some View {
         VStack(spacing: 0) {
             CopyRow(title: "Username", value: model.username)
-            Divider().padding(.leading, 14)
+            Divider().padding(.horizontal, 14)
             CopyRow(title: "Password", value: model.compactKey, masked: true)
         }
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
@@ -222,10 +234,14 @@ private struct CopyRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button(copied ? "Copied" : "Copy") {
+            Button {
                 ClipboardHelper.copyToClipboard(value)
                 copied = true
+            } label: {
+                Text(copied ? "Copied" : "Copy")
+                    .contentTransition(.numericText())
             }
+            .animation(.snappy, value: copied)
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
             .accessibilityLabel(copied ? "\(title) copied" : "Copy \(title)")
@@ -240,6 +256,9 @@ private struct CopyRow: View {
 
 private struct PhraseGrid: View {
     let words: [String]
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var revealed = false
 
     private static let columns = 3
 
@@ -265,6 +284,9 @@ private struct PhraseGrid: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .accessibilityElement(children: .combine)
+                            .opacity(revealed ? 1 : 0)
+                            .offset(y: revealed || reduceMotion ? 0 : 6)
+                            .animation(.smooth(duration: 0.3).delay(reduceMotion ? 0 : 0.15 + Double(index) * 0.02), value: revealed)
                         }
                     }
                 }
@@ -272,6 +294,7 @@ private struct PhraseGrid: View {
         }
         .padding(14)
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .onAppear { revealed = true }
     }
 }
 
