@@ -81,10 +81,9 @@ pub struct FeatureFlags {
     pub new_accounts: bool,
     pub new_account_rate_limit: bool,
     pub bandwidth_controls: bool,
-    /// Accept metadata V2 (attachments). Set from [lb_rs::ATTACHMENTS_FOLDERS]; only turn that on
-    /// while also forcing clients, with `MIN_CORE_VERSION`, to upgrade to the version that
-    /// introduced this flag.
-    pub meta_v2: bool,
+    /// Only admins may write metadata V3, which attachments folders use, and only they are sent it.
+    /// Turn this off only while also forcing clients, with `MIN_CORE_VERSION`, to upgrade to a
+    /// version that reads V3.
     pub v3_admins_only: bool,
 }
 
@@ -103,7 +102,6 @@ impl FeatureFlags {
                 .unwrap_or_else(|_| "true".to_string())
                 .parse()
                 .unwrap(),
-            meta_v2: lb_rs::ATTACHMENTS_FOLDERS,
             v3_admins_only: env::var("FEATURE_V3_ADMINS_ONLY")
                 .unwrap_or_else(|_| "true".to_string())
                 .parse()
@@ -116,7 +114,7 @@ impl FeatureFlags {
     pub fn refuses(&self, file: &SignedMeta, admin: bool) -> bool {
         match file.timestamped_value.value {
             Meta::V1 { .. } => false,
-            Meta::V2 { .. } => !self.meta_v2,
+            Meta::V2(never) => match never {},
             Meta::V3 { .. } => self.v3_admins_only && !admin,
         }
     }

@@ -57,7 +57,7 @@ where
         }
 
         if self.config.features.refuses(&request.root_folder, false) {
-            return Err(internal!("new account root is V2 metadata"));
+            return Err(internal!("new account root is V3 metadata"));
         }
 
         let mut guard = self.index_db.lock().await;

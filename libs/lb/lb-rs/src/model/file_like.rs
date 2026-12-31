@@ -67,76 +67,76 @@ pub trait FileLike: PartialEq + Debug + Clone {
 impl FileLike for Meta {
     fn id(&self) -> &Uuid {
         match self {
-            Meta::V1 { id, .. } | Meta::V2 { id, .. } => id,
-            Meta::V3 { id, .. } => id,
+            Meta::V1 { id, .. } | Meta::V3 { id, .. } => id,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn file_type(&self) -> FileType {
         match self {
-            Meta::V1 { file_type, .. } | Meta::V2 { file_type, .. } => *file_type,
-            Meta::V3 { file_type, .. } => *file_type,
+            Meta::V1 { file_type, .. } | Meta::V3 { file_type, .. } => *file_type,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn parent(&self) -> &Uuid {
         match self {
-            Meta::V1 { parent, .. } | Meta::V2 { parent, .. } => parent,
-            Meta::V3 { parent, .. } => parent,
+            Meta::V1 { parent, .. } | Meta::V3 { parent, .. } => parent,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn secret_name(&self) -> &SecretFileName {
         match self {
-            Meta::V1 { name, .. } | Meta::V2 { name, .. } => name,
-            Meta::V3 { name, .. } => name,
+            Meta::V1 { name, .. } | Meta::V3 { name, .. } => name,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn owner(&self) -> Owner {
         match self {
-            Meta::V1 { owner, .. } | Meta::V2 { owner, .. } => *owner,
-            Meta::V3 { owner, .. } => *owner,
+            Meta::V1 { owner, .. } | Meta::V3 { owner, .. } => *owner,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn explicitly_deleted(&self) -> bool {
         match self {
-            Meta::V1 { is_deleted, .. } | Meta::V2 { is_deleted, .. } => *is_deleted,
-            Meta::V3 { is_deleted, .. } => *is_deleted,
+            Meta::V1 { is_deleted, .. } | Meta::V3 { is_deleted, .. } => *is_deleted,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn document_hmac(&self) -> Option<&DocumentHmac> {
         match self {
-            Meta::V1 { doc_hmac: document_hmac, .. } | Meta::V2 { doc_hmac: document_hmac, .. } => {
-                document_hmac.as_ref()
-            }
+            Meta::V1 { doc_hmac, .. } => doc_hmac.as_ref(),
+            Meta::V2(never) => match *never {},
             Meta::V3 { .. } => None,
         }
     }
 
     fn user_access_keys(&self) -> &Vec<UserAccessInfo> {
         match self {
-            Meta::V1 { user_access_keys, .. } | Meta::V2 { user_access_keys, .. } => {
+            Meta::V1 { user_access_keys, .. } | Meta::V3 { user_access_keys, .. } => {
                 user_access_keys
             }
-            Meta::V3 { user_access_keys, .. } => user_access_keys,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn folder_access_key(&self) -> &EncryptedKey {
         match self {
-            Meta::V1 { folder_access_key, .. } | Meta::V2 { folder_access_key, .. } => {
+            Meta::V1 { folder_access_key, .. } | Meta::V3 { folder_access_key, .. } => {
                 folder_access_key
             }
-            Meta::V3 { folder_access_key, .. } => folder_access_key,
+            Meta::V2(never) => match *never {},
         }
     }
 
     fn doc_size(&self) -> Option<usize> {
         match self {
-            Meta::V1 { doc_size, .. } | Meta::V2 { doc_size, .. } => *doc_size,
+            Meta::V1 { doc_size, .. } => *doc_size,
+            Meta::V2(never) => match *never {},
             Meta::V3 { .. } => None,
         }
     }
@@ -144,7 +144,7 @@ impl FileLike for Meta {
     fn attachment_of(&self) -> Option<&AttachmentAccessInfo> {
         match self {
             Meta::V1 { .. } => None,
-            Meta::V2 { attachment_of, .. } => attachment_of.as_ref(),
+            Meta::V2(never) => match *never {},
             Meta::V3 { attachment_of, .. } => attachment_of.as_ref(),
         }
     }
