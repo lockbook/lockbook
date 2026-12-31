@@ -265,7 +265,10 @@ fn paths_never_reach_the_computer() {
     let renderer = &ws.editor.edit.renderer;
     let file = std::env::temp_dir().join(Uuid::new_v4().to_string());
     std::fs::write(&file, "").unwrap();
-    let link = file.to_str().unwrap();
+    // on Windows, from the root of the drive: `C:\a\b` is `/a/b`
+    let link = file.to_str().unwrap().replace('\\', "/");
+    let link = &link[link.find('/').unwrap()..];
+    assert!(std::path::Path::new(link).exists());
     assert_eq!(renderer.resolve_link(link), None);
     assert!(matches!(renderer.link_state_for_url(link), LinkState::Broken { .. }));
     renderer.open_resolved_link(link, &renderer.ctx, false);
