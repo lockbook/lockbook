@@ -5,17 +5,18 @@
 //! freed) after one grace frame. Matches the lifecycle pattern used by
 //! [`GlyphonCache`](super::glyphon_cache::GlyphonCache).
 //!
-//! The cache loads lockbook files and http(s) URLs, rasterizes SVG via
-//! resvg, and corrects EXIF orientation. Decoded images are uploaded as
-//! egui textures. Animated gifs, WebPs and PNGs play: a [`Player`] swaps
-//! each frame into the image's one texture as the frame clock reaches it.
+//! The cache loads lockbook files, http(s) URLs and files on this computer,
+//! rasterizes SVG via resvg, and corrects EXIF orientation. Decoded images are
+//! uploaded as egui textures. Animated gifs, WebPs and PNGs play: a [`Player`]
+//! swaps each frame into the image's one texture as the frame clock reaches it.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read as _};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use egui::{ColorImage, Context, ImageData, TextureId, Vec2};
 use epaint::ImageDelta;
@@ -32,6 +33,8 @@ use resvg::tiny_skia::Pixmap;
 use resvg::usvg::{self, Transform};
 
 use crate::file_cache::FileCache;
+use crate::resolvers::LinkState;
+use crate::resolvers::local_file::{LocalPath, local_link_state, open_to_read};
 use crate::seq::ws_seq;
 use crate::tab::markdown_editor::HttpClient;
 use crate::workspace::WsPersistentStore;
@@ -61,11 +64,12 @@ pub enum ImageState {
 }
 
 /// The image an embed shows: the file it names, however the note names it,
-/// or the URL it fetches.
+/// the URL it fetches, or the file on this computer it reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImageKey {
     File(Uuid),
     Web(String),
+    Local(LocalPath),
 }
 
 impl ImageKey {
@@ -74,8 +78,16 @@ impl ImageKey {
         match self {
             ImageKey::File(id) => format!("lb://{id}"),
             ImageKey::Web(url) => url.clone(),
+            ImageKey::Local(path) => format!("file://{}", path.whole),
         }
     }
+}
+
+/// What a cached image was made from, to tell whether it's been written since.
+#[derive(Clone, PartialEq)]
+enum Version {
+    File(DocumentHmac),
+    Local { written: Option<SystemTime>, len: u64 },
 }
 
 #[derive(Default)]
@@ -91,7 +103,7 @@ struct Inner {
     loads: HashMap<ImageKey, u64>,
     next_load: u64,
     /// The version of each file a cached image shows, once it shows it.
-    hmacs: HashMap<ImageKey, DocumentHmac>,
+    versions: HashMap<ImageKey, Version>,
 }
 
 impl Inner {
@@ -209,7 +221,7 @@ impl ImageCache {
                 continue;
             }
             inner.loads.remove(&key);
-            inner.hmacs.remove(&key);
+            inner.versions.remove(&key);
             if let Some(id) = free_id {
                 inner.players.remove(&key);
                 texture_manager.write().free(id);
@@ -249,6 +261,13 @@ impl ImageCache {
     /// Any file may have been written: every file image reloads like [`Self::reload`].
     pub fn reload_files(&self) {
         self.reload_where(|key| matches!(key, ImageKey::File(_)));
+    }
+
+    /// Something was written, so files on this computer may have been too: every
+    /// image of one reloads like [`Self::reload`]. Nothing says when one is, but
+    /// what writes it usually goes on to write about it.
+    pub fn reload_local(&self) {
+        self.reload_where(|key| matches!(key, ImageKey::Local(_)));
     }
 
     fn reload_where(&self, written: impl Fn(&ImageKey) -> bool) {
@@ -308,6 +327,12 @@ impl ImageCache {
         self.files.clone()
     }
 
+    /// How a link to a file on this computer is drawn, from when it was last
+    /// looked for.
+    pub fn local_link_state(&self, path: &LocalPath) -> LinkState {
+        local_link_state(path, &self.ctx)
+    }
+
     pub fn pixels_per_point(&self) -> f32 {
         self.ctx.pixels_per_point()
     }
@@ -338,6 +363,10 @@ impl ImageCache {
                         let bytes = download_image(&client, url)?;
                         let is_svg = url.ends_with(".svg") || bytes_look_like_svg(&bytes);
                         (bytes, is_svg)
+                    }
+                    ImageKey::Local(path) => {
+                        let file = open_to_read(path, &ctx).map_err(|e| e.to_string())?;
+                        read_local(path, &file)?
                     }
                 };
                 let bytes = if is_svg {
@@ -381,6 +410,14 @@ impl ImageCache {
         inner.current.contains_key(key) || inner.previous.contains_key(key)
     }
 
+    /// Test helper: whether `key`'s load failed.
+    #[cfg(test)]
+    pub fn failed(&self, key: &ImageKey) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let state = inner.current.get(key);
+        state.is_some_and(|s| matches!(&*s.lock().unwrap(), ImageState::Failed(_)))
+    }
+
     /// Test helper: directly install a `Loaded`/`Failed` state for `key`,
     /// populate dims from texture metadata (when `Ok`), and bump `seq` —
     /// mimicking a worker thread completing a load. The dims insert
@@ -422,11 +459,24 @@ impl ImageCache {
             let span = tracing::trace_span!("ImageCache::load").entered();
 
             // read before the bytes, so a write in between loads again later
-            let hmac = match &key {
-                ImageKey::File(id) => core.document_hmac(*id).ok().flatten(),
-                ImageKey::Web(_) => None,
+            let local = match &key {
+                ImageKey::Local(path) => {
+                    Some(open_to_read(path, &loader.ctx).map_err(|e| e.to_string()))
+                }
+                _ => None,
             };
-            if hmac.is_some() && loader.inner.lock().unwrap().hmacs.get(&key) == hmac.as_ref() {
+            let version = match (&key, &local) {
+                (ImageKey::File(id), _) => {
+                    core.document_hmac(*id).ok().flatten().map(Version::File)
+                }
+                (_, Some(Ok(file))) => file
+                    .metadata()
+                    .ok()
+                    .map(|file| Version::Local { written: file.modified().ok(), len: file.len() }),
+                _ => None,
+            };
+            let shown = loader.inner.lock().unwrap().versions.get(&key).cloned();
+            if version.is_some() && shown == version {
                 return;
             }
 
@@ -452,6 +502,10 @@ impl ImageCache {
                         let is_svg = url.ends_with(".svg") || bytes_look_like_svg(&bytes);
                         (bytes, is_svg)
                     }
+                    ImageKey::Local(path) => {
+                        let file = local.as_ref().ok_or("image not opened")?.as_ref()?;
+                        read_local(path, file)?
+                    }
                 };
 
                 let image_bytes = if is_svg {
@@ -469,7 +523,7 @@ impl ImageCache {
             #[cfg(not(target_arch = "wasm32"))]
             let result = decode_closure();
 
-            let playback = loader.install(&key, &state, load, hmac, result);
+            let playback = loader.install(&key, &state, load, version, result);
             // a player outlives its loader, so dropping the cache closes the channel
             drop((span, loader));
             if let Some(playback) = playback {
@@ -524,16 +578,16 @@ impl Loader {
     /// becomes its texture. Returns the rest of an animation, for [`play`]
     /// to feed the texture. A superseded or evicted load shows nothing.
     fn install(
-        &self, key: &ImageKey, state: &Mutex<ImageState>, load: u64, hmac: Option<DocumentHmac>,
+        &self, key: &ImageKey, state: &Mutex<ImageState>, load: u64, version: Option<Version>,
         result: Result<Decoded, String>,
     ) -> Option<Playback> {
         let mut inner = self.inner.lock().unwrap();
         if inner.loads.get(key) != Some(&load) {
             return None;
         }
-        match hmac.filter(|_| result.is_ok()) {
-            Some(hmac) => inner.hmacs.insert(key.clone(), hmac),
-            None => inner.hmacs.remove(key),
+        match version.filter(|_| result.is_ok()) {
+            Some(version) => inner.versions.insert(key.clone(), version),
+            None => inner.versions.remove(key),
         };
         let mut playback = None;
         let shown = result.map(|decoded| {
@@ -749,10 +803,22 @@ fn bytes_look_like_svg(bytes: &[u8]) -> bool {
     s.starts_with(b"<?xml") || s.starts_with(b"<svg")
 }
 
+/// How an SVG from a note or the web is read. A drawing can name pictures to put in it, by
+/// default any file on this computer or another: only the ones it holds are.
+pub fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn rasterize_svg(
     bytes: &[u8], is_lockbook_svg: bool, viewport_width: f32, pixels_per_point: f32,
 ) -> Result<Vec<u8>, String> {
-    let tree = usvg::Tree::from_data(bytes, &Default::default()).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_data(bytes, &svg_options()).map_err(|e| e.to_string())?;
 
     let (w, h, base_transform) = if is_lockbook_svg {
         // lockbook drawings don't have meaningful dimensions; use bounding box
@@ -819,6 +885,21 @@ pub fn decode_with_orientation(image_bytes: &[u8]) -> Result<DynamicImage, Strin
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     img.apply_orientation(orientation);
     Ok(img)
+}
+
+/// The bytes of `file`, open from `path`, no larger than a web image may be,
+/// and whether they're an SVG.
+fn read_local(path: &LocalPath, file: &File) -> Result<(Vec<u8>, bool), String> {
+    let mut bytes = Vec::new();
+    let max = crate::egress::MAX_IMAGE_BYTES;
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err("image too large".into());
+    }
+    let is_svg = path.file.ends_with(".svg") || bytes_look_like_svg(&bytes);
+    Ok((bytes, is_svg))
 }
 
 // Routed through `crate::egress` so images, favicons, and link previews share
@@ -996,6 +1077,32 @@ mod tests {
             .decode()
             .unwrap();
         assert_eq!((img.width(), img.height()), (360, 240));
+    }
+
+    /// A shared drawing could otherwise show any file on the reader's computer,
+    /// or have it ask another computer for one.
+    #[test]
+    fn svg_leaves_out_pictures_it_names() {
+        use base64::Engine as _;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        let red = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        red.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let file = std::env::temp_dir().join(format!("{}.png", lb_rs::Uuid::new_v4()));
+        std::fs::write(&file, png.get_ref()).unwrap();
+
+        let held = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        let held = format!("data:image/png;base64,{held}");
+        for (href, drawn) in [(held.as_str(), true), (file.to_str().unwrap(), false)] {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\">\
+                 <image width=\"4\" height=\"4\" href=\"{href}\"/></svg>"
+            );
+            let png = rasterize_svg(svg.as_bytes(), false, 4.0, 1.0).unwrap();
+            let image = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(image.get_pixel(2, 2)[3] > 0, drawn, "{href}");
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

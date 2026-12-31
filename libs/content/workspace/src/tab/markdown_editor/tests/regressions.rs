@@ -97,6 +97,84 @@ fn withheld_embeds_leave_image_cache_alone() {
     assert!(!embed.withheld(web));
 }
 
+/// An image of a file on this computer loads by itself in a private note, and
+/// waits in a shared one, where someone else may have put it. One that can't be
+/// read isn't a missing one, and a file written since is read again.
+#[test]
+#[cfg(unix)]
+fn images_on_this_computer() {
+    use crate::resolvers::image_embed::ImageEmbedResolver;
+    use crate::resolvers::local_file::local_path;
+    use crate::resolvers::{EmbedResolver as _, LinkState};
+    use crate::test_utils::files::{at, cache, tree};
+    use crate::widgets::image_cache::{ImageCache, ImageKey};
+    use crate::workspace::WsPersistentStore;
+    use egui::{Vec2, vec2};
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    let files = cache(tree("alice", &["/mine.md", "/ours/ @bob", "/ours/note.md"]));
+    let (mine, ours) = (at(&files, "/mine.md"), at(&files, "/ours/note.md"));
+    let images = ImageCache::new(
+        crate::tab::markdown_editor::test_egui_ctx(),
+        super::super::HttpClient::default(),
+        super::harness::in_memory_core(),
+        Arc::new(RwLock::new(files)),
+        WsPersistentStore::new(false, std::path::PathBuf::new(), false),
+    );
+    let mine = ImageEmbedResolver::new(images.clone(), mine);
+    let ours = ImageEmbedResolver::new(images.clone(), ours);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let dir = std::env::temp_dir().join(lb_rs::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let url = |name: &str| format!("file://{}", dir.join(name).display());
+    let key = |name: &str| ImageKey::Local(local_path(&url(name)).unwrap());
+    let state = |name: &str| images.local_link_state(&local_path(&url(name)).unwrap());
+    let paint = |width: u32| {
+        let image = image::RgbaImage::new(width, 2);
+        image.save(dir.join("shot.png")).unwrap();
+    };
+
+    paint(4);
+    ours.prefetch(&url("shot.png"));
+    assert!(ours.withheld(&url("shot.png")) && !images.has_state(&key("shot.png")));
+    mine.prefetch(&url("shot.png"));
+    until("loaded", &|| mine.is_loaded(&url("shot.png")));
+    assert_eq!(mine.size(&url("shot.png")), vec2(4.0, 2.0));
+    assert!(ours.withheld(&url("shot.png")) && !ours.is_loaded(&url("shot.png")));
+    ours.load_anyway(&url("shot.png"));
+    assert!(ours.is_loaded(&url("shot.png")));
+
+    paint(6);
+    images.reload_local();
+    until("read again", &|| mine.size(&url("shot.png")) == Vec2::new(6.0, 2.0));
+
+    let big = std::fs::File::create(dir.join("big.png")).unwrap();
+    big.set_len(crate::egress::MAX_IMAGE_BYTES + 1).unwrap();
+    std::fs::write(dir.join("text.png"), "not an image").unwrap();
+    for name in ["big.png", "text.png", "missing.png"] {
+        mine.prefetch(&url(name));
+        until("failed", &|| images.failed(&key(name)));
+        let missing = matches!(state(name), LinkState::Broken { .. });
+        assert_eq!(missing, name == "missing.png", "{name}");
+    }
+    // red in a shared note, not hidden
+    assert!(!ours.withheld(&url("missing.png")));
+
+    let elsewhere = "file://server/share/shot.png";
+    assert!(!mine.withheld(elsewhere) && !mine.is_loaded(elsewhere));
+    mine.prefetch(elsewhere);
+    assert!(local_path(elsewhere).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Two notes in different folders that write the same relative image show
 /// each their own file, though the cache is shared.
 #[test]

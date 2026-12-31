@@ -1,7 +1,9 @@
 //! Links to files on a computer. One is shown where it is, selected in the
-//! file manager; it is never opened or run.
+//! file manager; it is never opened in another app or run.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
@@ -101,7 +103,7 @@ const NOT_HERE: &str =
 /// Why nothing at `path` can be looked for or shown, on a phone or where the
 /// app's sandbox keeps it from the computer's files. A Flatpak could be let
 /// through to the file manager, but that would let it copy and delete any file.
-fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
+pub fn out_of_reach(path: &LocalPath) -> Option<&'static str> {
     static FLATPAK: LazyLock<bool> =
         LazyLock::new(|| std::env::var("FLATPAK_ID").is_ok_and(|id| id == "net.lockbook.Lockbook"));
     /// The home folder, in the Snap
@@ -244,6 +246,33 @@ fn names(path: &LocalPath, windows: bool) -> impl Iterator<Item = &str> {
         })
 }
 
+/// Opens the file at `path` for its contents. Only an ordinary file is opened:
+/// reading a pipe or a device can wait forever, and opening one can disturb
+/// whatever is using it. The file that was opened is asked too, since another
+/// can take its place at the path before then.
+pub fn open_to_read(path: &LocalPath, ctx: &Context) -> std::io::Result<File> {
+    if out_of_reach(path).is_some() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let found = look_for(path, ctx).ok_or(ErrorKind::NotFound)?;
+    if found.metadata()?.is_file() {
+        let file = open(&found)?;
+        if file.metadata()?.is_file() {
+            return Ok(file);
+        }
+    }
+    Err(ErrorKind::InvalidInput.into())
+}
+
+/// Opens `file` for reading alone. Opening a pipe would otherwise wait for its
+/// other end.
+fn open(file: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.read(true).open(file)
+}
+
 /// Selects `file` in the file manager. False when it says it didn't.
 #[cfg(target_os = "macos")]
 fn reveal(file: &Path) -> std::io::Result<bool> {
@@ -272,14 +301,10 @@ fn reveal(file: &Path) -> std::io::Result<bool> {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn reveal(file: &Path) -> std::io::Result<bool> {
     use ashpd::desktop::open_uri::OpenDirectoryRequest;
-    use std::os::unix::fs::OpenOptionsExt as _;
 
-    // The portal takes an open file, and from a sandbox only one open for
-    // reading alone. Opening a pipe would otherwise wait for its other end.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(file)?;
+    // the portal takes an open file, and from a sandbox only one open for
+    // reading alone
+    let file = open(file)?;
     let asked = futures::executor::block_on(async {
         OpenDirectoryRequest::default()
             .send(&file)
@@ -378,6 +403,29 @@ mod tests {
             let path = local_path(url).unwrap();
             assert_eq!(names(&path, true).collect::<Vec<_>>(), looked_for, "{url}");
         }
+    }
+
+    /// Reading a pipe would wait for good for something to write to it.
+    #[test]
+    #[cfg(unix)]
+    fn only_ordinary_files_are_read() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(lb_rs::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let ctx = Context::default();
+        let reads = |name: &str| {
+            let path = local_path(&format!("file://{}", dir.join(name).display())).unwrap();
+            open_to_read(&path, &ctx).is_ok()
+        };
+        std::fs::write(dir.join("file"), "").unwrap();
+        std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+        let pipe = std::ffi::CString::new(dir.join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+
+        assert!(reads("file") && reads("link"));
+        assert!(!reads("pipe") && !reads("") && !reads("missing"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The path as written wins, and no file stands in for another.

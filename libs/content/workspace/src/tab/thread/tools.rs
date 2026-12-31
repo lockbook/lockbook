@@ -13,6 +13,7 @@ use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
 use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
+use crate::widgets::image_cache::svg_options;
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
@@ -124,7 +125,7 @@ impl ThreadTools {
         if !path.to_lowercase().ends_with(".svg") {
             return image::load_from_memory(&bytes).map_err(|_| unreadable());
         }
-        let tree = usvg::Tree::from_data(&bytes, &Default::default()).map_err(|_| unreadable())?;
+        let tree = usvg::Tree::from_data(&bytes, &svg_options()).map_err(|_| unreadable())?;
         let size = tree.size();
         let scale = (PICTURE_PIXELS / (size.width() * size.height()))
             .sqrt()
@@ -426,6 +427,29 @@ mod tests {
         let sent = tools.media("/home/paper.pdf").unwrap();
         assert_eq!(sent.mime, "application/pdf");
         assert_eq!(STANDARD.decode(&sent.data).unwrap(), b"%PDF-1.4 and so on");
+    }
+
+    /// What the agent sees goes to its provider, so a shared drawing could otherwise send off any
+    /// picture on the reader's computer.
+    #[test]
+    fn a_drawing_is_shown_without_pictures_it_names() {
+        let lb = test_lb();
+        let own = lb.create_at_path("/home/talk.thread").unwrap();
+        let file = std::env::temp_dir().join(format!("{}.png", Uuid::new_v4()));
+        let red = image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0]));
+        red.save(&file).unwrap();
+        let drawing = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image width="4" height="4" href="{}"/></svg>"#,
+            file.display()
+        );
+        let id = lb.create_at_path("/home/drawing.svg").unwrap().id;
+        lb.write_document(id, drawing.as_bytes()).unwrap();
+
+        let mut tools = ThreadTools::new(lb.clone(), own.id);
+        tools.prepare("/home/");
+        let shown = tools.pixels("/home/drawing.svg").unwrap().to_rgb8();
+        assert!(shown.pixels().all(|pixel| pixel.0 == [255; 3]));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

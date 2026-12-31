@@ -7,7 +7,7 @@ use lb_rs::Uuid;
 
 use crate::file_cache::{FilesExt as _, Reach, ResolvedLink, web_link};
 use crate::resolvers::link::FileCacheLinkResolver;
-use crate::resolvers::local_file::local_link_state;
+use crate::resolvers::local_file::{local_path, out_of_reach};
 use crate::resolvers::{EmbedResolver, LinkResolver as _, LinkState};
 use crate::style::TypeRole;
 use crate::style::chrome::phosphor;
@@ -44,7 +44,8 @@ impl ImageEmbedResolver {
     /// and whether it waits for the reader to ask for it: a file past the
     /// note's scope, which opens different things for different readers,
     /// like a yellow link; or a web image while the reader hasn't let the
-    /// app contact linked sites. None for one naming nothing: a red image.
+    /// app contact linked sites. None for one naming nothing: a red image, or
+    /// one on a computer this app can't read from.
     fn locate(&self, url: &str) -> Option<(ImageKey, bool)> {
         let files = self.images.files();
         let files = files.read().unwrap();
@@ -56,11 +57,22 @@ impl ImageEmbedResolver {
             None => match files.locate_link(url, self.file_id) {
                 Some((id, reach)) => (ImageKey::File(id), reach),
                 None if web_link(url) => (ImageKey::Web(url.into()), Reach::Scope),
-                None => return None,
+                None => {
+                    let path = local_path(url).filter(|path| out_of_reach(path).is_none())?;
+                    let shared = files.scope_top(self.file_id) != files.root().id;
+                    let reach = if shared { Reach::Reader } else { Reach::Scope };
+                    (ImageKey::Local(path), reach)
+                }
             },
         };
         let waits = (reach != Reach::Scope || self.images.off_the_web(&key))
             && !self.images.shown_anyway(self.file_id, &key);
+        // a file that isn't there is red, with nothing to wait for
+        if let ImageKey::Local(path) = &key {
+            if waits && matches!(self.images.local_link_state(path), LinkState::Broken { .. }) {
+                return None;
+            }
+        }
         Some((key, waits))
     }
 
@@ -69,6 +81,34 @@ impl ImageEmbedResolver {
     fn shown(&self, url: &str) -> Option<ImageKey> {
         self.locate(url)
             .and_then(|(key, waits)| (!waits).then_some(key))
+    }
+
+    /// In place of an image with nothing to draw, a box with its name, and the
+    /// dot of a link to it; hover says why, and a click goes where the link does.
+    fn show_as_link(&self, ui: &mut Ui, url: &str, rect: Rect) {
+        let theme = ui.ctx().get_lb_theme();
+        let links = FileCacheLinkResolver::new(self.images.files(), self.file_id);
+        let state = match links.resolve_link(url) {
+            Some(ResolvedLink::Local(path)) => match self.images.local_link_state(&path) {
+                LinkState::Normal => Some(links.link_state(url)),
+                state => Some(state),
+            },
+            _ => None,
+        };
+        let (icon, dot) = match state {
+            Some(LinkState::Normal | LinkState::Unknown { .. }) => (phosphor::IMAGE, None),
+            Some(LinkState::Warning { .. }) => (phosphor::IMAGE, Some(theme.fg().yellow)),
+            _ => (phosphor::IMAGE_BROKEN, Some(theme.fg().red)),
+        };
+        let url = wiki_embed_title(url).unwrap_or(url);
+        let name = url.split(['#', '?']).next().unwrap_or(url);
+        let name = name
+            .trim_end_matches('/')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name);
+        let name = urlencoding::decode(name).map_or(name.into(), |n| n.into_owned());
+        show_placeholder(ui, rect, icon, &name, dot);
     }
 }
 
@@ -104,33 +144,8 @@ impl EmbedResolver for ImageEmbedResolver {
     }
 
     fn show(&self, ui: &mut Ui, url: &str, rect: Rect, rounding: CornerRadius) {
-        let theme = ui.ctx().get_lb_theme();
         let Some((key, waits)) = self.locate(url) else {
-            // one on this computer isn't shown, but a click goes to it
-            let links = FileCacheLinkResolver::new(self.images.files(), self.file_id);
-            let state = match links.resolve_link(url) {
-                Some(ResolvedLink::Local(path)) => match local_link_state(&path, ui.ctx()) {
-                    LinkState::Normal => Some(links.link_state(url)),
-                    state => Some(state),
-                },
-                _ => None,
-            };
-            let (icon, dot) = match state {
-                Some(LinkState::Normal | LinkState::Unknown { .. }) => (phosphor::IMAGE, None),
-                Some(LinkState::Warning { .. }) => (phosphor::IMAGE, Some(theme.fg().yellow)),
-                _ => (phosphor::IMAGE_BROKEN, Some(theme.fg().red)),
-            };
-            // what's missing; hover says why
-            let url = wiki_embed_title(url).unwrap_or(url);
-            let name = url.split(['#', '?']).next().unwrap_or(url);
-            let name = name
-                .trim_end_matches('/')
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(name);
-            let name = urlencoding::decode(name).map_or(name.into(), |n| n.into_owned());
-            show_placeholder(ui, rect, icon, &name, dot);
-            return;
+            return self.show_as_link(ui, url, rect);
         };
         if waits {
             let touch = matches!(ui.ctx().os(), OperatingSystem::Android | OperatingSystem::IOS);
@@ -160,6 +175,9 @@ impl EmbedResolver for ImageEmbedResolver {
                         texture_id,
                         Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 1.0, y: 1.0 } },
                     ));
+            }
+            ImageState::Failed(_) if matches!(key, ImageKey::Local(_)) => {
+                self.show_as_link(ui, url, rect);
             }
             ImageState::Failed(message) => {
                 show_placeholder(ui, rect, phosphor::IMAGE_BROKEN, &message, None);
