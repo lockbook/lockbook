@@ -179,8 +179,11 @@ fn host_of(base_url: &str) -> Option<String> {
         .map(|h| h.trim_start_matches("www.").to_string())
 }
 
+/// A picture a page names. Only the web's: a page doesn't get to show a file
+/// on the reader's computer, or in their Lockbook.
 fn resolve_url(base: &str, href: &str) -> Option<String> {
-    Some(url::Url::parse(base).ok()?.join(href).ok()?.to_string())
+    let url = url::Url::parse(base).ok()?.join(href).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.to_string())
 }
 
 #[cfg(test)]
@@ -312,6 +315,12 @@ mod tests {
         assert_eq!(m.title, "TW Title");
         assert_eq!(m.description.as_deref(), Some("tw desc"));
         assert_eq!(m.thumbnail_url.as_deref(), Some("https://cdn.example.com/i.jpg"));
+
+        for theirs in ["file:///Users/me/a.png", "lb://00000000-0000-0000-0000-000000000001"] {
+            let html = format!("<title>T</title><meta property='og:image' content='{theirs}'>");
+            let m = extract_link_meta(&html, "https://example.com/").unwrap();
+            assert_eq!(m.thumbnail_url, None, "{theirs}");
+        }
     }
 
     #[test]
