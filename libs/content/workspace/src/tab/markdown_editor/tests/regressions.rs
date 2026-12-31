@@ -99,7 +99,7 @@ fn withheld_embeds_leave_image_cache_alone() {
 
 /// An image of a file on this computer loads by itself in a private note, and
 /// waits in a shared one, where someone else may have put it. One that can't be
-/// read isn't a missing one.
+/// read isn't a missing one, and a file written since is read again.
 #[test]
 #[cfg(unix)]
 fn images_on_this_computer() {
@@ -109,7 +109,7 @@ fn images_on_this_computer() {
     use crate::test_utils::files::{at, cache, tree};
     use crate::widgets::image_cache::{ImageCache, ImageKey};
     use crate::workspace::WsPersistentStore;
-    use egui::vec2;
+    use egui::{Vec2, vec2};
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
 
@@ -137,9 +137,12 @@ fn images_on_this_computer() {
     let url = |name: &str| format!("file://{}", dir.join(name).display());
     let key = |name: &str| ImageKey::Local(local_path(&url(name)).unwrap());
     let state = |name: &str| images.local_link_state(&local_path(&url(name)).unwrap());
+    let paint = |width: u32| {
+        let image = image::RgbaImage::new(width, 2);
+        image.save(dir.join("shot.png")).unwrap();
+    };
 
-    let image = image::RgbaImage::new(4, 2);
-    image.save(dir.join("shot.png")).unwrap();
+    paint(4);
     ours.prefetch(&url("shot.png"));
     assert!(ours.withheld(&url("shot.png")) && !images.has_state(&key("shot.png")));
     mine.prefetch(&url("shot.png"));
@@ -148,6 +151,10 @@ fn images_on_this_computer() {
     assert!(ours.withheld(&url("shot.png")) && !ours.is_loaded(&url("shot.png")));
     ours.load_anyway(&url("shot.png"));
     assert!(ours.is_loaded(&url("shot.png")));
+
+    paint(6);
+    images.reload_local();
+    until("read again", &|| mine.size(&url("shot.png")) == Vec2::new(6.0, 2.0));
 
     let big = std::fs::File::create(dir.join("big.png")).unwrap();
     big.set_len(crate::egress::MAX_IMAGE_BYTES + 1).unwrap();

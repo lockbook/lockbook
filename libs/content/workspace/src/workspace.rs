@@ -1300,6 +1300,7 @@ impl Workspace {
                     match evt {
                         Event::DocumentWritten(id, actor) => {
                             self.images.reload(id);
+                            self.images.reload_local();
                             let event_origin = match actor {
                                 Actor::Sync => {
                                     self.core.app_foregrounded();
@@ -1340,6 +1341,7 @@ impl Workspace {
                         Event::MetadataChanged(_) => self.reload_chat_configs(),
                         Event::IpcChangesApplied => {
                             self.images.reload_files();
+                            self.images.reload_local();
                             for session in &self.tab_strip {
                                 if let Some(id) = session.place.dest.backing_file() {
                                     self.tasks.queue_load(LoadRequest {

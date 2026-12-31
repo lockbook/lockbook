@@ -16,7 +16,7 @@ use std::io::{Cursor, Read as _};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use egui::{ColorImage, Context, ImageData, TextureId, Vec2};
 use epaint::ImageDelta;
@@ -83,6 +83,13 @@ impl ImageKey {
     }
 }
 
+/// What a cached image was made from, to tell whether it's been written since.
+#[derive(Clone, PartialEq)]
+enum Version {
+    File(DocumentHmac),
+    Local { written: Option<SystemTime>, len: u64 },
+}
+
 #[derive(Default)]
 struct Inner {
     current: HashMap<ImageKey, Arc<Mutex<ImageState>>>,
@@ -96,7 +103,7 @@ struct Inner {
     loads: HashMap<ImageKey, u64>,
     next_load: u64,
     /// The version of each file a cached image shows, once it shows it.
-    hmacs: HashMap<ImageKey, DocumentHmac>,
+    versions: HashMap<ImageKey, Version>,
 }
 
 impl Inner {
@@ -214,7 +221,7 @@ impl ImageCache {
                 continue;
             }
             inner.loads.remove(&key);
-            inner.hmacs.remove(&key);
+            inner.versions.remove(&key);
             if let Some(id) = free_id {
                 inner.players.remove(&key);
                 texture_manager.write().free(id);
@@ -254,6 +261,13 @@ impl ImageCache {
     /// Any file may have been written: every file image reloads like [`Self::reload`].
     pub fn reload_files(&self) {
         self.reload_where(|key| matches!(key, ImageKey::File(_)));
+    }
+
+    /// Something was written, so files on this computer may have been too: every
+    /// image of one reloads like [`Self::reload`]. Nothing says when one is, but
+    /// what writes it usually goes on to write about it.
+    pub fn reload_local(&self) {
+        self.reload_where(|key| matches!(key, ImageKey::Local(_)));
     }
 
     fn reload_where(&self, written: impl Fn(&ImageKey) -> bool) {
@@ -445,11 +459,24 @@ impl ImageCache {
             let span = tracing::trace_span!("ImageCache::load").entered();
 
             // read before the bytes, so a write in between loads again later
-            let hmac = match &key {
-                ImageKey::File(id) => core.document_hmac(*id).ok().flatten(),
-                ImageKey::Web(_) | ImageKey::Local(_) => None,
+            let local = match &key {
+                ImageKey::Local(path) => {
+                    Some(open_to_read(path, &loader.ctx).map_err(|e| e.to_string()))
+                }
+                _ => None,
             };
-            if hmac.is_some() && loader.inner.lock().unwrap().hmacs.get(&key) == hmac.as_ref() {
+            let version = match (&key, &local) {
+                (ImageKey::File(id), _) => {
+                    core.document_hmac(*id).ok().flatten().map(Version::File)
+                }
+                (_, Some(Ok(file))) => file
+                    .metadata()
+                    .ok()
+                    .map(|file| Version::Local { written: file.modified().ok(), len: file.len() }),
+                _ => None,
+            };
+            let shown = loader.inner.lock().unwrap().versions.get(&key).cloned();
+            if version.is_some() && shown == version {
                 return;
             }
 
@@ -476,8 +503,8 @@ impl ImageCache {
                         (bytes, is_svg)
                     }
                     ImageKey::Local(path) => {
-                        let file = open_to_read(path, &loader.ctx).map_err(|e| e.to_string())?;
-                        read_local(path, &file)?
+                        let file = local.as_ref().ok_or("image not opened")?.as_ref()?;
+                        read_local(path, file)?
                     }
                 };
 
@@ -496,7 +523,7 @@ impl ImageCache {
             #[cfg(not(target_arch = "wasm32"))]
             let result = decode_closure();
 
-            let playback = loader.install(&key, &state, load, hmac, result);
+            let playback = loader.install(&key, &state, load, version, result);
             // a player outlives its loader, so dropping the cache closes the channel
             drop((span, loader));
             if let Some(playback) = playback {
@@ -551,16 +578,16 @@ impl Loader {
     /// becomes its texture. Returns the rest of an animation, for [`play`]
     /// to feed the texture. A superseded or evicted load shows nothing.
     fn install(
-        &self, key: &ImageKey, state: &Mutex<ImageState>, load: u64, hmac: Option<DocumentHmac>,
+        &self, key: &ImageKey, state: &Mutex<ImageState>, load: u64, version: Option<Version>,
         result: Result<Decoded, String>,
     ) -> Option<Playback> {
         let mut inner = self.inner.lock().unwrap();
         if inner.loads.get(key) != Some(&load) {
             return None;
         }
-        match hmac.filter(|_| result.is_ok()) {
-            Some(hmac) => inner.hmacs.insert(key.clone(), hmac),
-            None => inner.hmacs.remove(key),
+        match version.filter(|_| result.is_ok()) {
+            Some(version) => inner.versions.insert(key.clone(), version),
+            None => inner.versions.remove(key),
         };
         let mut playback = None;
         let shown = result.map(|decoded| {
