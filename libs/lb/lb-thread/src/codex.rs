@@ -1191,9 +1191,7 @@ impl Import {
         match text("type").unwrap_or_default() {
             "agentMessage" | "plan" => {
                 match text("text").map(str::trim).filter(|said| !said.is_empty()) {
-                    Some(said) => {
-                        words(Item::Said { text: said.to_string(), model: self.model.clone() })
-                    }
+                    Some(said) => words(Item::said(said, &self.model)),
                     None => ended(),
                 }
             }

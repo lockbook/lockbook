@@ -156,6 +156,10 @@ pub enum Item {
     Said {
         text: String,
         model: String,
+        /// Files on the host that `text` embeds and where a copy of each was saved, as `text` stays
+        /// as the agent wrote it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved_links: Vec<SavedLink>,
     },
     /// What it showed of its thinking.
     Thought {
@@ -252,7 +256,21 @@ pub struct Checkout {
     pub dirty: bool,
 }
 
+/// A copy of a file on the host, saved with the thread because a message embeds it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct SavedLink {
+    /// As written in the message: `file:///tmp/plot.png`. Another message's copy of the same link
+    /// can differ, as agents write over files.
+    pub original_link: String,
+    /// Where the copy is: `plan-attachments/plot-7f3k.png`.
+    pub saved_link: String,
+}
+
 impl Item {
+    pub fn said(text: impl Into<String>, model: impl Into<String>) -> Self {
+        Item::Said { text: text.into(), model: model.into(), saved_links: Vec::new() }
+    }
+
     pub fn call(
         call: impl Into<String>, name: impl Into<String>, title: impl Into<String>,
     ) -> Self {
@@ -595,7 +613,7 @@ mod tests {
     }
 
     fn said(by: &str, turn: Uuid, text: &str) -> Line {
-        let item = Item::Said { text: text.into(), model: "m".into() };
+        let item = Item::said(text, "m");
         line(by, Body::Item { turn, agent: None, item })
     }
 

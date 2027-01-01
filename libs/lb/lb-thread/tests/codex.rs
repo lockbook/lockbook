@@ -205,8 +205,8 @@ async fn a_first_message_begins_a_codex_session_and_the_next_resumes_it() {
         clipped: false,
     };
     assert_eq!(result, &Item::Result { call: ran.clone(), ok: true, detail: command });
-    let answer = "heard 0 earlier: hello".into();
-    assert_eq!(said, &Item::Said { text: answer, model: "gpt-fake-1".into() });
+    let answer = "heard 0 earlier: hello";
+    assert_eq!(said, &Item::said(answer, "gpt-fake-1"));
 
     assert_eq!(say(&lb, id, "again", &opts).await, Outcome::Done);
     let buffer = read(&lb, id).await.unwrap();

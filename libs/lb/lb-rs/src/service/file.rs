@@ -24,6 +24,9 @@ pub struct Attachments {
     pub folders: HashMap<Uuid, Uuid>,
 }
 
+/// The largest file that can be attached to a document.
+pub const MAX_ATTACHMENT_SIZE_BYTES: usize = 25 * 1024 * 1024;
+
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
     #[instrument(level = "debug", skip(self), err(Debug))]
     pub async fn create_file(

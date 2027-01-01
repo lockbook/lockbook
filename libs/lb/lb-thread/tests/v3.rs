@@ -1,10 +1,13 @@
+mod links;
+
 use lb_rs::Uuid;
 use lb_rs::io::docs::AsyncDocs;
 use lb_rs::io::server::Server;
 use lb_rs::model::file::ShareMode;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Buffer, Line, Outcome};
-use lb_thread::{Me, Options, fork, read, send};
+use lb_thread::{Me, Options, fork, read, render, send};
+use links::Link;
 use std::future::pending;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -162,6 +165,44 @@ async fn a_turn_and_its_fork_reach_another_device() {
     assert_eq!(there.serialize(), read(&laptop, id).await.unwrap().serialize());
     assert_eq!(there.turns().len(), 2);
     assert!(read(&phone, forked).await.unwrap().fork().is_some());
+}
+
+/// The replies are read on another device, once the file they embed is gone. It was written over
+/// between them.
+#[tokio::test]
+async fn each_reply_keeps_the_image_it_embedded() {
+    let server = InMemoryServer::in_memory();
+    let laptop = signed_up(&server, "at").await;
+    let Some(opts) = options(&laptop) else { return };
+    let thread = laptop.create_at_path("pair.thread").await.unwrap();
+    let opts = Options { serve: Link("", Uuid::nil()).serve(), ..opts };
+    let dir = tempfile_dir();
+    let chart = format!("file://{}/a%20chart.png", dir.display());
+    let gone = format!("file://{}/gone.png", dir.display());
+    let prompt = format!("![one]({chart}) ![two]({gone}) ![three]({chart})");
+    let images = [b"one", b"two"];
+    for image in images {
+        std::fs::write(dir.join("a chart.png"), image).unwrap();
+        let outcome = send(&laptop, thread.id, &prompt, &opts, |_| {}, pending()).await;
+        assert_eq!(outcome.unwrap(), Outcome::Done);
+    }
+    laptop.sync().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let phone = second_device(&laptop, &server).await;
+    let turns = render::turns(&read(&phone, thread.id).await.unwrap());
+    assert_eq!(turns.len(), 2);
+    for (turn, image) in turns.iter().zip(images) {
+        assert!(turn.answer.ends_with(&prompt), "{}", turn.answer);
+        // saved once, though embedded twice, and nothing for the one that wasn't there
+        let links: Vec<_> = turn.saved_links.iter().collect();
+        let [(original, saved)] = links[..] else { panic!("{turn:?}") };
+        assert_eq!(*original, chart);
+        assert!(saved.starts_with("pair-attachments/a%20chart-"), "{saved}");
+        let path = format!("/{}", saved.replace("%20", " "));
+        let saved = phone.get_by_path(&path).await.unwrap();
+        assert_eq!(phone.read_document(saved.id).await.unwrap(), image);
+    }
 }
 
 #[tokio::test]

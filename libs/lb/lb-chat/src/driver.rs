@@ -388,7 +388,7 @@ impl<'a> Worker<'a> {
     /// What `prompt` embeds that a model is shown, as a call to read each:
     /// the model keeps what it was shown then.
     fn attached(&self, prompt: &str) -> Vec<Call> {
-        let shown = lb_thread::embeds(prompt)
+        let shown = embeds(prompt)
             .into_iter()
             .filter(|link| !link.contains("://") && shown(link));
         shown
@@ -629,7 +629,7 @@ impl<'a> Worker<'a> {
             return Ok(());
         }
         self.writing(turn, false, &text, true);
-        self.item(turn, Item::Said { text, model: provider.model.clone() })
+        self.item(turn, Item::said(text, &provider.model))
     }
 }
 
@@ -667,6 +667,19 @@ fn overflow(err: &str) -> Option<f64> {
         .filter_map(|n| n.parse::<f64>().ok());
     let (sent, most) = (numbers.next()?, numbers.next()?);
     (sent > most && most > 0.0).then(|| most / sent)
+}
+
+fn embeds(prompt: &str) -> Vec<&str> {
+    let mut links = Vec::new();
+    let mut rest = prompt;
+    while let Some(at) = rest.find("![") {
+        rest = &rest[at + 2..];
+        let Some(open) = rest.find("](") else { break };
+        let Some(close) = rest[open + 2..].find(')') else { break };
+        links.push(&rest[open + 2..open + 2 + close]);
+        rest = &rest[open + 2 + close..];
+    }
+    links
 }
 
 #[cfg(test)]

@@ -144,6 +144,13 @@ pub trait Serving: Send + Sync {
     /// The file a link in the thread leads to. The rules for links are in the app, which this crate
     /// can't depend on.
     fn follow(&self, link: &str) -> Option<Uuid>;
+
+    /// The links `text` embeds, in order. An embed in a code block doesn't count.
+    fn embeds(&self, text: &str) -> Vec<String>;
+
+    /// The name and contents of the file on this computer that `link` leads to, if it can be shown
+    /// as an embed: an image, for now. What it is comes from its contents, not its name.
+    fn local_embed(&self, link: &str) -> Option<(String, Vec<u8>)>;
 }
 
 struct Handler<H>(H);
@@ -154,6 +161,14 @@ impl<H: Fn(Value) -> Option<Value> + Send + Sync> Serving for Handler<H> {
     }
 
     fn follow(&self, _link: &str) -> Option<Uuid> {
+        None
+    }
+
+    fn embeds(&self, _text: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn local_embed(&self, _link: &str) -> Option<(String, Vec<u8>)> {
         None
     }
 }
@@ -191,6 +206,14 @@ impl Serve {
 
     pub(crate) fn follow(&self, link: &str) -> Option<Uuid> {
         self.serving.follow(link)
+    }
+
+    pub(crate) fn embeds(&self, text: &str) -> Vec<String> {
+        self.serving.embeds(text)
+    }
+
+    pub(crate) fn local_embed(&self, link: &str) -> Option<(String, Vec<u8>)> {
+        self.serving.local_embed(link)
     }
 }
 
@@ -365,19 +388,6 @@ pub(crate) async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<
             }
         }
     }
-}
-
-pub fn embeds(prompt: &str) -> Vec<&str> {
-    let mut links = Vec::new();
-    let mut rest = prompt;
-    while let Some(at) = rest.find("![") {
-        rest = &rest[at + 2..];
-        let Some(open) = rest.find("](") else { break };
-        let Some(close) = rest[open + 2..].find(')') else { break };
-        links.push(&rest[open + 2..open + 2 + close]);
-        rest = &rest[open + 2 + close..];
-    }
-    links
 }
 
 pub struct Me {

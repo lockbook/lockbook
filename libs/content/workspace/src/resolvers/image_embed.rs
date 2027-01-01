@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Deref as _;
 
 use egui::os::OperatingSystem;
@@ -31,11 +32,17 @@ pub struct ImageEmbedResolver {
     file_id: Uuid,
     /// An image shown since the last ask was still loading.
     pending: std::cell::Cell<bool>,
+    saved_links: HashMap<String, String>,
 }
 
 impl ImageEmbedResolver {
     pub fn new(images: ImageCache, file_id: Uuid) -> Self {
-        Self { images, file_id, pending: Default::default() }
+        Self { images, file_id, pending: Default::default(), saved_links: HashMap::new() }
+    }
+
+    /// Embeds of files that were saved with a thread load the copy.
+    pub fn with_saved_links(self, saved_links: HashMap<String, String>) -> Self {
+        Self { saved_links, ..self }
     }
 }
 
@@ -46,6 +53,7 @@ impl ImageEmbedResolver {
     /// like a yellow link; or a web image while the reader hasn't let the
     /// app contact linked sites. None for one naming nothing: a red image.
     fn locate(&self, url: &str) -> Option<(ImageKey, bool)> {
+        let url = self.saved_links.get(url).map_or(url, String::as_str);
         let files = self.images.files();
         let files = files.read().unwrap();
         let (key, reach) = match wiki_embed_title(url) {

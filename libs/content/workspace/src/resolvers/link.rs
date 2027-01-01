@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::iter;
 use std::sync::{Arc, RwLock};
 
@@ -87,21 +88,32 @@ pub struct FileCacheLinkResolver {
     files: Arc<RwLock<FileCache>>,
     file_id: Uuid,
     creates_notes: bool,
+    saved_links: HashMap<String, String>,
 }
 
 impl FileCacheLinkResolver {
     pub fn new(files: Arc<RwLock<FileCache>>, file_id: Uuid) -> Self {
-        Self { files, file_id, creates_notes: false }
+        Self { files, file_id, creates_notes: false, saved_links: HashMap::new() }
     }
 
     /// Opening a wikilink nothing matches creates the note it names.
     pub fn creating_notes(self, creates_notes: bool) -> Self {
         Self { creates_notes, ..self }
     }
+
+    /// Links to files that were saved with a thread lead to the copy.
+    pub fn with_saved_links(self, saved_links: HashMap<String, String>) -> Self {
+        Self { saved_links, ..self }
+    }
+
+    fn saved<'a>(&'a self, url: &'a str) -> &'a str {
+        self.saved_links.get(url).map_or(url, String::as_str)
+    }
 }
 
 impl LinkResolver for FileCacheLinkResolver {
     fn resolve_link(&self, url: &str) -> Option<ResolvedLink> {
+        let url = self.saved(url);
         self.files.read().unwrap().resolve_link(url, self.file_id)
     }
 
@@ -113,6 +125,7 @@ impl LinkResolver for FileCacheLinkResolver {
     }
 
     fn link_state(&self, url: &str) -> LinkState {
+        let url = self.saved(url);
         let files = self.files.read().unwrap();
         let note = self.file_id;
         match files.locate_link(url, note) {
@@ -190,6 +203,7 @@ impl LinkResolver for FileCacheLinkResolver {
     }
 
     fn confirmation(&self, url: &str) -> Option<String> {
+        let url = self.saved(url);
         let files = self.files.read().unwrap();
         let note = self.file_id;
         let (_, reach) = files.locate_link(url, note)?;

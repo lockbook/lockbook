@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::file_cache::{FileCache, FilesExt as _};
 use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
+use crate::resolvers::local_file::local_embed;
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
@@ -145,6 +146,14 @@ impl Serving for ThreadTools {
     fn follow(&self, link: &str) -> Option<Uuid> {
         let (file, _) = self.files.read().unwrap().locate_link(link, self.thread)?;
         Some(file)
+    }
+
+    fn embeds(&self, text: &str) -> Vec<String> {
+        crate::links::embeds(text)
+    }
+
+    fn local_embed(&self, link: &str) -> Option<(String, Vec<u8>)> {
+        local_embed(link)
     }
 
     fn handle(&self, message: Value) -> Option<Value> {

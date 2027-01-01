@@ -989,7 +989,7 @@ impl Import {
         if !trimmed.is_empty() {
             let item = match block.thinking {
                 true => Item::Thought { text: trimmed.to_string() },
-                false => Item::Said { text: trimmed.to_string(), model: self.model.clone() },
+                false => Item::said(trimmed, &self.model),
             };
             frames.push(Frame::Items(vec![(None, item)]));
         }
@@ -1612,10 +1612,7 @@ mod tests {
             end,
             vec![
                 Frame::Stream(Stream::End),
-                Frame::Items(vec![(
-                    None,
-                    Item::Said { text: "Done.".into(), model: "gemini-4-neon".into() }
-                )]),
+                Frame::Items(vec![(None, Item::said("Done.", "gemini-4-neon"))]),
             ]
         );
     }

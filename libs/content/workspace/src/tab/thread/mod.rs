@@ -510,7 +510,12 @@ impl Thread {
         let mut rows: HashMap<Uuid, Row> = self.rows.drain(..).map(|r| (r.view.id, r)).collect();
         for view in render::turns(&self.buffer) {
             let mut row = match rows.remove(&view.id) {
-                Some(row) => Row { view, ..row },
+                Some(mut row) => {
+                    if row.view.saved_links != view.saved_links {
+                        self.use_saved_links(&mut row.answer, &view);
+                    }
+                    Row { view, ..row }
+                }
                 None => self.row(view),
             };
             for step in &row.view.steps {
@@ -582,11 +587,22 @@ impl Thread {
         reader
     }
 
+    /// Shows the copies of files the answer embeds, which were saved with the thread.
+    fn use_saved_links(&self, answer: &mut MdEdit, view: &TurnView) {
+        let links = FileCacheLinkResolver::new(Arc::clone(&self.files), self.id);
+        let images = ImageEmbedResolver::new(self.images.clone(), self.id);
+        answer.renderer.link_resolver = Box::new(links.with_saved_links(view.saved_links.clone()));
+        answer.renderer.embeds = Box::new(images.with_saved_links(view.saved_links.clone()));
+        answer.renderer.layout_cache.clear();
+    }
+
     fn row(&self, view: TurnView) -> Row {
+        let mut answer = self.reader();
+        self.use_saved_links(&mut answer, &view);
         Row {
             view,
             prompt: self.label(PROMPT_IMAGE),
-            answer: self.reader(),
+            answer,
             shots: HashMap::new(),
             fold: Fold::default(),
             opened: HashSet::new(),

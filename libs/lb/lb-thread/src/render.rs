@@ -1,7 +1,8 @@
 //! What a thread's lines show a reader. One line renders on its own, so a turn in progress and a
 //! thread followed from another device read the same.
 
-use lb_rs::model::thread::{self, Body, Buffer, Detail, Outcome, TaskKind, TaskStatus};
+use lb_rs::model::thread::{self, Body, Buffer, Detail, Outcome, SavedLink, TaskKind, TaskStatus};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub const DECLINED: &str = "Declined when asked.";
@@ -28,6 +29,9 @@ pub struct TurnView {
     pub steps: Vec<Step>,
     /// What the agent said last: the answer once the turn has ended.
     pub answer: String,
+    /// The answer's links to files that were saved with the thread, each with the link to its copy.
+    /// Where messages in the answer share a link, the last one's copy.
+    pub saved_links: HashMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -40,7 +44,10 @@ pub struct Ended {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Step {
     Thought(String),
-    Said(String),
+    Said {
+        text: String,
+        saved_links: Vec<SavedLink>,
+    },
     Tool(Box<Tool>),
     /// Something that happened to the session, in a few words.
     Note(String),
@@ -251,6 +258,7 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
             permission: turn.permission.map(str::to_string),
             steps: Vec::new(),
             answer: String::new(),
+            saved_links: HashMap::new(),
         })
         .collect();
     let mut answered: Vec<bool> = vec![false; views.len()];
@@ -280,16 +288,17 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
             .steps
             .iter()
             .rev()
-            .take_while(|step| matches!(step, Step::Said(_)))
+            .take_while(|step| matches!(step, Step::Said { .. }))
             .count();
-        let answer: Vec<String> = view
-            .steps
-            .drain(view.steps.len() - said..)
-            .filter_map(|step| match step {
-                Step::Said(text) => Some(text),
-                _ => None,
-            })
-            .collect();
+        let mut answer = Vec::new();
+        for step in view.steps.drain(view.steps.len() - said..) {
+            if let Step::Said { text, saved_links } = step {
+                answer.push(text);
+                let links = saved_links.into_iter();
+                let links = links.map(|link| (link.original_link, link.saved_link));
+                view.saved_links.extend(links);
+            }
+        }
         view.answer = answer.join("\n\n");
     }
     views
@@ -314,11 +323,12 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
         Step::Tool(Box::new(Tool { id, name, target, ..Default::default() }))
     };
     match item {
-        thread::Item::Said { text, model } => {
+        thread::Item::Said { text, model, saved_links } => {
             if !answered && !model.is_empty() {
                 view.model = Some(model.clone());
             }
-            view.steps.push(Step::Said(text.clone()));
+            let (text, saved_links) = (text.clone(), saved_links.clone());
+            view.steps.push(Step::Said { text, saved_links });
             return !model.is_empty();
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
@@ -458,7 +468,7 @@ mod tests {
     }
 
     fn said(text: &str) -> thread::Item {
-        thread::Item::Said { text: text.into(), model: "claude-sonnet-5-5".into() }
+        thread::Item::said(text, "claude-sonnet-5-5")
     }
 
     #[test]
@@ -524,7 +534,7 @@ mod tests {
             view.steps,
             vec![
                 Step::Thought("Looking at the claim.".into()),
-                Step::Said("I'll read it first.".into()),
+                Step::Said { text: "I'll read it first.".into(), saved_links: Vec::new() },
                 tool("t1", "Read", "src/lib.rs", None, None, true),
                 tool("t2", "Edit", "src/lib.rs", Some(2), Some(1), true),
                 tool("t3", "Bash", "cargo test", None, None, false),
