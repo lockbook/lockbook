@@ -1,6 +1,7 @@
 use crate::model::access_info::{UserAccessInfo, UserAccessMode};
 use crate::model::api::METADATA_FEE;
 use crate::model::crypto::{AESKey, DecryptedDocument, EncryptedDocument};
+use crate::model::entropy::Entropy;
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file::{File, Share, ShareMode};
 use crate::model::file_metadata::{DocumentHmac, FileType, Owner};
@@ -175,9 +176,7 @@ where
             return Err(LbErrKind::InsufficientPermission.into());
         }
 
-        // Generate a name for a note's attachments folder: `note.md` becomes `note-attachments`
-        let stem = NameComponents::from(&self.name(document, keychain)?).stem();
-        let name = NameComponents::folder(&format!("{stem}-attachments"));
+        let name = NameComponents::from(&self.name(document, keychain)?).attachments_folder();
         let name = self.free_name(&parent, &name, None, keychain)?;
 
         let document_key = self.decrypt_key(document, keychain)?;
@@ -477,6 +476,21 @@ where
         let op = self.create_attachments_op(id, key, document, keychain)?;
         self.stage_validate_and_promote(Some(op), Owner(keychain.get_pk()?))?;
         Ok(id)
+    }
+
+    /// Creates an empty document in `document`'s attachments folder, making the folder if there's
+    /// none. The caller should check that `document` can have one.
+    pub fn create_attachment(
+        &mut self, document: &Uuid, name: &str, entropy: &Entropy, keychain: &Keychain,
+    ) -> LbResult<Uuid> {
+        let folder = match self.attachments_folder(document)? {
+            Some(folder) => folder,
+            None => self.create_attachments(entropy.id(), entropy.key(), document, keychain)?,
+        };
+        let id = entropy.id();
+        let name =
+            self.free_name(&folder, &NameComponents::from(name).unique(id), None, keychain)?;
+        self.create(id, entropy.key(), &folder, &name, FileType::Document, keychain)
     }
 
     pub fn rename_unvalidated(

@@ -1,9 +1,12 @@
+mod links;
+
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Outcome};
 use lb_thread::render::{self, DECLINED, Step};
 use lb_thread::{
     Answer, Approval, Command, Event, Harness, Options, Serve, Writing, codex_models, fork, host,
     read, send,
 };
+use links::Link;
 use serde_json::json;
 use std::future::pending;
 use std::path::PathBuf;
@@ -616,6 +619,7 @@ async fn pictures_a_message_links_go_with_it() {
     lb.write_document(shot.id, b"png").await.unwrap();
 
     let prompt = "look ![a shot](a%20shot.png)";
+    let opts = Options { serve: Link("a%20shot.png", shot.id).serve(), ..opts };
     say(&lb, id, prompt, &opts).await;
     let buffer = read(&lb, id).await.unwrap();
     assert_eq!(answers(&buffer), [format!("heard 0 earlier: {prompt} (+1 pictures)")]);

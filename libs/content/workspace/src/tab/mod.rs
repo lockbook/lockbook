@@ -1478,7 +1478,8 @@ fn image_import_name(name: Option<&str>, data: &[u8]) -> String {
     name
 }
 
-/// Import image bytes next to a document, using a unique name in its `imports` folder.
+/// Saves an image for a document and returns its file. It goes in the document's attachments
+/// folder, or in `imports` beside the document if it can't have one.
 fn import_image_with_name(
     core: &Lb, target: Uuid, name: &str, data: &[u8],
 ) -> Result<File, String> {
@@ -1486,19 +1487,6 @@ fn import_image_with_name(
     if data.len() > MAX_ATTACHMENT_SIZE_BYTES {
         return Err("Files larger than 25 MiB cannot be imported".to_owned());
     }
-    let target_file = core.get_file_by_id(target).map_err(|e| e.to_string())?;
-    let siblings = core
-        .get_children(&target_file.parent)
-        .map_err(|e| e.to_string())?;
-    let imports = if let Some(folder) = siblings
-        .iter()
-        .find(|f| f.name == "imports" && f.is_folder())
-    {
-        folder.clone()
-    } else {
-        core.create_file("imports", &target_file.parent, FileType::Folder)
-            .map_err(|e| e.to_string())?
-    };
     let clean_name = name
         .chars()
         .map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c })
@@ -1513,6 +1501,25 @@ fn import_image_with_name(
         format!("{clean_name}.{extension}")
     } else {
         clean_name.to_owned()
+    };
+    let attachment = core
+        .create_attachment(&target, &clean_name)
+        .map_err(|e| e.to_string())?;
+    if let Some(file) = attachment {
+        return write_import(core, file, data);
+    }
+    let target_file = core.get_file_by_id(target).map_err(|e| e.to_string())?;
+    let siblings = core
+        .get_children(&target_file.parent)
+        .map_err(|e| e.to_string())?;
+    let imports = if let Some(folder) = siblings
+        .iter()
+        .find(|f| f.name == "imports" && f.is_folder())
+    {
+        folder.clone()
+    } else {
+        core.create_file("imports", &target_file.parent, FileType::Folder)
+            .map_err(|e| e.to_string())?
     };
     let children = core.get_children(&imports.id).map_err(|e| e.to_string())?;
     let existing: std::collections::HashSet<_> = children.iter().map(|f| f.name.as_str()).collect();
@@ -1538,6 +1545,10 @@ fn import_image_with_name(
     let file = core
         .create_file(&chosen, &imports.id, FileType::Document)
         .map_err(|e| e.to_string())?;
+    write_import(core, file, data)
+}
+
+fn write_import(core: &Lb, file: File, data: &[u8]) -> Result<File, String> {
     if let Err(err) = core.write_document(file.id, data) {
         let _ = core.delete_file(&file.id);
         return Err(err.to_string());
@@ -1570,7 +1581,14 @@ pub fn imported_image_link(cache: &FileCache, target: Uuid, file: &File) -> Resu
         .get_by_id(target)
         .ok_or("Import target is no longer available")?
         .parent;
-    let relative = crate::file_cache::relative_path(&cache.path(parent), &cache.path(file.id));
+    // an attachments folder is beside its document for the owner, so this path is right whoever
+    // pastes; someone sent only the document has no path to work one out from
+    let relative = match cache.get_by_id(file.parent) {
+        Some(folder) if cache.attachments_folder(target) == Some(folder.id) => {
+            format!("{}/{}", folder.name, file.name)
+        }
+        _ => crate::file_cache::relative_path(&cache.path(parent), &cache.path(file.id)),
+    };
     let encoded_path = relative
         .split('/')
         .map(|part| urlencoding::encode(part).into_owned())

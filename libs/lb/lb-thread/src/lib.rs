@@ -140,6 +140,10 @@ pub trait Serving: Send + Sync {
     fn wants(&self, _message: &Value) -> Option<Wanted> {
         None
     }
+
+    /// The file a link in the thread leads to. The rules for links are in the app, which this crate
+    /// can't depend on.
+    fn follow(&self, link: &str) -> Option<Uuid>;
 }
 
 struct Handler<H>(H);
@@ -147,6 +151,10 @@ struct Handler<H>(H);
 impl<H: Fn(Value) -> Option<Value> + Send + Sync> Serving for Handler<H> {
     fn handle(&self, message: Value) -> Option<Value> {
         (self.0)(message)
+    }
+
+    fn follow(&self, _link: &str) -> Option<Uuid> {
+        None
     }
 }
 
@@ -179,6 +187,10 @@ impl Serve {
 
     pub(crate) fn wants(&self, message: &Value) -> Option<Wanted> {
         self.serving.wants(message)
+    }
+
+    pub(crate) fn follow(&self, link: &str) -> Option<Uuid> {
+        self.serving.follow(link)
     }
 }
 

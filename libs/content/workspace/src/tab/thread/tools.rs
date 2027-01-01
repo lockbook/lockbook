@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -12,6 +12,7 @@ use lb_thread::{Access, Serve, Serving, Wanted};
 use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
+use crate::file_cache::{FileCache, FilesExt as _};
 use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
@@ -20,14 +21,15 @@ const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
 #[derive(Clone)]
 pub struct ThreadTools {
     lb: Lb,
+    files: Arc<RwLock<FileCache>>,
     thread: Uuid,
     mcp: Arc<Mutex<Mcp>>,
 }
 
 impl ThreadTools {
-    pub fn new(lb: Lb, thread: Uuid) -> Self {
+    pub fn new(lb: Lb, files: Arc<RwLock<FileCache>>, thread: Uuid) -> Self {
         let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default()).with_thread(thread)));
-        Self { lb, thread, mcp }
+        Self { lb, files, thread, mcp }
     }
 
     pub fn mcp(&self) -> MutexGuard<'_, Mcp> {
@@ -140,6 +142,11 @@ impl ThreadTools {
 }
 
 impl Serving for ThreadTools {
+    fn follow(&self, link: &str) -> Option<Uuid> {
+        let (file, _) = self.files.read().unwrap().locate_link(link, self.thread)?;
+        Some(file)
+    }
+
     fn handle(&self, message: Value) -> Option<Value> {
         self.serve(&message)
     }
@@ -232,11 +239,17 @@ fn is_pdf(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use lb_rs::model::file::ShareMode;
     use lb_rs::model::thread::{Body, Buffer, Line};
     use serde_json::json;
 
     use super::*;
     use crate::test_utils::ws::test_lb;
+
+    fn thread_tools(lb: &Lb, thread: Uuid) -> ThreadTools {
+        let files = Arc::new(RwLock::new(FileCache::new(lb).unwrap()));
+        ThreadTools::new(lb.clone(), files, thread)
+    }
 
     fn write(lb: &Lb, path: &str, text: &str) {
         let file = lb.create_at_path(path).unwrap();
@@ -258,7 +271,7 @@ mod tests {
     fn the_agent_is_told_which_thread_it_is_in_and_knows_it_by_its_link() {
         let lb = test_lb();
         let id = lb.create_at_path("/home/talk.thread").unwrap().id;
-        let mut tools = ThreadTools::new(lb.clone(), id);
+        let mut tools = thread_tools(&lb, id);
         tools.prepare("/home/");
         assert!(tools.schemas().iter().all(|s| s.name != "current_thread"));
         let told = |tools: &ThreadTools| {
@@ -287,7 +300,7 @@ mod tests {
     fn read_only_mcp_limits_advertised_tools() {
         let lb = test_lb();
         let thread = lb.create_at_path("/home/talk.thread").unwrap();
-        let tools = ThreadTools::new(lb.clone(), thread.id);
+        let tools = thread_tools(&lb, thread.id);
         let rpc = |method: &str, params: Value, read_only: bool| {
             let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
             tools.serve_http(&request, read_only).unwrap()["result"].clone()
@@ -314,7 +327,7 @@ mod tests {
         let lb = test_lb();
         let thread = lb.create_at_path("/home/talk.thread").unwrap();
         write(&lb, "/home/n.md", "n");
-        let tools = ThreadTools::new(lb.clone(), thread.id);
+        let tools = thread_tools(&lb, thread.id);
         let read = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "read", "arguments": {"path": "/home/n.md"},
         }});
@@ -357,7 +370,7 @@ mod tests {
         write(&lb, "/home/other.thread", &transcript);
         write(&lb, "/home/todo.md", "zebra crossing");
         let own = lb.get_by_path("/home/talk.thread").unwrap();
-        let mut tools = ThreadTools::new(lb.clone(), own.id);
+        let mut tools = thread_tools(&lb, own.id);
         tools.prepare("/home/");
 
         let listed = "other.thread\ntalk.thread\ntodo.md";
@@ -405,7 +418,7 @@ mod tests {
         put("/away/photo.png", b"");
         let drawing = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="10" height="10"/></svg>"#;
         put("/home/drawing.svg", drawing.as_bytes());
-        let mut tools = ThreadTools::new(lb.clone(), own.id);
+        let mut tools = thread_tools(&lb, own.id);
         tools.prepare("/home/");
 
         let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/photo.png"})));
@@ -429,6 +442,33 @@ mod tests {
         assert_eq!(STANDARD.decode(&sent.data).unwrap(), b"%PDF-1.4 and so on");
     }
 
+    /// Someone sent only the thread has no path to its attachments, and can have a file of their
+    /// own where a link to one would lead.
+    #[test]
+    fn a_link_reaches_the_threads_attachments() {
+        let (owner, friend) = (test_lb().creating_attachments(), test_lb());
+        let thread = owner.create_at_path("/home/talk.thread").unwrap().id;
+        let shot = owner.create_attachment(&thread, "a.png").unwrap().unwrap();
+        let name = friend.get_account().unwrap().username.clone();
+        owner.share_file(thread, &name, ShareMode::Write).unwrap();
+        owner.sync().unwrap();
+        friend.sync().unwrap();
+        friend
+            .create_link_at_path("/home/talk.thread", thread)
+            .unwrap();
+        let theirs = format!("/home/talk-attachments/{}", shot.name);
+        friend.create_at_path(&theirs).unwrap();
+
+        for lb in [&owner, &friend] {
+            let tools = thread_tools(lb, thread);
+            for folder in ["talk-attachments", "../old"] {
+                let link = format!("{folder}/{}", shot.name);
+                assert_eq!(tools.follow(&link), Some(shot.id), "{link}");
+            }
+            assert_eq!(tools.follow("talk-attachments/a.png"), None);
+        }
+    }
+
     #[test]
     fn what_the_user_granted_in_the_thread_is_within_reach() {
         let lb = test_lb();
@@ -449,7 +489,7 @@ mod tests {
         write(&lb, "/private/diary.md", "dear diary");
         write(&lb, "/home/.secret/key.md", "k");
         let own = lb.get_by_path("/home/talk.thread").unwrap();
-        let mut tools = ThreadTools::new(lb.clone(), own.id);
+        let mut tools = thread_tools(&lb, own.id);
         tools.prepare("/home/");
 
         let read = |tools: &mut ThreadTools, path: &str| {

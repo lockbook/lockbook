@@ -1278,6 +1278,7 @@ impl Thread {
         let (commands, taken) = unbounded_channel();
         let (lb, id, ctx, device) =
             (self.core.clone(), self.id, self.ctx.clone(), self.device.clone());
+        let files = Arc::clone(&self.files);
         let hosting = std::thread::spawn(move || {
             let said = |ran: Ran| {
                 let _ = tx.send(ran);
@@ -1286,7 +1287,7 @@ impl Thread {
             let on_event = |event| said(Ran::Event(Box::new(event)));
             let result = match target {
                 None => {
-                    let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
+                    let tools = Box::new(tools::ThreadTools::new(lb.clone(), files, id));
                     lb_chat::host(&lb, id, &device, tools, taken, on_event)
                 }
                 Some((harness, dir)) => {
@@ -1299,7 +1300,7 @@ impl Thread {
                         opts.sessions = sessions;
                     }
                     opts.device = device;
-                    let tools = tools::ThreadTools::new(lb.clone(), id);
+                    let tools = tools::ThreadTools::new(lb.clone(), files, id);
                     opts.serve = Some(tools.into_serve());
                     block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
                 }

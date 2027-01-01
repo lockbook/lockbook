@@ -1,10 +1,13 @@
 //! Turns run end to end against a vault, with `fake_claude.py` standing in for Claude Code.
 
+mod links;
+
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Origin, Outcome, TaskStatus};
 use lb_thread::{
     Access, Answer, Command, Error, Event, Options, Serve, Serving, Wanted, Writing, fork, host,
     read, recover, send,
 };
+use links::Link;
 use std::future::pending;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -557,6 +560,7 @@ async fn pictures_a_message_links_go_with_it() {
 
     let prompt =
         "look ![a shot](shots/a%20shot.png) and ![gone](gone.png) and ![far](https://x.test/a.png)";
+    let opts = Options { serve: Link("shots/a%20shot.png", shot.id).serve(), ..opts };
     say(&lb, id, prompt, &opts).await.unwrap();
 
     let buffer = read(&lb, id).await.unwrap();
@@ -958,6 +962,10 @@ impl Serving for Away {
         let text = format!("read {path}");
         let result = serde_json::json!({"content": [{"type": "text", "text": text}]});
         Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+
+    fn follow(&self, _link: &str) -> Option<Uuid> {
+        None
     }
 
     fn wants(&self, message: &serde_json::Value) -> Option<Wanted> {

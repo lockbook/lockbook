@@ -57,15 +57,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(ui_file)
     }
 
-    /// Creates `document`'s attachments folder, beside it and named for it: `plan.md`'s is
-    /// `plan-attachments`. The folder keeps that name when the document is renamed. Refused as
-    /// [LbErrKind::InsufficientPermission] while this device doesn't create them
-    /// ([Lb::attachments_folders]), and refused when the document already has one.
+    /// Creates `document`'s attachments folder beside it, `plan-attachments` for `plan.md`. The
+    /// folder keeps that name when the document is renamed. Refused if `document` isn't V3 or
+    /// already has one. Only tests call this; otherwise folders are made when they're needed.
     #[instrument(level = "debug", skip(self), err(Debug))]
     pub async fn create_attachments_folder(&self, document: &Uuid) -> LbResult<File> {
-        if !self.attachments_folders {
-            return Err(LbErrKind::InsufficientPermission.into());
-        }
         let mut tx = self.begin_tx().await;
         let db = tx.db();
 
@@ -73,6 +69,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .to_staged(&mut db.local_metadata)
             .to_lazy();
 
+        if !self.keeps_attachments(tree.find(document)?) {
+            return Err(LbErrKind::InsufficientPermission.into());
+        }
         let id = tree.create_attachments(
             self.entropy.id(),
             self.entropy.key(),
@@ -85,6 +84,40 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         self.events.meta_changed(Actor::User(None));
         Ok(ui_file)
+    }
+
+    /// Whether `document` gets an attachments folder. V3 is the first version to have them.
+    pub(crate) fn keeps_attachments(&self, document: &SignedMeta) -> bool {
+        self.attachments_folders || document.timestamped_value.value.is_v3_document()
+    }
+
+    /// Creates an empty document in `document`'s attachments folder, making the folder if there's
+    /// none, and adds a short unique ending to `name`. None where there can't be a folder: `document`
+    /// isn't V3, or it was shared by itself and its owner's device hasn't made one yet.
+    #[instrument(level = "debug", skip(self, name), err(Debug))]
+    pub async fn create_attachment(&self, document: &Uuid, name: &str) -> LbResult<Option<File>> {
+        let mut tx = self.begin_tx().await;
+        let db = tx.db();
+
+        let mut tree = (&db.base_metadata)
+            .to_staged(&mut db.local_metadata)
+            .to_lazy();
+
+        let doc = tree.find(document)?;
+        let beside = *doc.parent();
+        if !self.keeps_attachments(doc) {
+            return Ok(None);
+        }
+        if tree.attachments_folder(document)?.is_none() && tree.maybe_find(&beside).is_none() {
+            return Ok(None);
+        }
+        let id = tree.create_attachment(document, name, &self.entropy, &self.keychain)?;
+        let ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+
+        tx.end();
+
+        self.events.meta_changed(Actor::User(None));
+        Ok(Some(ui_file))
     }
 
     /// Every attachments folder and everything in it that isn't deleted, including those

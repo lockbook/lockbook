@@ -32,6 +32,15 @@ pub fn test_lb() -> Lb {
     core
 }
 
+/// Another device on `core`'s account, synced.
+pub fn other_device(core: &Lb) -> Lb {
+    let other = crate::test_utils::in_memory_core();
+    let key = core.export_account_private_key().unwrap();
+    other.import_account(&key, Some(&api_url())).unwrap();
+    other.sync().unwrap();
+    other
+}
+
 fn api_url() -> String {
     std::env::var("API_URL").unwrap_or_else(|_| "http://localhost:8000".into())
 }
@@ -72,11 +81,7 @@ impl TestWs {
 
     /// Another device on this workspace's account, synced.
     pub fn other_device(&self) -> Lb {
-        let other = crate::test_utils::in_memory_core();
-        let key = self.ws.core.export_account_private_key().unwrap();
-        other.import_account(&key, Some(&api_url())).unwrap();
-        other.sync().unwrap();
-        other
+        other_device(&self.ws.core)
     }
 
     /// A document at the root with `text`.

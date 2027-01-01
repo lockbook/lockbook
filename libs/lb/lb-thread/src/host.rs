@@ -513,31 +513,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn picture(&self, link: &str) -> Option<Picture> {
-        if link.contains("://") {
-            return None;
-        }
-        let media = match link.rsplit('.').next()?.to_lowercase().as_str() {
+        let file = self.opts.serve.as_ref()?.follow(link)?;
+        let name = self.lb.get_file_by_id(file).await.ok()?.name;
+        let media = match name.rsplit('.').next()?.to_lowercase().as_str() {
             "png" => "image/png",
             "jpg" | "jpeg" => "image/jpeg",
             "gif" => "image/gif",
             "webp" => "image/webp",
             _ => return None,
         };
-        let link = urlencoding::decode(link).map_or(link.into(), |link| link.into_owned());
-        let mut at = match link.starts_with('/') {
-            true => self.lb.root().await.ok()?.id,
-            false => self.lb.get_file_by_id(self.thread).await.ok()?.parent,
-        };
-        let parts: Vec<&str> = link.split('/').collect();
-        let (name, folders) = parts.split_last()?;
-        for folder in folders {
-            at = match *folder {
-                "" | "." => at,
-                ".." => self.lb.get_file_by_id(at).await.ok()?.parent,
-                name => self.child(at, name).await?,
-            };
-        }
-        let file = self.child(at, name).await?;
         let bytes = self.lb.read_document(file).await.ok()?;
         Some(Picture { media, data: base64::encode(bytes) })
     }
@@ -886,7 +870,22 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         self.write(Body::Item { turn, agent: None, item }).await
     }
 
+    /// Saves an image for the thread and returns a link to it. It goes in the thread's attachments
+    /// folder, or in `imports` beside the thread if it can't have one.
     async fn kept(&self, bytes: &[u8], extension: &str) -> Option<String> {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        let name = format!("thread_image_{at}.{extension}");
+        let attachment = self.lb.create_attachment(&self.thread, &name).await.ok()?;
+        if let Some(file) = attachment {
+            self.lb.write_document(file.id, bytes).await.ok()?;
+            let folder = self.lb.get_file_by_id(file.parent).await.ok()?.name;
+            let link = [folder, file.name].map(|part| urlencoding::encode(&part).into_owned());
+            return Some(link.join("/"));
+        }
+
         let beside = self.lb.get_file_by_id(self.thread).await.ok()?.parent;
         let imports = match self.child(beside, "imports").await {
             Some(imports) => imports,
@@ -896,13 +895,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
         };
         let taken = self.lb.get_children(&imports).await.ok()?;
-        let at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_millis();
         let name = (0..100)
             .map(|n| match n {
-                0 => format!("thread_image_{at}.{extension}"),
+                0 => name.clone(),
                 n => format!("thread_image_{at}_{n}.{extension}"),
             })
             .find(|name| taken.iter().all(|file| file.name != *name))?;

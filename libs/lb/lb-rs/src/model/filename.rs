@@ -1,3 +1,5 @@
+use uuid::Uuid;
+
 use crate::model::file::File;
 use crate::model::{json, svg, text, thread};
 
@@ -102,6 +104,28 @@ impl NameComponents {
         NameComponents { copy: Some(self.copy.unwrap_or(0) + n), ..self.clone() }.to_name()
     }
 
+    /// The name of a document's attachments folder: `plan-attachments` for `plan.md`. Long names are
+    /// cut to fit, as the server refuses one that's too long and every later sync would fail.
+    pub fn attachments_folder(&self) -> NameComponents {
+        let mut stem = self.stem();
+        cut(&mut stem, MAX_FILENAME_LENGTH - ATTACHMENTS.len() - NUMBER_ROOM);
+        Self::folder(&format!("{stem}{ATTACHMENTS}"))
+    }
+
+    /// This name with a short ending from `id`, `chart-7f3k.png`. Without one, two devices could each
+    /// save a `chart.png` while offline, and once merged, both links would show the same image.
+    pub fn unique(&self, id: Uuid) -> NameComponents {
+        const DIGITS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        let ending: String = (id.as_bytes()[12..].iter())
+            .map(|byte| DIGITS[(byte % 32) as usize] as char)
+            .collect();
+        let mut stem = self.stem();
+        let after = "-".len() + ending.len() + self.dot_extension().len() + NUMBER_ROOM;
+        cut(&mut stem, MAX_FILENAME_LENGTH.saturating_sub(after));
+        let name = format!("{stem}-{ending}");
+        NameComponents { name, copy: None, extension: self.extension.clone() }
+    }
+
     /// This name with ` n` after it, or the name itself for 1.
     pub fn numbered(&self, n: usize) -> String {
         let number = if n == 1 { String::new() } else { format!(" {n}") };
@@ -142,6 +166,15 @@ impl NameComponents {
     }
 }
 
+const ATTACHMENTS: &str = "-attachments";
+
+/// Room for the number added when a name is taken.
+const NUMBER_ROOM: usize = " 1000000".len();
+
+fn cut(text: &mut String, len: usize) {
+    text.truncate(text.floor_char_boundary(len));
+}
+
 fn is_extension(text: &str) -> bool {
     text.chars().any(char::is_alphabetic) && !text.chars().any(char::is_whitespace)
 }
@@ -159,7 +192,8 @@ fn first_free(children: &[File], name: impl Fn(usize) -> String) -> String {
 
 #[cfg(test)]
 mod unit_tests {
-    use crate::model::filename::NameComponents;
+    use crate::model::filename::{MAX_FILENAME_LENGTH, NameComponents};
+    use uuid::Uuid;
 
     #[test]
     fn names_round_trip() {
@@ -206,5 +240,21 @@ mod unit_tests {
             assert_eq!(components.numbered(2), numbered);
         }
         assert_eq!(NameComponents::folder("Project.Alpha").numbered(2), "Project.Alpha 2");
+    }
+
+    #[test]
+    fn attachment_names_are_unique_and_fit() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let chart = NameComponents::from("my chart.png");
+        assert_eq!(chart.unique(a).to_name(), "my chart-0001.png");
+        assert_ne!(chart.unique(a), chart.unique(b));
+
+        let long = "日".repeat(MAX_FILENAME_LENGTH / 3) + ".png";
+        let name = NameComponents::from(&long).unique(a).numbered(2);
+        assert!(name.len() <= MAX_FILENAME_LENGTH && name.ends_with("日-0001 2.png"), "{name}");
+        // the server refuses a longer one, and every sync that tries to make it fails
+        let folder = NameComponents::from(&long).attachments_folder().numbered(2);
+        assert!(folder.len() <= MAX_FILENAME_LENGTH, "{folder}");
+        assert!(folder.ends_with("日-attachments 2"), "{folder}");
     }
 }

@@ -1,3 +1,5 @@
+use lb_rs::Uuid;
+use lb_rs::io::docs::AsyncDocs;
 use lb_rs::model::ValidationFailure;
 use lb_rs::model::core_config::Config;
 use lb_rs::model::errors::LbErrKind;
@@ -6,6 +8,7 @@ use lb_rs::model::file_like::FileLike;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::meta::Meta;
 use lb_rs::model::tree_like::TreeLike;
+use test_utils::lockbook_server_lib::in_process::InMemoryServer;
 use test_utils::*;
 
 #[tokio::test]
@@ -15,6 +18,67 @@ async fn creation_is_off_by_default() {
 
     let err = core.create_attachments_folder(&doc.id).await.unwrap_err();
     assert_eq!(err.kind, LbErrKind::InsufficientPermission);
+}
+
+/// An account named `name` on `server`, whose devices create folders only for V3 documents. New
+/// threads are V3 for `at`, and V1 for everyone else.
+async fn account(server: &InMemoryServer, name: &str) -> Lb {
+    let core = Lb::in_memory(test_config(), server.clone(), AsyncDocs::in_memory())
+        .await
+        .unwrap();
+    core.create_account(name, &url(), false).await.unwrap();
+    core
+}
+
+/// A server that keeps V3 to admins, as production does, and whose admin is `at`.
+fn admins_only() -> InMemoryServer {
+    let mut server = InMemoryServer::in_memory();
+    server.config.features.v3_admins_only = true;
+    server.config.admin.admins.insert("at".into());
+    server
+}
+
+async fn attach(core: &Lb, document: Uuid, name: &str) -> Uuid {
+    let file = core.create_attachment(&document, name).await.unwrap();
+    let file = file.expect("the document gets a folder").id;
+    core.write_document(file, b"pixels").await.unwrap();
+    file
+}
+
+/// Someone who can't be sent V3 has none of the thread, its folder or what's in it, and their own
+/// syncs go on as if none of it were there.
+#[tokio::test]
+async fn attachments_shared_where_v3_doesnt_reach_disturb_nothing() {
+    let server = admins_only();
+    let owner = account(&server, "at").await;
+    let friend = account(&server, "friend").await;
+    let note = owner.create_at_path("/work/plan.md").await.unwrap();
+    let thread = owner.create_at_path("/work/talk.thread").await.unwrap();
+    let image = attach(&owner, thread.id, "a.png").await;
+    owner
+        .share_file(note.parent, "friend", ShareMode::Write)
+        .await
+        .unwrap();
+    owner.sync().await.unwrap();
+    friend.sync().await.unwrap();
+    friend
+        .create_link_at_path("/work", note.parent)
+        .await
+        .unwrap();
+
+    let folder = owner.get_attachments_folder(&thread.id).await.unwrap();
+    for id in [thread.id, folder.unwrap().id, image] {
+        assert!(friend.get_file_by_id(id).await.is_err());
+    }
+    friend.write_document(note.id, b"hello").await.unwrap();
+    friend.create_at_path("/work/theirs.md").await.unwrap();
+    friend.sync().await.unwrap();
+    friend.test_repo_integrity(true).await.unwrap();
+
+    owner.sync().await.unwrap();
+    assert_eq!(owner.read_document(note.id).await.unwrap(), b"hello");
+    owner.get_by_path("/work/theirs.md").await.unwrap();
+    assert_eq!(owner.read_document(image).await.unwrap(), b"pixels");
 }
 
 #[tokio::test]
@@ -452,6 +516,9 @@ async fn a_writer_of_a_note_shared_alone_adds_images() {
         .await
         .unwrap_err();
     assert_eq!(err.kind, LbErrKind::InsufficientPermission);
+    // so the app puts the image somewhere else
+    let image = writer.create_attachment(&other.id, "a.png").await.unwrap();
+    assert!(image.is_none());
 }
 
 #[tokio::test]
