@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
-#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -255,13 +254,40 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(())
     }
 
+    fn held_v3_docs(&self) -> LbResult<Vec<Uuid>> {
+        let docs = Path::new(&self.config.writeable_path).join("documents_v3");
+        let Ok(docs) = fs::read_dir(docs) else {
+            return Ok(vec![]);
+        };
+        let docs = docs.collect::<Result<Vec<_>, _>>()?;
+        let id = |file: fs::DirEntry| file.file_name().to_str()?.parse().ok();
+        Ok(docs.into_iter().filter_map(id).collect())
+    }
+
+    pub(crate) async fn cleanup_v3_docs(&self) -> LbResult<()> {
+        let tx = self.ro_tx().await;
+        let db = tx.db();
+        let mut base = (&db.base_metadata).to_lazy();
+        for id in self.held_v3_docs()? {
+            let discard = match base.maybe_find(&id) {
+                Some(_) => base.calculate_deleted(&id)?,
+                None => db.local_metadata.maybe_find(&id).is_none(),
+            };
+            if !discard {
+                continue;
+            }
+            if let Err(err) = fs::remove_dir_all(self.doc_dir(id)) {
+                warn!("could not remove v3 document {id}: {err:?}");
+            }
+            let summaries = &self.thread_cache.log_summaries.0;
+            summaries.lock().unwrap().remove(&id);
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn catch_up_docs(&self) -> LbResult<()> {
-        let docs = Path::new(&self.config.writeable_path).join("documents_v3");
-        let docs = if fs::exists(&docs)? { fs::read_dir(docs)?.collect() } else { Ok(vec![]) };
-        let id = |file: fs::DirEntry| file.file_name().to_str()?.parse::<Uuid>().ok();
-
-        stream::iter(docs?.into_iter().filter_map(id))
+        stream::iter(self.held_v3_docs()?)
             .for_each_concurrent(CONCURRENT_REQUESTS, |id| self.pull_if_behind(id, u64::MAX))
             .await;
         Ok(())

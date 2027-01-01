@@ -138,6 +138,14 @@ impl<D: DocumentService> DocumentService for GatedDocuments<D> {
     fn stored_bytes(&self, id: Uuid) -> u64 {
         self.docs.stored_bytes(id)
     }
+
+    fn logs(&self) -> LbResult<Vec<Uuid>> {
+        self.docs.logs()
+    }
+
+    fn delete_log(&self, id: Uuid) -> LbResult<()> {
+        self.docs.delete_log(id)
+    }
 }
 
 impl<D: LocalDocuments> LocalDocuments for GatedDocuments<D> {

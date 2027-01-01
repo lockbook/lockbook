@@ -235,6 +235,16 @@ impl DocumentService for InMemDocuments {
         logs.get(&id)
             .map_or(0, |log| stored_bytes(log).unwrap_or_default())
     }
+
+    fn logs(&self) -> LbResult<Vec<Uuid>> {
+        Ok(self.logs.lock().unwrap().keys().copied().collect())
+    }
+
+    fn delete_log(&self, id: Uuid) -> LbResult<()> {
+        self.chunks.lock().unwrap().retain(|(doc, _), _| *doc != id);
+        self.logs.lock().unwrap().remove(&id);
+        Ok(())
+    }
 }
 
 fn context<T>(account: &Account, request: T) -> RequestContext<T> {

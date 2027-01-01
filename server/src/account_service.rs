@@ -384,6 +384,7 @@ where
         &self, public_key: &PublicKey, free_username: bool,
     ) -> Result<(), ServerError<DeleteAccountHelperError>> {
         let mut docs_to_delete = Vec::new();
+        let mut logs_to_delete = Vec::new();
         let mut stripe_customer_to_cancel = None;
         let mut stripe_subscription_to_cancel = None;
 
@@ -431,6 +432,12 @@ where
                 let metas_to_delete = tree.ids();
 
                 for id in metas_to_delete.clone() {
+                    let meta = tree.find(&id)?;
+                    if meta.file.timestamped_value.value.is_v3_document()
+                        && &(meta.owner().0) == public_key
+                    {
+                        logs_to_delete.push(id);
+                    }
                     if !tree.calculate_deleted(&id)? {
                         let meta = tree.find(&id)?;
                         if meta.is_document() && &(meta.owner().0) == public_key {
@@ -493,6 +500,10 @@ where
                 stripe_subscription_to_cancel.as_deref(),
             )
             .await;
+        }
+
+        for id in logs_to_delete {
+            self.document_service.delete_log(id).map_err(stored)?;
         }
 
         for (id, version) in docs_to_delete {

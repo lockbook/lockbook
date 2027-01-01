@@ -1,8 +1,15 @@
 use crate::guard::ServerTx;
+use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{debug, error, info};
 
 use lb_rs::model::clock::get_time;
+use lb_rs::model::errors::LbResult;
+use lb_rs::model::file_like::FileLike;
+use lb_rs::model::file_metadata::Owner;
+use lb_rs::model::server_tree::ServerTree;
+use lb_rs::model::tree_like::TreeLike;
+use uuid::Uuid;
 
 use crate::{
     ServerState,
@@ -28,9 +35,48 @@ where
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 info!("garbage collecting");
                 bg_self.garbage_collect().await;
+                if let Err(error) = bg_self.delete_logs_of_deleted_docs().await {
+                    error!(?error, "failed to delete logs of deleted documents");
+                }
                 info!("garbage collected");
             }
         });
+    }
+
+    pub async fn delete_logs_of_deleted_docs(&self) -> LbResult<()> {
+        let logs = self.document_service.logs()?;
+        let mut deleted = vec![];
+        {
+            let mut guard = self.index_db.lock().await;
+            let db = &mut guard.schema;
+            let mut by_owner: HashMap<Owner, Vec<Uuid>> = HashMap::new();
+            for id in logs {
+                if let Some(meta) = db.metas.get(&id) {
+                    by_owner.entry(meta.owner()).or_default().push(id);
+                }
+            }
+            for (owner, ids) in by_owner {
+                let mut tree = ServerTree::new(
+                    owner,
+                    &mut db.owned_files,
+                    &mut db.shared_files,
+                    &mut db.file_children,
+                    &mut db.file_attachments,
+                    &mut db.metas,
+                )?
+                .to_lazy();
+                for id in ids {
+                    if tree.calculate_deleted(&id)? {
+                        deleted.push(id);
+                    }
+                }
+            }
+        }
+        for id in deleted {
+            self.document_service.delete_log(id)?;
+            info!(%id, "deleted the log of a deleted document");
+        }
+        Ok(())
     }
 
     pub async fn garbage_collect(&self) {

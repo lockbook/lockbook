@@ -93,6 +93,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         ));
 
         self.cleanup().await?;
+        self.cleanup_v3_docs().await?;
 
         pipeline?;
 
