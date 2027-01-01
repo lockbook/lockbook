@@ -971,6 +971,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::ConfirmCancelSub => {
             // Cancel → refresh usage + sub_info (Stripe standing is cap-based).
             app.close_account_panel();
+            app.billing.cancel_in_flight_refreshes();
             let Some(r) = app.session.ready_mut() else {
                 return;
             };
