@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use base64::Engine as _;
@@ -13,7 +14,7 @@ use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
 use crate::file_cache::{FileCache, FilesExt as _};
-use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
+use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants, normalize};
 use crate::resolvers::local_file::local_embed;
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
@@ -48,16 +49,36 @@ impl ThreadTools {
     }
 
     pub fn serve(&self, message: &Value) -> Option<Value> {
-        self.scoped().handle(message)
+        let message = self.followed(message);
+        self.scoped().handle(&message)
     }
 
     pub fn serve_http(&self, message: &Value, read_only: bool) -> Option<Value> {
+        let message = self.followed(message);
         self.scoped()
-            .handle_with(message, read_only.then_some(lb_thread::allowed_read_only))
+            .handle_with(&message, read_only.then_some(lb_thread::allowed_read_only))
     }
 
     pub fn wants(&self, message: &Value) -> Option<Wants> {
-        self.scoped().wants(message)
+        let message = self.followed(message);
+        self.scoped().wants(&message)
+    }
+
+    /// A call to read a link the thread has, as one to read the file it leads to. Paths are from
+    /// the root in every tool, and links are from the thread.
+    fn followed<'a>(&self, message: &'a Value) -> Cow<'a, Value> {
+        let read = message["method"] == "tools/call" && message["params"]["name"] == "read";
+        let path = message["params"]["arguments"]["path"].as_str();
+        let Some(link) = path.filter(|path| read && !path.starts_with('/')) else {
+            return Cow::Borrowed(message);
+        };
+        if self.lb.get_by_path(&normalize(link)).is_ok() {
+            return Cow::Borrowed(message);
+        }
+        let Some(file) = self.follow(link) else { return Cow::Borrowed(message) };
+        let mut message = message.clone();
+        message["params"]["arguments"]["path"] = format!("lb://{file}").into();
+        Cow::Owned(message)
     }
 
     // Refresh and dispatch under the same lock. A deleted or inaccessible
@@ -329,6 +350,29 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["search", "read", "list", "request_access"]);
+    }
+
+    #[test]
+    fn a_link_in_the_thread_can_be_read() {
+        let lb = test_lb().creating_attachments();
+        let thread = lb.create_at_path("/home/talk.thread").unwrap();
+        let file = lb.create_attachment(&thread.id, "a plot.svg").unwrap();
+        let file = file.unwrap();
+        lb.write_document(file.id, b"<svg></svg>").unwrap();
+        write(&lb, "/away/secret.md", "secret");
+        let tools = thread_tools(&lb, thread.id);
+        let read = |path: &str| {
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "read", "arguments": { "path": path },
+            }});
+            tools.serve(&call).unwrap()["result"]["isError"] == false
+        };
+        let name = file.name.replace(' ', "%20");
+        assert!(read(&format!("talk-attachments/{name}")));
+        assert!(read(&format!("older-name/{name}")));
+        assert!(!read("talk-attachments/gone.svg"));
+        // a link doesn't get past what the agent was given
+        assert!(!read("../away/secret.md"));
     }
 
     #[test]
