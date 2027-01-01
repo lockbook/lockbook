@@ -89,8 +89,8 @@ fn the_server_stays_valid() {
 }
 
 #[test]
-fn with_creation_off_no_device_writes_v2() {
-    run(CREATION_OFF, 2000, with_creation_off_no_device_writes_v2_check);
+fn with_creation_off_no_device_writes_v3() {
+    run(CREATION_OFF, 2000, with_creation_off_no_device_writes_v3_check);
     assert!(REFUSED.get() > 0, "no device refused an attachments folder");
 }
 
@@ -133,7 +133,7 @@ struct Tier {
     /// Whether a step may run while a sync waits on the server.
     overlap: bool,
     /// Whether devices may create attachments folders, each by its seed, and the server accepts
-    /// metadata V2. Without it no device creates them and the server refuses V2.
+    /// metadata V3. Without it no device creates them and the server refuses V3.
     attachments: bool,
     /// Whether steps try attachments folders, even where no device creates them.
     tries: bool,
@@ -164,7 +164,7 @@ const WRITE_SHARES: Tier =
 const ATTACHMENTS: Tier = Tier { attachments: true, tries: true, ..WRITE_SHARES };
 
 /// [`WRITE_SHARES`] with devices trying attachments folders, none of which creates them, beside a
-/// server that refuses V2.
+/// server that refuses V3.
 const CREATION_OFF: Tier = Tier { tries: true, ..WRITE_SHARES };
 
 impl Tier {
@@ -741,7 +741,7 @@ impl World {
             .server
             .copy_with(GatedDocuments::new(documents, pause.clone()))
             .await;
-        server.config.features.meta_v2 = attachments;
+        server.config.features.v3_admins_only = !attachments;
         let client = GatedServer::new(server.clone(), pause.clone());
         let mut devices = Vec::new();
         for (n, device) in self.devices.iter().enumerate() {
@@ -2001,15 +2001,15 @@ fn inside(stored: &HashMap<Uuid, Stored>, folder: Uuid) -> Vec<Uuid> {
     inside
 }
 
-/// With creation off on every device, no device writes metadata V2: a server that refuses it
-/// takes every push, and neither it nor any device stores V2.
-fn with_creation_off_no_device_writes_v2_check(case: Case, bytes: &[u8]) -> Result<(), String> {
+/// With creation off on every device, no device writes metadata V3: a server that refuses it
+/// takes every push, and neither it nor any device stores V3.
+fn with_creation_off_no_device_writes_v3_check(case: Case, bytes: &[u8]) -> Result<(), String> {
     block_on(async {
         let world = World::new(case, bytes).await;
         world.take_all(&steps(case, bytes)).await;
         world.settle().await?;
         if let Some((id, _)) = world.stored().await.iter().find(|(_, f)| f.of.is_some()) {
-            return Err(format!("the server stores {id} as V2"));
+            return Err(format!("the server stores {id} as V3"));
         }
         for (i, device) in world.devices.iter().enumerate() {
             let db = device.db.read().await;
@@ -2017,9 +2017,9 @@ fn with_creation_off_no_device_writes_v2_check(case: Case, bytes: &[u8]) -> Resu
                 .chain(db.schema.local_metadata.iter().map(|(_, meta)| meta));
             if let Some(meta) = metas
                 .into_iter()
-                .find(|meta| matches!(meta.timestamped_value.value, Meta::V2 { .. }))
+                .find(|meta| matches!(meta.timestamped_value.value, Meta::V3 { .. }))
             {
-                return Err(format!("device {i} stores {} as V2", meta.id()));
+                return Err(format!("device {i} stores {} as V3", meta.id()));
             }
         }
         Ok(())

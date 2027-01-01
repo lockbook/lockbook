@@ -49,8 +49,8 @@ pub(super) async fn create_v3_document<S: Server>(lb: &lb_rs::Lb<S>) -> Uuid {
     id
 }
 
-fn as_v2(old: &SignedMeta) -> Meta {
-    Meta::V2 {
+fn as_v1(old: &SignedMeta) -> Meta {
+    Meta::V1 {
         id: *old.id(),
         parent: *old.parent(),
         owner: old.owner(),
@@ -61,7 +61,6 @@ fn as_v2(old: &SignedMeta) -> Meta {
         is_deleted: false,
         doc_size: None,
         doc_hmac: None,
-        attachment_of: None,
     }
 }
 
@@ -115,40 +114,40 @@ fn activity(doc: Uuid, accounts: Vec<Owner>) -> ServerMessage {
 }
 
 #[tokio::test]
-async fn v1_and_v2_documents_do_not_publish_activity_cursors_or_changes() {
+async fn v1_documents_do_not_publish_activity_cursors_or_changes() {
     let mut lb = isolated_client().await;
     let root = lb.root().await.unwrap().id;
-    let v1 = lb
+    let old = lb
         .create_file("old.md", &root, FileType::Document)
         .await
         .unwrap()
         .id;
-    let v2 = create_v3_document(&lb).await;
+    let rewritten = create_v3_document(&lb).await;
     lb.config.background_work = true;
     let mut sender = connect(&lb).await;
     let mut observer = connect(&lb).await;
 
-    focus(&mut sender, Some(v2)).await;
-    assert_eq!(next(&mut observer).await, activity(v2, vec![owner(&lb)]));
+    focus(&mut sender, Some(rewritten)).await;
+    assert_eq!(next(&mut observer).await, activity(rewritten, vec![owner(&lb)]));
     let account = lb.get_account().unwrap();
-    let old = lb
+    let before = lb
         .ro_tx()
         .await
         .db()
         .base_metadata
-        .get(&v2)
+        .get(&rewritten)
         .unwrap()
         .clone();
-    let new = as_v2(&old).sign_with(account).unwrap();
-    let updates = vec![FileDiff::edit(old, new)];
+    let new = as_v1(&before).sign_with(account).unwrap();
+    let updates = vec![FileDiff::edit(before, new)];
     Server::upsert_file_metadata_v2(&lb.client, account, UpsertRequestV2 { updates })
         .await
         .unwrap();
     lb.sync().await.unwrap();
-    assert_eq!(next(&mut observer).await, ServerMessage::Revoked { doc: v2 });
-    assert_eq!(next(&mut sender).await, ServerMessage::Revoked { doc: v2 });
+    assert_eq!(next(&mut observer).await, ServerMessage::Revoked { doc: rewritten });
+    assert_eq!(next(&mut sender).await, ServerMessage::Revoked { doc: rewritten });
 
-    for doc in [v1, v2] {
+    for doc in [old, rewritten] {
         assert!(!lb.is_v3(doc).await.unwrap());
         lb.write_document(doc, b"legacy").await.unwrap();
         assert_eq!(lb.read_document(doc).await.unwrap(), b"legacy");
@@ -169,7 +168,7 @@ async fn v1_and_v2_documents_do_not_publish_activity_cursors_or_changes() {
     let v3 = create_v3_document(&lb).await;
     lb.set_active_document(Some(v3)).await.unwrap();
     assert_eq!(next(&mut observer).await, activity(v3, vec![owner(&lb)]));
-    lb.set_active_document(Some(v2)).await.unwrap();
+    lb.set_active_document(Some(rewritten)).await.unwrap();
     assert_eq!(next(&mut observer).await, activity(v3, vec![]));
     assert!(lb.presence().active_doc.is_none());
 }
@@ -195,7 +194,7 @@ async fn replacing_a_v3_document_with_legacy_content_clears_queued_updates() {
         .get(&doc)
         .unwrap()
         .clone();
-    let mut new = as_v2(&old);
+    let mut new = as_v1(&old);
     new.set_hmac_and_size(Some([0; 32]), Some(0));
     let diff = FileDiff::edit(old, new.sign_with(account).unwrap());
     let new_content = EncryptedDocument::new(vec![], vec![]);
