@@ -697,7 +697,9 @@ fn animation(bytes: &Arc<[u8]>) -> ImageResult<Option<(Frames<'static>, Option<u
         LoopCount::Finite(n) => Some(u32::from(n)),
     };
     let reader = Cursor::new(bytes.clone());
-    Ok(match image::guess_format(bytes)? {
+    // no format for a heic, which image-rs only knows through its hooks
+    let Ok(format) = image::guess_format(bytes) else { return Ok(None) };
+    Ok(match format {
         ImageFormat::Gif => Some((GifDecoder::new(reader)?.into_frames(), gif_plays(bytes))),
         ImageFormat::WebP => {
             let decoder = WebPDecoder::new(reader)?;
@@ -809,6 +811,14 @@ pub fn encode_png(color_image: &ColorImage) -> Result<Vec<u8>, String> {
     Ok(png)
 }
 
+/// Lets image-rs decode heics, which it has no decoder for.
+pub fn register_heic_decoder() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        heifer::image_crate::register_image_decoder_hooks();
+    });
+}
+
 /// Decode image bytes into a `DynamicImage` with EXIF orientation applied.
 pub fn decode_with_orientation(image_bytes: &[u8]) -> Result<DynamicImage, String> {
     let reader = image::ImageReader::new(Cursor::new(image_bytes))
@@ -843,7 +853,10 @@ mod tests {
 
     use egui::{Color32, ImageData, RawInput, TextureId};
 
-    use super::{ImageCache, ImageKey, bytes_look_like_svg, rasterize_svg};
+    use super::{
+        Decoded, ImageCache, ImageKey, bytes_look_like_svg, decode, rasterize_svg,
+        register_heic_decoder,
+    };
     use crate::file_cache::FileCache;
     use crate::workspace::WsPersistentStore;
 
@@ -966,6 +979,28 @@ mod tests {
                 assert!(run(due + 20.0).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn heic_decodes() {
+        // red on the left, blue on the right
+        let rgba: Vec<u8> = (0..64 * 32)
+            .flat_map(|i| if i % 64 < 32 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
+            .collect();
+        let heic = heifer::encode_rgba8(64, 32, &rgba, &Default::default()).unwrap();
+        register_heic_decoder();
+
+        let Decoded::Still(image) = decode(heic.clone()).unwrap() else { panic!("animated") };
+        assert_eq!(image.size, [64, 32]);
+        let (left, right) = (image[(8, 16)], image[(56, 16)]);
+        assert!(left.r() > 240 && left.b() < 15, "{left:?}");
+        assert!(right.b() > 240 && right.r() < 15, "{right:?}");
+
+        // the canvas decodes this way
+        assert_eq!(image::load_from_memory(&heic).unwrap().width(), 64);
+
+        assert!(decode(heic[..heic.len() / 2].to_vec()).is_err());
+        assert!(decode(b"not an image".to_vec()).is_err());
     }
 
     /// At ppi>1 the SVG fills the whole upscaled pixmap, not just a

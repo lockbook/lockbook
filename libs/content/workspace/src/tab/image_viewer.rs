@@ -482,10 +482,11 @@ fn transform_rect(rect: Rect, transform: Transform) -> Rect {
     Rect { min: transform_point(rect.min, transform), max: transform_point(rect.max, transform) }
 }
 
-// Derived from the enabled image-rs formats; also exposed to native clients through FFI.
-pub const SUPPORTED_IMAGE_EXTENSIONS: [&str; 16] = [
-    "avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "jpg", "png", "pnm", "qoi",
-    "tga", "tiff", "webp",
+// Derived from the enabled image-rs formats, plus heifer's; also exposed to native clients
+// through FFI.
+pub const SUPPORTED_IMAGE_EXTENSIONS: [&str; 18] = [
+    "avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "heic", "heif", "ico", "jpeg", "jpg", "png",
+    "pnm", "qoi", "tga", "tiff", "webp",
 ];
 
 // a copy of this fn exists in Swift as isSupportedImageFormat()

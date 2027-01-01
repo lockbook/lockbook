@@ -32,7 +32,7 @@ impl Kind {
     /// plus photo formats it can't open yet.
     pub fn of(name: &str) -> Option<Kind> {
         let ext = name.rsplit('.').next().unwrap_or_default().to_lowercase();
-        if matches!(ext.as_str(), "heic" | "heif" | "tif" | "tiff") {
+        if matches!(ext.as_str(), "tif" | "tiff") {
             return Some(Kind::Images);
         }
         match DocType::from_name(name) {
