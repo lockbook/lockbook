@@ -607,15 +607,23 @@ pub trait FilesExt {
     /// The document a link or image in `note` reaches, and how.
     ///
     /// - id link (`lb://uuid`, or the external URL `…/open/uuid`) — any
-    ///   document here; [`Reach::Reader`] outside the note's scope.
+    ///   document here; [`Reach::Reader`] outside the note's scope and its
+    ///   attachments, which everyone with the note has.
     /// - absolute path (`/foo`) — the reader's own root; [`Reach::Reader`]
     ///   when the note is shared.
-    /// - relative path — walked from the note's folder inside the note's
-    ///   scope ([`Self::scope_top`]); failing that, anywhere in the reader's
-    ///   tree as [`Reach::Reader`].
+    /// - relative path, where the first of these to find a document wins:
+    ///   1. the path from the note's folder, within the note's scope
+    ///      ([`Self::scope_top`])
+    ///   2. the note's attachments, whatever the link calls their folder
+    ///      ([`Self::locate_in_attachments`])
+    ///   3. the path from the note's folder, anywhere in the reader's files, as
+    ///      [`Reach::Reader`]
     ///
-    /// A relative path that reaches nothing that way is read against the
-    /// note's attachments folder ([`Self::locate_in_attachments`]).
+    ///   Most links to attachments work as plain paths, by the first rule. The
+    ///   second is for a reader sent only the note, who has the attachments but
+    ///   not at that path, and for links written before the folder was renamed.
+    ///   It comes before the third so that everyone sees the same image, even
+    ///   if a reader has a file of their own at that path.
     ///
     /// A `#heading` fragment rides along without changing what resolves, and
     /// one alone is the note itself. Only documents resolve; folders are
@@ -623,6 +631,7 @@ pub trait FilesExt {
     fn locate_link(&self, url: &str, note: Uuid) -> Option<(Uuid, Reach)> {
         let scope = self.scope_top(note);
         self.locate_link_in(url, note, scope)
+            .or_else(|| Some((self.locate_in_attachments(url, note)?, Reach::Scope)))
             .or_else(|| {
                 let extent = self.tree_root(note);
                 if extent == scope {
@@ -631,18 +640,14 @@ pub trait FilesExt {
                 let (id, _) = self.locate_link_in(url, note, extent)?;
                 Some((id, Reach::Reader))
             })
-            .or_else(|| Some((self.locate_in_attachments(url, note)?, Reach::Scope)))
     }
 
-    /// A relative link in `note` read against its attachments folder F, which
-    /// holds the note's images. F keeps the name it was made with, but the
-    /// note's text can still name another: a second device's folder for the
-    /// note is folded into F, F is numbered where it lands beside a file of
-    /// its name, and a reader can have their own file of F's name beside the
-    /// note. For each segment of the path in order, the rest of the path after
-    /// it is walked from F; the first that reaches a document wins. So
-    /// `plan-attachments/a.png` and `old-name/sub/a.png` both find `a.png` and
-    /// `sub/a.png` in F. The walk never leaves F: a `..` above it fails.
+    /// The document in `note`'s attachments folder that a relative link leads
+    /// to. The name the link has for the folder can be out of date: merging two
+    /// devices' folders or moving the note can change it. So the start of the
+    /// path is dropped, one part at a time, until the rest leads to a document
+    /// in the folder: `plan-attachments/a.png` and `../old-name/a.png` both find
+    /// `a.png`. Never leads out of the folder.
     fn locate_in_attachments(&self, url: &str, note: Uuid) -> Option<Uuid> {
         let folder = self.attachments_folder(note)?;
         let (url, _) = split_fragment(url);
@@ -674,8 +679,11 @@ pub trait FilesExt {
             let file = self.get_by_id(id).filter(|f| f.is_document())?;
             // a note under no share has only one reader
             let unshared = scope == self.root().id;
-            let reach =
-                if unshared || self.in_scope(scope, id) { Reach::Scope } else { Reach::Reader };
+            let attached = |folder| self.in_scope(folder, id);
+            let everyones = unshared
+                || self.in_scope(scope, id)
+                || self.attachments_folder(note).is_some_and(attached);
+            let reach = if everyones { Reach::Scope } else { Reach::Reader };
             return Some((file.id, reach));
         }
 
@@ -1513,7 +1521,7 @@ pub(crate) mod tests {
         let b = at(&c, "/notes/trip-attachments/sub/b.png");
 
         assert_eq!(c.locate_link("plan-attachments/a.png", note), Some((a, Reach::Scope)));
-        assert_eq!(c.locate_link("old-name/sub/b.png", note), Some((b, Reach::Scope)));
+        assert_eq!(c.locate_link("../old-name/sub/b.png", note), Some((b, Reach::Scope)));
         assert_eq!(c.locate_link("./plan-attachments/a.png#top", note), Some((a, Reach::Scope)));
     }
 
@@ -1534,7 +1542,12 @@ pub(crate) mod tests {
     fn reading_a_link_against_the_folder_never_leaves_it() {
         use crate::test_utils::files::at;
         let (c, note) = attached(
-            &["/notes/trip.md", "/notes/secret.md", "/notes/trip-attachments/a.png"],
+            &[
+                "/notes/trip.md",
+                "/notes/secret.md",
+                "/notes/trip-attachments/a.png",
+                "/notes/trip-attachments/sub/b.png",
+            ],
             "/notes/trip.md",
             "/notes/trip-attachments/",
         );
@@ -1553,7 +1566,10 @@ pub(crate) mod tests {
         // bob's tree: alice's note beside the link he accepted it by, and its folder, whose parent
         // is alice's and isn't here, under a name the note's text doesn't use, as after another
         // device's folder was folded into it
-        let mut files = tree("bob", &["/inbox/plan.md", "/inbox/trip-attachments/a.png"]);
+        let mut files = tree(
+            "bob",
+            &["/inbox/plan.md", "/inbox/trip-attachments/a.png", "/inbox/plan-attachments/a.png"],
+        );
         let c = cache(files.clone());
         let (note, folder) = (at(&c, "/inbox/plan.md"), at(&c, "/inbox/trip-attachments/"));
         let a = at(&c, "/inbox/trip-attachments/a.png");
@@ -1572,8 +1588,59 @@ pub(crate) mod tests {
         }
         let c = cache(files).with_attachments([(note, folder)]);
 
+        // not bob's own file at that path, beside where he put the note
         assert_eq!(c.locate_link("plan-attachments/a.png", note), Some((a, Reach::Scope)));
         assert_eq!(c.resolve_link("plan-attachments/a.png", note), Some(ResolvedLink::File(a)));
+    }
+
+    /// Someone sent only a thread adds to its folder, and both follow the same link to what they
+    /// added. Two devices that each made a folder keep every link right, though one folder replaces
+    /// the other.
+    #[test]
+    fn links_to_attachments_lead_to_the_same_file_everywhere() {
+        use crate::test_utils::ws::{other_device, test_lb};
+        let attach = |core: &Lb, thread: Uuid| {
+            let file = core.create_attachment(&thread, "a.png").unwrap();
+            file.expect("the thread gets a folder")
+        };
+        let (owner, friend) = (test_lb().creating_attachments(), test_lb().creating_attachments());
+        let thread = owner.create_at_path("/work/talk.thread").unwrap().id;
+        owner.sync().unwrap();
+        let phone = other_device(&owner).creating_attachments();
+
+        // each before it has heard of the other's folder
+        let mut added = vec![attach(&owner, thread), attach(&phone, thread)];
+        owner.sync().unwrap();
+        phone.sync().unwrap();
+        let name = friend.get_account().unwrap().username.clone();
+        owner.share_file(thread, &name, ShareMode::Write).unwrap();
+        owner.sync().unwrap();
+        friend.sync().unwrap();
+        friend
+            .create_link_at_path("/inbox/talk.thread", thread)
+            .unwrap();
+        added.push(attach(&friend, thread));
+        // a file of their own where the link would lead from where they put the thread
+        let own = format!("/inbox/talk-attachments/{}", added[0].name);
+        friend.create_at_path(&own).unwrap();
+        for core in [&friend, &owner, &phone] {
+            core.sync().unwrap();
+        }
+
+        for core in [&owner, &phone, &friend] {
+            let files = FileCache::new(core).unwrap();
+            for file in &added {
+                // whatever the link calls the folder, as its name can change
+                for folder in ["talk-attachments", "../old"] {
+                    let link = format!("{folder}/{}", file.name);
+                    let found = files.locate_link(&link, thread);
+                    assert_eq!(found, Some((file.id, Reach::Scope)), "{link}");
+                }
+                let found = files.locate_link(&format!("lb://{}", file.id), thread);
+                assert_eq!(found, Some((file.id, Reach::Scope)));
+            }
+            assert_eq!(files.locate_link("talk-attachments/a.png", thread), None);
+        }
     }
 
     #[test]
