@@ -35,6 +35,10 @@ pub trait DocumentService: DocumentStore {
     fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>>;
 
     fn stored_bytes(&self, id: Uuid) -> u64;
+
+    fn logs(&self) -> LbResult<Vec<Uuid>>;
+
+    fn delete_log(&self, id: Uuid) -> LbResult<()>;
 }
 
 /// A store failure as an endpoint's internal error.
@@ -156,5 +160,24 @@ impl DocumentService for OnDiskDocuments {
                 })
         };
         *self.sizes.lock().unwrap().entry(id).or_insert_with(measure)
+    }
+
+    fn logs(&self) -> LbResult<Vec<Uuid>> {
+        let dir = self.config.files.path.join("v3");
+        if !fs::exists(&dir)? {
+            return Ok(vec![]);
+        }
+        let files = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        let id = |file: fs::DirEntry| file.file_name().to_str()?.parse().ok();
+        Ok(files.into_iter().filter_map(id).collect())
+    }
+
+    fn delete_log(&self, id: Uuid) -> LbResult<()> {
+        let dir = self.v3_dir(id);
+        if fs::exists(&dir)? {
+            fs::remove_dir_all(dir)?;
+        }
+        self.sizes.lock().unwrap().remove(&id);
+        Ok(())
     }
 }

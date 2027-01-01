@@ -62,6 +62,7 @@ mod transaction_tests;
 mod tree_composition_tests;
 mod tree_tests;
 mod usage_tests;
+mod v3_delete_tests;
 mod v3_events_tests;
 mod v3_log_tests;
 mod v3_presence_tests;
