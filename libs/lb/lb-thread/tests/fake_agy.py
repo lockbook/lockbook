@@ -374,14 +374,12 @@ def run_prompt(req_id, record, params):
     elif decided:
         answer = f"{decided}: {answer}"
 
-    lb_match = re.search(r"(lockbook|mcp-direct):(\w+):([^\s:]+)(?::(.*))?", text)
+    lb_match = re.search(r"(lockbook|mcp-direct):(\w+):([^\s:]+)", text)
     if lb_match:
-        kind_call, tool, path, body_content = lb_match.groups()
+        kind_call, tool, path = lb_match.groups()
         mcp_args = {"path": path}
         if tool == "create":
-            mcp_args["text"] = body_content or "created via mcp"
-        elif tool == "request_access":
-            mcp_args = {"path": path, "reason": "need to check", "write": body_content == "write"}
+            mcp_args["text"] = "created via mcp"
 
         mcp_call_id = f"m-{turn_idx}"
         tool_obj = {

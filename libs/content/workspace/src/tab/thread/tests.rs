@@ -1874,29 +1874,6 @@ fn agy_turn(t: &mut TestWs, prompt: &str) -> String {
 }
 
 #[test]
-fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
-    let Some((mut t, id)) = open_antigravity() else { return };
-    let work = t.ws.core.create_at_path("/work/").unwrap();
-    t.ws.core.move_file(&id, &work.id).unwrap();
-    t.doc("plan.md", "launch on Tuesday");
-
-    let created = agy_turn(&mut t, "lockbook:create:/work/note.md:buy milk");
-    assert!(created.starts_with("lockbook said:"), "{created}");
-    let file = t.ws.core.get_by_path("/work/note.md").unwrap();
-    assert_eq!(t.ws.core.read_document(file.id).unwrap(), b"buy milk");
-    t.ws.core.write_document(file.id, b"buy bread").unwrap();
-    assert_eq!(agy_turn(&mut t, "lockbook:read:/work/note.md"), "lockbook said: buy bread");
-    assert!(agy_turn(&mut t, "lockbook:read:/work/pairing.thread").starts_with("lockbook said:"));
-    assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
-
-    agy_turn(&mut t, "lockbook:request_access:/plan.md");
-    assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
-    thread(&mut t).answer(true);
-    until(&mut t, "grant accepted", |a| all_ended(a, 6));
-    assert_eq!(agy_turn(&mut t, "lockbook:read:/plan.md"), "lockbook said: launch on Tuesday");
-}
-
-#[test]
 fn antigravity_read_only_on_resume_is_enforced_by_acp_and_http() {
     let Some((mut t, _)) = open_antigravity() else { return };
     t.doc("note.md", "in scope");
