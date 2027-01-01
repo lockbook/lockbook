@@ -151,16 +151,18 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
     /// For each note of mine that someone else can write, if it has no attachments folder, make one
     async fn create_shared_attachments(&self) -> LbResult<()> {
-        if !self.attachments_folders {
-            return Ok(());
-        }
         let me = Owner(self.keychain.get_pk()?);
         let mut tx = self.begin_tx().await;
         let db = tx.db();
         let mut tree = (&db.base_metadata)
             .to_staged(&mut db.local_metadata)
             .to_lazy();
-        let mut ids = tree.ids();
+        let mut ids = Vec::new();
+        for id in tree.ids() {
+            if self.keeps_attachments(tree.find(&id)?) {
+                ids.push(id);
+            }
+        }
         ids.sort();
         let mut created = false;
         for id in ids {

@@ -96,6 +96,12 @@ impl Lb {
         &self.lb
     }
 
+    /// This core with [`crate::Lb::attachments_folders`] on, for tests, before anything uses it.
+    pub fn creating_attachments(mut self) -> Self {
+        self.lb.attachments_folders = true;
+        self
+    }
+
     /// Apply other processes' commits before reading from a core without background work.
     pub fn refresh(&self) {
         self.block_on(async { self.lb.begin_tx().await.end() });
@@ -215,6 +221,10 @@ impl Lb {
 
     pub fn get_attachments_folder(&self, document: &Uuid) -> LbResult<Option<File>> {
         self.block_on(self.lb.get_attachments_folder(document))
+    }
+
+    pub fn create_attachment(&self, document: &Uuid, name: &str) -> LbResult<Option<File>> {
+        self.block_on(self.lb.create_attachment(document, name))
     }
 
     pub fn delete_file(&self, id: &Uuid) -> LbResult<()> {

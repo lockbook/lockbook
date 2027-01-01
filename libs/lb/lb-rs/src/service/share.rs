@@ -128,7 +128,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         tree.add_share(id, sharee, mode, &self.keychain)?;
         let me = Owner(self.keychain.get_pk()?);
-        if self.attachments_folders && tree.wants_attachments(&id, me)? {
+        if self.keeps_attachments(tree.find(&id)?) && tree.wants_attachments(&id, me)? {
             tree.create_attachments(self.entropy.id(), self.entropy.key(), &id, &self.keychain)?;
         }
 

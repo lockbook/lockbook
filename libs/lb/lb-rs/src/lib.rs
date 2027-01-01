@@ -45,9 +45,8 @@ pub struct Lb<S = Network, D = AsyncDocs> {
     pub events: EventSubs,
     pub status: StatusUpdater,
     pub syncer: Syncer,
-    /// No device creates attachments folders yet: only tests turn this on, before using the device.
-    /// It gates creating them and nothing else. Any device reads, merges, moves, renames, deletes
-    /// and shares them.
+    /// Gives attachments folders to documents that aren't V3 too. Only tests turn this on, before
+    /// using the device.
     pub attachments_folders: bool,
     pub(crate) live: Arc<service::presence::Live>,
     pub(crate) thread_cache: Arc<service::thread::ThreadCache>,
