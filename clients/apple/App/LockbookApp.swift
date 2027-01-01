@@ -125,9 +125,28 @@ struct LockbookApp: App {
                 SettingsView()
                     .environment(billingState)
             }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    SettingsCommand()
+                }
+            }
         #endif
     }
 }
+
+#if os(macOS)
+    private struct SettingsCommand: View {
+        @Environment(\.openSettings) private var openSettings
+
+        var body: some View {
+            Button("Settings…") {
+                openSettings()
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(!AppState.shared.isLoggedIn)
+        }
+    }
+#endif
 
 extension Notification.Name {
     static let createNewFile = Notification.Name("createNewFile")
