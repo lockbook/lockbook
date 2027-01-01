@@ -223,7 +223,7 @@ mod tests {
                 service_tier: None,
                 from: None,
             });
-            let item = Item::Said { text: answer.into(), model: "m".into() };
+            let item = Item::said(answer, "m");
             push(Body::Item { turn, agent: None, item });
         }
         let text = thread_text(&thread);

@@ -591,7 +591,7 @@ impl Import {
                 Some("text") => text("text")
                     .map(str::trim)
                     .filter(|said| !said.is_empty())
-                    .map(|said| Item::Said { text: said.to_string(), model: model.to_string() }),
+                    .map(|said| Item::said(said, model)),
                 Some("tool_use") => self.call(block),
                 _ => None,
             };
@@ -957,7 +957,7 @@ mod tests {
                 ]),
             ),
         );
-        let said = Item::Said { text: "I'll look.".into(), model: "claude-haiku-5-5".into() };
+        let said = Item::said("I'll look.", "claude-haiku-5-5");
         let call = Item::call("t1", "Read", "src/lib.rs");
         assert_eq!(
             read,

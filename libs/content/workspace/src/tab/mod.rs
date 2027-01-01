@@ -1447,7 +1447,7 @@ impl ExtendedInput for egui::Context {
     }
 }
 
-pub const MAX_ATTACHMENT_SIZE_BYTES: usize = 25 * 1024 * 1024;
+pub use lb_rs::service::file::MAX_ATTACHMENT_SIZE_BYTES;
 
 // todo: use background thread
 // todo: refresh file tree view

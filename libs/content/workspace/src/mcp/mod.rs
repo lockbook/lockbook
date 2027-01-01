@@ -260,6 +260,13 @@ impl Mcp {
             "\n\nTo link a file on this computer, use its full `file:///` address, with spaces \
              written as `%20`. A link starting with `/` is a Lockbook path.",
         );
+        if self.thread.is_some() {
+            out.push_str(
+                " To show an image from this computer in a reply, embed it by that address: \
+                 `![what it shows](file:///…)`. Lockbook saves a copy with the thread, so it still \
+                 shows on other devices and once the file is gone.",
+            );
+        }
         for (path, text) in self.tools.instructions() {
             out.push_str(&format!("\n\n{path}:\n{text}"));
         }

@@ -2481,7 +2481,7 @@ impl Turn<'_> {
             let mut toggled = None;
             for step in &view.steps {
                 match step {
-                    Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
+                    Step::Thought(text) | Step::Said { text, .. } | Step::Note(text) => {
                         prose(ui, text, &mut y)
                     }
                     Step::Tool(tool) => {

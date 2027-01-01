@@ -5,14 +5,14 @@ use crate::harness::{
 };
 use crate::session::{Command, Lease, lost};
 use crate::{
-    Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, embeds, push,
-    push_lines, read, sync,
+    Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, push, push_lines,
+    read, sync,
 };
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
-use lb_rs::model::thread::{Body, Item, Origin, Outcome, TaskKind, TaskStatus};
+use lb_rs::model::thread::{Body, Item, Origin, Outcome, SavedLink, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
@@ -439,11 +439,20 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return self.end(turn, Outcome::Failed, Some(why)).await;
         }
 
+        let mut pictures = self.pictures(&prompt).await;
         let told = match &self.seed {
-            Some(seed) if fresh => format!("{seed}\n\n{prompt}"),
+            Some(seed) if fresh => {
+                // One turn at a time: command output in the seed is cut short, which can leave a
+                // code block open, and embeds in every later turn would be read as code.
+                let mut earlier = Vec::new();
+                for turn in seed.split("\n## ") {
+                    earlier.extend(self.pictures(turn).await);
+                }
+                pictures.splice(0..0, earlier);
+                format!("{seed}\n\n{prompt}")
+            }
             _ => prompt,
         };
-        let pictures = self.pictures(&told).await;
         if let Some((to, rewound)) = rewound {
             let rewind = Body::Rewind { turn: to };
             if let Some(Running::Codex(codex)) = &mut self.running {
@@ -504,8 +513,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn pictures(&self, prompt: &str) -> Vec<Picture> {
         let mut found = Vec::new();
-        for link in embeds(prompt) {
-            if let Some(picture) = self.picture(link).await {
+        let links = self.opts.serve.iter().flat_map(|s| s.embeds(prompt));
+        for link in links {
+            if let Some(picture) = self.picture(&link).await {
                 found.push(picture);
             }
         }
@@ -870,6 +880,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         self.write(Body::Item { turn, agent: None, item }).await
     }
 
+    /// Saves a file in the thread's attachments folder and returns a link to it. None if the thread
+    /// can't have a folder, as only V3 threads do.
+    async fn attach(&self, bytes: &[u8], name: &str) -> Option<String> {
+        let file = self.lb.create_attachment(&self.thread, name).await.ok()??;
+        self.lb.write_document(file.id, bytes).await.ok()?;
+        let folder = self.lb.get_file_by_id(file.parent).await.ok()?.name;
+        let link = [folder, file.name].map(|part| urlencoding::encode(&part).into_owned());
+        Some(link.join("/"))
+    }
+
     /// Saves an image for the thread and returns a link to it. It goes in the thread's attachments
     /// folder, or in `imports` beside the thread if it can't have one.
     async fn kept(&self, bytes: &[u8], extension: &str) -> Option<String> {
@@ -878,12 +898,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             .ok()?
             .as_millis();
         let name = format!("thread_image_{at}.{extension}");
-        let attachment = self.lb.create_attachment(&self.thread, &name).await.ok()?;
-        if let Some(file) = attachment {
-            self.lb.write_document(file.id, bytes).await.ok()?;
-            let folder = self.lb.get_file_by_id(file.parent).await.ok()?.name;
-            let link = [folder, file.name].map(|part| urlencoding::encode(&part).into_owned());
-            return Some(link.join("/"));
+        if let Some(link) = self.attach(bytes, &name).await {
+            return Some(link);
         }
 
         let beside = self.lb.get_file_by_id(self.thread).await.ok()?.parent;
@@ -905,6 +921,36 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let file = file.await.ok()?;
         self.lb.write_document(file.id, bytes).await.ok()?;
         Some(format!("imports/{name}"))
+    }
+
+    /// Saves a copy of each file on this computer that a message embeds, then writes the message.
+    /// The link alone only works here, and only for as long as the file stays as it is. With a
+    /// copy, the message shows the same thing:
+    /// - on the user's other devices, and for everyone the thread is shared with
+    /// - while this computer is off or offline
+    /// - after the file is moved, deleted or written over, as agents often do with a new version
+    ///
+    /// The text isn't changed, so the thread still says what the agent said. Which copy belongs to
+    /// which link is written with it.
+    async fn write_message(
+        &mut self, turn: Uuid, text: String, model: String,
+    ) -> Result<(), Error> {
+        let mut saved_links: Vec<SavedLink> = Vec::new();
+        if let Some(serve) = &self.opts.serve {
+            for original_link in serve.embeds(&text) {
+                if saved_links
+                    .iter()
+                    .any(|saved| saved.original_link == original_link)
+                {
+                    continue;
+                }
+                let Some((name, bytes)) = serve.local_embed(&original_link) else { continue };
+                let Some(saved_link) = self.attach(&bytes, &name).await else { continue };
+                saved_links.push(SavedLink { original_link, saved_link });
+            }
+        }
+        let item = Item::Said { text, model, saved_links };
+        self.write(Body::Item { turn, agent: None, item }).await
     }
 
     async fn began(&mut self, session: String, cwd: String) -> Result<(), Error> {
@@ -991,10 +1037,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             if let Item::Call { call, .. } | Item::Subagent { agent: call, .. } = &item {
                 self.owners.insert(call.clone(), turn);
             }
-            if agent.is_none() && matches!(item, Item::Said { .. }) {
-                self.answered = Some(turn);
+            match (agent, item) {
+                (None, Item::Said { text, model, .. }) => {
+                    self.answered = Some(turn);
+                    self.write_message(turn, text, model).await?;
+                }
+                (agent, item) => self.write(Body::Item { turn, agent, item }).await?,
             }
-            self.write(Body::Item { turn, agent, item }).await?;
         }
         Ok(())
     }
@@ -1049,8 +1098,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if let (Outcome::Done, Some(text), false) =
             (outcome, &turned.text, self.answered == Some(turn))
         {
-            let item = Item::Said { text: text.trim().to_string(), model: String::new() };
-            self.write(Body::Item { turn, agent: None, item }).await?;
+            self.write_message(turn, text.trim().to_string(), String::new())
+                .await?;
         }
         self.end(turn, outcome, detail.clone()).await?;
         for message in turned.messages {

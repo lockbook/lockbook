@@ -19,4 +19,21 @@ impl Serving for Link {
     fn follow(&self, link: &str) -> Option<Uuid> {
         (link == self.0).then_some(self.1)
     }
+
+    fn embeds(&self, text: &str) -> Vec<String> {
+        embeds(text)
+    }
+
+    fn local_embed(&self, link: &str) -> Option<(String, Vec<u8>)> {
+        let path = link.strip_prefix("file://")?.replace("%20", " ");
+        let name = path.rsplit('/').next()?.to_string();
+        Some((name, std::fs::read(path).ok()?))
+    }
+}
+
+/// Every embed in `text`, which has no code blocks or titles to tell apart from one.
+pub fn embeds(text: &str) -> Vec<String> {
+    let ends = text.split("](").skip(1);
+    ends.filter_map(|end| Some(end.split_once(')')?.0.into()))
+        .collect()
 }

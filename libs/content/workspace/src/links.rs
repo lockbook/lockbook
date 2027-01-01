@@ -83,6 +83,18 @@ pub fn read_note(md: &str) -> NoteText {
     NoteText { headings, links, properties }
 }
 
+/// The links `md` embeds, in order. An embed in a code block doesn't count.
+pub fn embeds(md: &str) -> Vec<String> {
+    let arena = Arena::new();
+    let root = comrak::parse_document(&arena, md, &MdRender::comrak_options());
+    root.descendants()
+        .filter_map(|node| match &node.data.borrow().value {
+            NodeValue::Image(link) => Some(link.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The properties of a front matter block, as the grid reads them.
 pub fn properties_in(block: &str) -> Vec<(String, Vec<String>)> {
     use crate::front_matter::{Quotes, RowKind, Value, parse, unquote};
@@ -270,6 +282,16 @@ fn ceil_char(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embeds_in_code_or_math_do_not_count() {
+        let md = "![a](file:///w/a%20b.png \"title\") [![b](<w/c d.png>)](https://example.com)\n\n\
+                  | a |\n|---|\n| ![c][c] |\n\n\
+                  `![no](no.png)` $![no](no.png)$ [no](no.png)\n\n\
+                  ```\n![no](no.png)\n```\n\n\
+                  [c]: c.png\n";
+        assert_eq!(embeds(md), ["file:///w/a%20b.png", "w/c d.png", "c.png"]);
+    }
 
     fn dests(md: &str) -> Vec<(LinkKind, String)> {
         read_note(md)

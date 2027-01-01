@@ -2,14 +2,20 @@
 //! file manager; it is never opened or run.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
 use egui::{Context, Id};
+use image::ImageReader;
+use lb_rs::service::file::MAX_ATTACHMENT_SIZE_BYTES;
 use regex::Regex;
+use resvg::usvg::roxmltree::{Document, ParsingOptions};
 use urlencoding::decode;
 
 use crate::resolvers::LinkState;
+use crate::tab::image_viewer::is_supported_image_fmt;
 use crate::tab::{ExtendedOutput as _, LinkSheet};
 
 const HAS_FILE_MANAGER: bool =
@@ -232,6 +238,34 @@ fn find(path: &LocalPath) -> Option<PathBuf> {
         .find(|file| file.symlink_metadata().is_ok())
 }
 
+/// The name and contents of the file on this computer that `url` leads to, if it can be shown as an
+/// embed: an image, for now. What it is comes from its contents, so a message can't have a private
+/// key saved by embedding it as an image, whatever the file is called.
+pub fn local_embed(url: &str) -> Option<(String, Vec<u8>)> {
+    let file = find(&local_path(url)?)?;
+    if fs::metadata(&file).ok()?.len() > MAX_ATTACHMENT_SIZE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(&file).ok()?;
+    let extension = image_extension(&bytes)?;
+    let name = file.file_stem()?.to_string_lossy();
+    Some((format!("{name}.{extension}"), bytes))
+}
+
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    let reader = ImageReader::new(Cursor::new(bytes));
+    let reader = reader.with_guessed_format().ok()?;
+    if let Some(format) = reader.format() {
+        // the first bytes of other files can look like an image's
+        reader.into_dimensions().ok()?;
+        let extension = *format.extensions_str().first()?;
+        return is_supported_image_fmt(extension).then_some(extension);
+    }
+    let options = ParsingOptions { allow_dtd: true, ..Default::default() };
+    let svg = Document::parse_with_options(std::str::from_utf8(bytes).ok()?, options).ok()?;
+    (svg.root_element().tag_name().name() == "svg").then_some("svg")
+}
+
 /// The names to look for `path` under. On Windows one without a drive can be on
 /// another computer. A second `:` there asks for a hidden part of the file or
 /// the disk, and some of those have damaged disks just by being looked for; a
@@ -379,6 +413,29 @@ mod tests {
             let path = local_path(url).unwrap();
             assert_eq!(names(&path, true).collect::<Vec<_>>(), looked_for, "{url}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_an_image_can_be_embedded() {
+        let dir = std::env::temp_dir().join(lb_rs::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let png = crate::widgets::image_cache::encode_png(&egui::ColorImage::example()).unwrap();
+        for (name, contents, embedded) in [
+            ("a b.png", png.as_slice(), Some("a b.png")),
+            ("photo.jpg", &png, Some("photo.png")),
+            ("plot", b"<?xml version=\"1.0\"?><!DOCTYPE svg><svg></svg>", Some("plot.svg")),
+            ("page.svg", b"<html><svg></svg></html>", None),
+            ("settings.svg", b"<?xml version=\"1.0\"?><plist></plist>", None),
+            ("key.png", b"-----BEGIN PRIVATE KEY-----", None),
+            ("notes.bmp", b"BM is how this note starts", None),
+        ] {
+            fs::write(dir.join(name), contents).unwrap();
+            let link = format!("file://{}/{}", dir.display(), name.replace(' ', "%20"));
+            let found = local_embed(&link).map(|(name, _)| name);
+            assert_eq!(found.as_deref(), embedded, "{name}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The path as written wins, and no file stands in for another.

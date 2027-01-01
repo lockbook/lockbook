@@ -39,7 +39,7 @@ fn task(turn: Uuid, call: &str, runs: TaskKind, title: &str, status: TaskStatus)
 }
 
 fn said(text: &str) -> Item {
-    Item::Said { text: text.into(), model: "claude-sonnet-5-5".into() }
+    Item::said(text, "claude-sonnet-5-5")
 }
 
 fn call(id: &str, name: &str, title: &str) -> Item {
@@ -349,6 +349,49 @@ fn a_picture_a_call_returns_shows_under_the_call() {
     });
     let rect = drawn(thread(&mut t)).unwrap();
     assert!(rect.height() <= SHOT_IMAGE, "{rect:?}");
+}
+
+/// The file the reply embeds isn't on this device, and its copy is. The reply comes while the turn
+/// is already shown.
+#[test]
+fn an_image_an_answer_embeds_loads_from_its_copy() {
+    use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
+    use crate::widgets::image_cache::encode_png as png;
+    use lb_rs::model::file_metadata::FileType;
+    use lb_rs::model::thread::SavedLink;
+
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(0, "travis", ask(turn, "plot it")));
+    let Some((mut t, _)) = open(&lines) else { return };
+    let root = t.ws.core.get_root().unwrap().id;
+    let imports =
+        t.ws.create_file_at(root, "imports", FileType::Folder, false)
+            .unwrap();
+    let plot =
+        t.ws.create_file_at(imports.id, "plot.png", FileType::Document, false)
+            .unwrap();
+    let image = egui::ColorImage::filled([200, 100], egui::Color32::RED);
+    t.ws.core
+        .write_document(plot.id, &png(&image).unwrap())
+        .unwrap();
+    let original_link = "file:///gone/plot.png".to_string();
+    let reply = Item::Said {
+        text: format!("![plot]({original_link})"),
+        model: "m".into(),
+        saved_links: vec![SavedLink { original_link, saved_link: "imports/plot.png".into() }],
+    };
+    let reply = line(0, "travis", Body::Item { turn, agent: None, item: reply });
+    let end = line(0, "travis", Body::End { turn, outcome: Outcome::Done, detail: None });
+    thread(&mut t).take(vec![reply, end]);
+
+    until(&mut t, "the image shows in its own shape", |thread| {
+        let fragments = thread.rows[0].answer.renderer.fragments.iter();
+        let mut embeds = fragments.filter(|f| matches!(f.content, FragmentContent::Embed { .. }));
+        embeds
+            .next()
+            .is_some_and(|f| (f.rect.width() / f.rect.height() - 2.0).abs() < 0.05)
+    });
 }
 
 #[test]

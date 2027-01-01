@@ -87,7 +87,7 @@ async fn a_first_message_begins_a_session_and_the_next_resumes_it() {
             &Item::Thought { text: "hm".into() },
             &Item::call("toolu_1", "Bash", "ls"),
             &Item::Result { call: "toolu_1".into(), ok: true, detail: command },
-            &Item::Said { text: "heard 0 earlier: hello".into(), model: "claude-fake-1".into() },
+            &Item::said("heard 0 earlier: hello", "claude-fake-1"),
         ]
     );
 
@@ -167,11 +167,8 @@ async fn a_message_fork_includes_only_context_through_the_selected_line() {
     };
     let turn = Uuid::new_v4();
     let prompt = start(turn, "First prompt");
-    let reply = me.line(Body::Item {
-        turn,
-        agent: None,
-        item: Item::Said { text: "First response".into(), model: "fake".into() },
-    });
+    let reply =
+        me.line(Body::Item { turn, agent: None, item: Item::said("First response", "fake") });
     let end = me.line(Body::End { turn, outcome: Outcome::Done, detail: None });
     let (prompt_id, end_id) = (prompt.id, end.id);
     let mut source = Buffer::default();
@@ -805,14 +802,7 @@ async fn an_agent_left_running_reports_into_the_turn_that_began_it() {
                     prompt: "Look around.".into()
                 }
             ),
-            (
-                first,
-                Some("toolu_1a"),
-                &Item::Said {
-                    text: "the report on look around".into(),
-                    model: "claude-fake-1".into()
-                }
-            ),
+            (first, Some("toolu_1a"), &Item::said("the report on look around", "claude-fake-1")),
             (first, None, &Item::Result { call: "toolu_1a".into(), ok: true, detail: report }),
         ]
     );
@@ -965,6 +955,14 @@ impl Serving for Away {
     }
 
     fn follow(&self, _link: &str) -> Option<Uuid> {
+        None
+    }
+
+    fn embeds(&self, text: &str) -> Vec<String> {
+        links::embeds(text)
+    }
+
+    fn local_embed(&self, _link: &str) -> Option<(String, Vec<u8>)> {
         None
     }
 

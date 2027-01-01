@@ -458,7 +458,7 @@ mod tests {
         push("u", Body::Fork { thread: Uuid::new_v4(), through: None, seed: "before".into() });
         push("u", start(gone, "set aside"));
         push("u", Body::Delivered { turn: gone });
-        push("u", item(gone, Item::Said { text: "never mind".into(), model: "m".into() }));
+        push("u", item(gone, Item::said("never mind", "m")));
         push("u", Body::Rewind { turn: gone });
         push("u", start(first, "look"));
         push("u", Body::Delivered { turn: first });
@@ -469,7 +469,7 @@ mod tests {
         push("b", Body::Delivered { turn: theirs });
         push("u", item(first, result("c1", "A")));
         push("u", item(first, Item::call("c2", "list", "/")));
-        push("u", item(first, Item::Said { text: "done".into(), model: "m".into() }));
+        push("u", item(first, Item::said("done", "m")));
         push("u", Body::End { turn: first, outcome: Outcome::Done, detail: None });
 
         let read = What::Did {

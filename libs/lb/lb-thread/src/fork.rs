@@ -7,7 +7,7 @@ use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
-use lb_rs::model::thread::{Body, Buffer, Detail, Item, Outcome};
+use lb_rs::model::thread::{Body, Buffer, Detail, Item, Outcome, SavedLink};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -111,7 +111,14 @@ pub fn seed(buffer: &Buffer) -> String {
                 continue;
             }
             match item {
-                Item::Said { text, .. } => block.push_str(&format!("\n{text}\n")),
+                Item::Said { text, saved_links, .. } => {
+                    block.push_str(&format!("\n{text}\n"));
+                    for SavedLink { original_link, saved_link } in saved_links {
+                        block.push_str(&format!(
+                            "\n(`{original_link}` is saved in Lockbook at `{saved_link}`.)\n"
+                        ));
+                    }
+                }
                 Item::Subagent { agent, title, .. } => {
                     subagents.insert(agent, title);
                 }
@@ -226,7 +233,7 @@ mod tests {
     }
 
     fn said(text: &str) -> Item {
-        Item::Said { text: text.into(), model: "m".into() }
+        Item::said(text, "m")
     }
 
     #[test]
@@ -264,7 +271,14 @@ mod tests {
             ),
             Item::Subagent { agent: "4".into(), title: "Check Android".into(), prompt: "p".into() },
             result("4", true, Detail::Text { text: "Android is fine.".into(), clipped: false }),
-            said("Fixed the race."),
+            Item::Said {
+                text: "Fixed the race. ![times](file:///work/times.png)".into(),
+                model: "m".into(),
+                saved_links: vec![SavedLink {
+                    original_link: "file:///work/times.png".into(),
+                    saved_link: "repo-attachments/times.png".into(),
+                }],
+            },
         ];
         turn(&mut buffer, "Fix the race.", items, Some(Outcome::Done));
         turn(&mut buffer, "And the test?", vec![said("Writing it")], None);
@@ -276,7 +290,10 @@ mod tests {
         assert!(seed.contains("Ran `cargo test` (it failed):\n1 failed\n"));
         assert!(seed.contains("Changed src/lib.rs (+4 −1)"));
         assert!(seed.contains("A subagent (Check Android) reported:\nAndroid is fine."));
-        assert!(seed.contains("\nFixed the race.\n"));
+        assert!(seed.contains(
+            "\nFixed the race. ![times](file:///work/times.png)\n\n\
+             (`file:///work/times.png` is saved in Lockbook at `repo-attachments/times.png`.)\n"
+        ));
         assert!(seed.contains("And the test?\n\nWriting it\n\n(This turn never finished.)"));
         // what it thought, what it only read, and the patch itself stay behind
         assert!(!seed.contains("private musing") && !seed.contains("Read"));
