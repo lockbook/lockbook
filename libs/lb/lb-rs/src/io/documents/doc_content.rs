@@ -13,7 +13,7 @@ use crate::io::server::Server;
 use crate::model::clock::get_time;
 use crate::model::crypto::{AESKey, DecryptedDocument, ECSigned};
 use crate::model::doc_entry::{
-    Change, DocEntry, check, from_last_snapshot, head, latest, new_chunks, stored_bytes,
+    Change, DocEntry, check, from_last_snapshot, head, latest, snapshot_total,
 };
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
@@ -96,10 +96,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let (hmac, chunks) = rayon::join(|| document_hmac(key, content), chunks);
             let version = self.sign_version(latest(&doc.base), hmac?)?;
             let chunks = chunks?;
-            let mut total = stored_bytes(&doc.base)?;
-            for hmac in new_chunks(&doc.base, &chunks) {
-                total += chunk_bytes(&doc.dir, &hmac)?;
-            }
+            let total = snapshot_total(&doc.base, &chunks, |hmac| chunk_bytes(&doc.dir, hmac))?;
             let change = Change::Snapshot { chunks, total };
             DocEntry { seq: head(&doc.base) + 1, version, change }
         } else {

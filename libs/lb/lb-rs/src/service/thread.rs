@@ -21,13 +21,13 @@ use crate::model::signed_meta::SignedMeta;
 use crate::model::thread::{Buffer, Line};
 use crate::model::tree_like::TreeLike;
 use crate::model::{pubkey, symkey};
-use crate::service::documents_v3::LastEdits;
+use crate::service::documents_v3::LogSummaries;
 use crate::service::keychain::Keychain;
 
 #[derive(Default)]
 pub(crate) struct ThreadCache {
     signatures: Signatures,
-    pub(crate) last_edits: LastEdits,
+    pub(crate) log_summaries: LogSummaries,
 }
 
 #[derive(Default)]

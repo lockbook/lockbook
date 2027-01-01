@@ -80,6 +80,34 @@ pub fn new_chunks(entries: &[DocEntry], chunks: &[Chunk]) -> HashSet<DocumentHma
     chunks.filter(|hmac| !held.contains(hmac)).collect()
 }
 
+pub fn snapshot_total(
+    entries: &[DocEntry], chunks: &[Chunk], chunk_bytes: impl Fn(&DocumentHmac) -> LbResult<u64>,
+) -> LbResult<u64> {
+    let mut total = stored_bytes(entries)?;
+    for hmac in new_chunks(entries, chunks) {
+        total += chunk_bytes(&hmac)?;
+    }
+    Ok(total)
+}
+
+pub fn totals_match(
+    state: &[DocEntry], entries: &[DocEntry], chunk_bytes: impl Fn(&DocumentHmac) -> LbResult<u64>,
+) -> LbResult<bool> {
+    if !entries.iter().any(DocEntry::is_snapshot) {
+        return Ok(true);
+    }
+    let mut log = from_last_snapshot(state).to_vec();
+    for entry in entries {
+        if let Change::Snapshot { chunks, total } = &entry.change {
+            if *total != snapshot_total(&log, chunks, &chunk_bytes)? {
+                return Ok(false);
+            }
+        }
+        append(&mut log, entry.clone());
+    }
+    Ok(true)
+}
+
 pub fn append(entries: &mut Vec<DocEntry>, entry: DocEntry) {
     if entry.is_snapshot() {
         entries.clear();

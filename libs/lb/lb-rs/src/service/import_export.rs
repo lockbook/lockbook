@@ -326,7 +326,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let stored_bytes = stored_size(key, &data)?;
         Ok(match existing {
             Some(f) => {
-                let added_bytes = stored_bytes.saturating_sub(held(&f));
+                let replaced = if self.is_v3(f.id).await? { 0 } else { held(&f) };
+                let added_bytes = stored_bytes.saturating_sub(replaced);
                 (
                     EntryType::Document { disk_bytes, stored_bytes, added_bytes },
                     Action::Replace(f.id),

@@ -1,11 +1,19 @@
+use super::v3_presence_tests::create_v3_document;
 use lb_rs::io::docs::DocumentStore;
+use lb_rs::io::documents::doc_log::DocLog;
+use lb_rs::io::network::ApiError;
 use lb_rs::io::server::Server;
-use lb_rs::model::api::{FREE_TIER_USAGE_SIZE, GetUsageRequest, GetUsageResponse, METADATA_FEE};
+use lb_rs::model::api::{
+    DocLogError, FREE_TIER_USAGE_SIZE, GetUsageRequest, GetUsageResponse, METADATA_FEE,
+    PushDocRequest,
+};
+use lb_rs::model::doc_entry::Change;
 use lb_rs::model::errors::LbErrKind;
 use lb_rs::model::file::ShareMode;
 use lb_rs::model::file_like::FileLike;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::file_metadata::FileType::Folder;
+use std::path::Path;
 use std::time::Duration;
 use test_utils::*;
 use uuid::Uuid;
@@ -553,4 +561,116 @@ async fn status_follows_local_changes() {
     }
     assert_eq!(status.usage.local, expected.local);
     assert_eq!(status.usage.added, expected.added);
+}
+
+async fn edit_v3(core: &Lb, id: Uuid, content: &[u8], snapshot: bool) {
+    if snapshot {
+        core.write_snapshot_v3(id, content.to_vec()).await.unwrap();
+    } else {
+        let (hmac, _) = core.read_doc_v3(id).await.unwrap();
+        core.safe_write_diff(id, hmac, content, None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v3_usage_matches_the_server_and_other_devices() {
+    let core = test_core_with_account().await;
+    let other = test_core_from(&core).await;
+    let id = create_v3_document(&core).await;
+
+    let mut content = vec![];
+    for snapshot in [false, false, true, false, true, true, false] {
+        content.extend_from_slice(random_name().as_bytes());
+        let before = core.get_usage().await.unwrap();
+        edit_v3(&core, id, &content, snapshot).await;
+
+        let unpushed = core.get_usage().await.unwrap();
+        assert_eq!(unpushed.synced, before.synced);
+        assert!(unpushed.added.exact > 0);
+
+        core.sync().await.unwrap();
+        let pushed = core.get_usage().await.unwrap();
+        assert_eq!(pushed.synced, unpushed.local);
+        assert_eq!(pushed.added.exact, 0);
+        assert_synced_matches_server(&core).await;
+
+        other.sync().await.unwrap();
+        assert_synced_matches_server(&other).await;
+        assert_eq!(other.get_usage().await.unwrap().synced, pushed.synced);
+    }
+
+    let entries = core.get_usage_breakdown().await.unwrap();
+    let entry = entries.iter().find(|entry| entry.id == id).unwrap();
+    assert!(entry.synced > METADATA_FEE + content.len() as u64);
+    assert_eq!(core.get_file_by_id(id).await.unwrap().size_bytes, entry.local);
+
+    core.delete(&id).await.unwrap();
+    assert_eq!(core.get_usage().await.unwrap().freed.exact, entry.synced);
+    core.sync().await.unwrap();
+    assert_synced_matches_server(&core).await;
+}
+
+#[tokio::test]
+async fn v3_usage_follows_a_merge() {
+    let core = test_core_with_account().await;
+    let other = test_core_from(&core).await;
+    let id = create_v3_document(&core).await;
+    edit_v3(&core, id, b"one\n\ntwo\n", true).await;
+    core.sync().await.unwrap();
+    other.sync().await.unwrap();
+
+    edit_v3(&core, id, b"one, from here\n\ntwo\n", false).await;
+    core.sync().await.unwrap();
+    edit_v3(&other, id, b"one\n\ntwo, from there\n", true).await;
+    other.sync().await.unwrap();
+    core.sync().await.unwrap();
+
+    assert_synced_matches_server(&core).await;
+    assert_synced_matches_server(&other).await;
+    assert_eq!(other.get_usage().await.unwrap().added.exact, 0);
+}
+
+#[tokio::test]
+async fn v3_usage_belongs_to_the_owner() {
+    let owner = test_core_with_account().await;
+    let sharee = test_core_with_account().await;
+    let id = create_v3_document(&owner).await;
+    let name = sharee.get_account().unwrap().username.clone();
+    owner.share_file(id, &name, ShareMode::Write).await.unwrap();
+    owner.sync().await.unwrap();
+    sharee.sync().await.unwrap();
+    let before = sharee.get_usage().await.unwrap();
+
+    edit_v3(&sharee, id, b"written by the sharee", true).await;
+    sharee.sync_doc_v3(id).await.unwrap();
+    owner.sync().await.unwrap();
+
+    assert_eq!(sharee.get_usage().await.unwrap().synced, before.synced);
+    assert_synced_matches_server(&owner).await;
+    assert_synced_matches_server(&sharee).await;
+    let entries = owner.get_usage_breakdown().await.unwrap();
+    let entry = entries.iter().find(|entry| entry.id == id).unwrap();
+    assert!(entry.synced > METADATA_FEE);
+}
+
+#[tokio::test]
+async fn the_server_rejects_a_snapshot_with_the_wrong_total() {
+    let core = test_core_with_account().await;
+    let id = create_v3_document(&core).await;
+    edit_v3(&core, id, b"", true).await;
+
+    let dir = Path::new(&core.config.writeable_path)
+        .join("documents_v3")
+        .join(id.to_string());
+    let entries = DocLog::init(dir, Default::default(), false).unwrap().local;
+    let mut wrong = entries.clone();
+    let Change::Snapshot { total, .. } = &mut wrong[0].change else { panic!() };
+    *total += 1;
+
+    let account = core.get_account().unwrap();
+    let push =
+        |entries| Server::push_doc_entry(&core.client, account, PushDocRequest { id, entries });
+    let result = push(wrong).await;
+    assert!(matches!(result, Err(ApiError::Endpoint(DocLogError::WrongTotal))));
+    push(entries).await.unwrap();
 }

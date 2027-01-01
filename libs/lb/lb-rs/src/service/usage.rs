@@ -82,11 +82,13 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let tx = self.ro_tx().await;
         let db = tx.db();
 
-        let synced = (&db.base_metadata).to_lazy().usage_by_file(owner)?;
+        let synced = (&db.base_metadata)
+            .to_lazy()
+            .usage_by_file(owner, |id| self.log_summary(id).synced)?;
         let local = (&db.base_metadata)
             .to_staged(&db.local_metadata)
             .to_lazy()
-            .usage_by_file(owner)?;
+            .usage_by_file(owner, |id| self.log_summary(id).local)?;
 
         let mut entries: Vec<UsageEntry> = local
             .iter()

@@ -45,8 +45,15 @@ async fn for_chunks<F: Future<Output = LbResult<()>>>(
 type LogState = Vec<(SystemTime, u64)>;
 type LastEdit = Option<(u64, Owner)>;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LogSummary {
+    edit: LastEdit,
+    pub(crate) synced: u64,
+    pub(crate) local: u64,
+}
+
 #[derive(Default)]
-pub(crate) struct LastEdits(Mutex<HashMap<Uuid, (LogState, LastEdit)>>);
+pub(crate) struct LogSummaries(Mutex<HashMap<Uuid, (LogState, LogSummary)>>);
 
 fn target(tree: &impl TreeLike<F = SignedMeta>, id: Uuid) -> LbResult<&SignedMeta> {
     let file = tree.find(&id)?;
@@ -89,7 +96,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok((id, key, DocumentType::from_file_name_using_extension(&name)))
     }
 
-    pub(crate) fn date_v3_docs<T: TreeLike<F = SignedMeta>>(
+    pub(crate) fn fill_v3_docs<T: TreeLike<F = SignedMeta>>(
         &self, tree: &T, names: &DbHashMap<Owner, String>, files: &mut [File],
     ) -> LbResult<()> {
         for file in files {
@@ -101,8 +108,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             {
                 continue;
             }
-            let edit = self.last_edit(file.id);
-            if let Some((at, by)) = edit.filter(|(at, _)| *at > file.last_modified) {
+            let log = self.log_summary(file.id);
+            file.size_bytes = log.local + METADATA_FEE;
+            if let Some((at, by)) = log.edit.filter(|(at, _)| *at > file.last_modified) {
                 file.last_modified = at;
                 file.last_modified_by = names.get(&by).cloned().unwrap_or("<unknown>".into());
             }
@@ -110,25 +118,36 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(())
     }
 
-    fn last_edit(&self, id: Uuid) -> LastEdit {
-        let log = fs::read_dir(self.doc_dir(id).join("log")).ok()?;
+    pub(crate) fn log_summary(&self, id: Uuid) -> LogSummary {
+        self.try_log_summary(id).unwrap_or_else(|err| {
+            debug!("v3 log of {id} is unreadable: {err:?}");
+            LogSummary::default()
+        })
+    }
+
+    fn try_log_summary(&self, id: Uuid) -> LbResult<LogSummary> {
+        let Ok(log) = fs::read_dir(self.doc_dir(id).join("log")) else {
+            return Ok(LogSummary::default());
+        };
         let mut state: LogState = log
             .filter_map(|file| file.ok()?.metadata().ok())
             .filter_map(|file| Some((file.modified().ok()?, file.len())))
             .collect();
         state.sort();
-        let edits = &self.thread_cache.last_edits.0;
-        let known = edits.lock().unwrap().get(&id).cloned();
-        if let Some((_, edit)) = known.filter(|(seen, _)| *seen == state) {
-            return edit;
+        let summaries = &self.thread_cache.log_summaries.0;
+        let known = summaries.lock().unwrap().get(&id).cloned();
+        if let Some((_, summary)) = known.filter(|(seen, _)| *seen == state) {
+            return Ok(summary);
         }
-        let doc = self.open_doc(id, false).ok()?;
+        let doc = self.open_doc(id, false)?;
         let edit = doc.local.last().or(doc.base.last()).map(|entry| {
             let at = entry.version.timestamped_value.timestamp as u64;
             (at, Owner(entry.version.public_key))
         });
-        edits.lock().unwrap().insert(id, (state, edit));
-        edit
+        let (synced, local) = doc.stored_bytes()?;
+        let summary = LogSummary { edit, synced, local };
+        summaries.lock().unwrap().insert(id, (state, summary));
+        Ok(summary)
     }
 
     pub async fn read_doc_v3(

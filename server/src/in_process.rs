@@ -14,7 +14,7 @@ use lb_rs::io::server::{ApiResult, LiveConnection, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, check};
+use lb_rs::model::doc_entry::{DocEntry, check, stored_bytes, totals_match};
 use lb_rs::model::file_metadata::{DocumentHmac, Owner};
 use uuid::Uuid;
 
@@ -32,7 +32,7 @@ use crate::schema::ServerDb;
 use crate::utils::get_build_info;
 use crate::{RequestContext, ServerError, ServerState};
 use lb_rs::io::docs::DocumentStore;
-use lb_rs::model::errors::LbResult;
+use lb_rs::model::errors::{LbResult, Unexpected};
 
 /// A server whose index and documents live in memory, with no billing.
 pub type InMemoryServer = ServerState<Nop, Nop, Nop, InMemDocuments>;
@@ -211,6 +211,11 @@ impl DocumentService for InMemDocuments {
         let log = logs.entry(id).or_default();
         let has_chunk = |hmac: &DocumentHmac| chunks.contains_key(&(id, *hmac));
         check(log, id, &entries, has_chunk).map_err(ServerError::ClientError)?;
+        let size =
+            |hmac: &DocumentHmac| bincode::serialized_size(&chunks[&(id, *hmac)]).map_unexpected();
+        if !totals_match(log, &entries, size)? {
+            return Err(ServerError::ClientError(DocLogError::WrongTotal));
+        }
         log.extend(entries);
         Ok(())
     }
@@ -223,6 +228,12 @@ impl DocumentService for InMemDocuments {
             .get(&id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn stored_bytes(&self, id: Uuid) -> u64 {
+        let logs = self.logs.lock().unwrap();
+        logs.get(&id)
+            .map_or(0, |log| stored_bytes(log).unwrap_or_default())
     }
 }
 
