@@ -513,31 +513,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn picture(&self, link: &str) -> Option<Picture> {
-        if link.contains("://") {
-            return None;
-        }
-        let media = match link.rsplit('.').next()?.to_lowercase().as_str() {
+        let file = self.opts.serve.as_ref()?.follow(link)?;
+        let name = self.lb.get_file_by_id(file).await.ok()?.name;
+        let media = match name.rsplit('.').next()?.to_lowercase().as_str() {
             "png" => "image/png",
             "jpg" | "jpeg" => "image/jpeg",
             "gif" => "image/gif",
             "webp" => "image/webp",
             _ => return None,
         };
-        let link = urlencoding::decode(link).map_or(link.into(), |link| link.into_owned());
-        let mut at = match link.starts_with('/') {
-            true => self.lb.root().await.ok()?.id,
-            false => self.lb.get_file_by_id(self.thread).await.ok()?.parent,
-        };
-        let parts: Vec<&str> = link.split('/').collect();
-        let (name, folders) = parts.split_last()?;
-        for folder in folders {
-            at = match *folder {
-                "" | "." => at,
-                ".." => self.lb.get_file_by_id(at).await.ok()?.parent,
-                name => self.child(at, name).await?,
-            };
-        }
-        let file = self.child(at, name).await?;
         let bytes = self.lb.read_document(file).await.ok()?;
         Some(Picture { media, data: base64::encode(bytes) })
     }

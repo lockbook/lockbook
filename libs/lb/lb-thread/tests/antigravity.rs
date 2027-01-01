@@ -1,3 +1,5 @@
+mod links;
+
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Outcome};
 use lb_thread::render::{self, DECLINED, Step};
@@ -5,6 +7,7 @@ use lb_thread::{
     Answer, Approval, Command, Event, Harness, Options, Writing, antigravity_models, fork, host,
     read, send,
 };
+use links::Link;
 use std::future::pending;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -447,6 +450,7 @@ async fn edits_plans_pictures_and_models_import_cleanly() {
         .collect();
     assert_eq!(attachments.len(), 1, "tool image saved as an attachment");
 
+    let opts = Options { serve: Link("pic.png", img.id).serve(), ..opts };
     assert_eq!(say(&lb, id, "![pic](pic.png)\nimages", &opts).await, Outcome::Done);
     let buffer = read(&lb, id).await.unwrap();
     assert_eq!(answers(&buffer).last().copied(), Some("saw 1 images"));
